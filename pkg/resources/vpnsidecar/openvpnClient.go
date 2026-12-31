@@ -17,8 +17,9 @@ limitations under the License.
 package vpnsidecar
 
 import (
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -32,13 +33,13 @@ var (
 		},
 		Limits: corev1.ResourceList{
 			corev1.ResourceMemory: resource.MustParse("32Mi"),
-			corev1.ResourceCPU:    resource.MustParse("100m"),
+			corev1.ResourceCPU:    resource.MustParse("1"),
 		},
 	}
 )
 
 type openvpnData interface {
-	ImageRegistry(string) string
+	RewriteImage(string) (string, error)
 	Cluster() *kubermaticv1.Cluster
 }
 
@@ -46,11 +47,11 @@ type openvpnData interface {
 // running alongside a master component, providing vpn access
 // to user cluster networks.
 // Also required but not provided by this func:
-// * volumes: resources.OpenVPNClientCertificatesSecretName, resources.CACertSecretName
+// * volumes: resources.OpenVPNClientCertificatesSecretName, resources.CACertSecretName.
 func OpenVPNSidecarContainer(data openvpnData, name string) (*corev1.Container, error) {
 	return &corev1.Container{
 		Name:    name,
-		Image:   data.ImageRegistry(resources.RegistryQuay) + "/kubermatic/openvpn:v2.5.2-r0",
+		Image:   registry.Must(data.RewriteImage(resources.RegistryQuay + "/kubermatic/openvpn:v2.5.2-r0")),
 		Command: []string{"/usr/sbin/openvpn"},
 		Args: []string{
 			"--client",

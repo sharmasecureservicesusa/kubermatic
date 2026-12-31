@@ -17,26 +17,28 @@ limitations under the License.
 package kubernetes
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 
-	providerconfig "github.com/kubermatic/machine-controller/pkg/providerconfig/types"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	"k8c.io/kubermatic/v2/pkg/handler/middleware"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/provider"
 	"k8c.io/kubermatic/v2/pkg/provider/cloud/openstack"
 	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/machine-controller/sdk/providerconfig"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // CreateOrUpdateCredentialSecretForCluster creates a new secret for a credential.
 func CreateOrUpdateCredentialSecretForCluster(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
+	_, err := createOrUpdateCredentialSecretForCluster(ctx, seedClient, cluster)
+	return err
+}
+
+func createOrUpdateCredentialSecretForCluster(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
 	if cluster.Spec.Cloud.AWS != nil {
 		return createOrUpdateAWSSecret(ctx, seedClient, cluster)
 	}
@@ -55,14 +57,14 @@ func CreateOrUpdateCredentialSecretForCluster(ctx context.Context, seedClient ct
 	if cluster.Spec.Cloud.Openstack != nil {
 		return createOrUpdateOpenstackSecret(ctx, seedClient, cluster)
 	}
-	if cluster.Spec.Cloud.Packet != nil {
-		return createOrUpdatePacketSecret(ctx, seedClient, cluster)
-	}
 	if cluster.Spec.Cloud.Kubevirt != nil {
 		return createOrUpdateKubevirtSecret(ctx, seedClient, cluster)
 	}
 	if cluster.Spec.Cloud.VSphere != nil {
 		return createVSphereSecret(ctx, seedClient, cluster)
+	}
+	if cluster.Spec.Cloud.Baremetal != nil {
+		return createOrUpdateBaremetalSecret(ctx, seedClient, cluster)
 	}
 	if cluster.Spec.Cloud.Alibaba != nil {
 		return createAlibabaSecret(ctx, seedClient, cluster)
@@ -70,75 +72,77 @@ func CreateOrUpdateCredentialSecretForCluster(ctx context.Context, seedClient ct
 	if cluster.Spec.Cloud.Anexia != nil {
 		return createOrUpdateAnexiaSecret(ctx, seedClient, cluster)
 	}
-	return nil
+	if cluster.Spec.Cloud.Nutanix != nil {
+		return createOrUpdateNutanixSecret(ctx, seedClient, cluster)
+	}
+	if cluster.Spec.Cloud.VMwareCloudDirector != nil {
+		return createOrUpdateVMwareCloudDirectorSecret(ctx, seedClient, cluster)
+	}
+	return false, nil
 }
 
-func ensureCredentialSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster, secretData map[string][]byte) (*providerconfig.GlobalSecretKeySelector, error) {
-	name := cluster.GetSecretName()
-
-	namespacedName := types.NamespacedName{Namespace: resources.KubermaticNamespace, Name: name}
-	existingSecret := &corev1.Secret{}
-	if err := seedClient.Get(ctx, namespacedName, existingSecret); err != nil && !kerrors.IsNotFound(err) {
-		return nil, fmt.Errorf("failed to probe for secret %q: %v", name, err)
+func CreateOrUpdateSecretForCluster(ctx context.Context, client ctrlruntimeclient.Client, externalcluster *kubermaticv1.ExternalCluster, secretData map[string][]byte, secretName, secretNamespace string) (*providerconfig.GlobalSecretKeySelector, error) {
+	reconciler, err := credentialSecretReconcilerFactory(secretName, externalcluster.Labels, secretData)
+	if err != nil {
+		return nil, err
 	}
 
-	if existingSecret.Name == "" {
-		projectID := cluster.Labels[kubermaticv1.ProjectIDLabelKey]
-		if len(projectID) == 0 {
-			return nil, fmt.Errorf("cluster is missing '%s' label", kubermaticv1.ProjectIDLabelKey)
-		}
-		secret := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: resources.KubermaticNamespace,
-				Labels: map[string]string{
-					"name":                         name,
-					kubermaticv1.ProjectIDLabelKey: projectID,
-				},
-			},
-			Type: corev1.SecretTypeOpaque,
-			Data: secretData,
-		}
-
-		if err := seedClient.Create(ctx, secret); err != nil {
-			return nil, fmt.Errorf("failed to create credential secret: %v", err)
-		}
-	} else {
-		if existingSecret.Data == nil {
-			existingSecret.Data = map[string][]byte{}
-		}
-
-		requiresUpdate := false
-
-		for k, v := range secretData {
-			if !bytes.Equal(v, existingSecret.Data[k]) {
-				requiresUpdate = true
-				break
-			}
-		}
-
-		if requiresUpdate {
-			existingSecret.Data = secretData
-			if err := seedClient.Update(ctx, existingSecret); err != nil {
-				return nil, fmt.Errorf("failed to update credential secret: %v", err)
-			}
-		}
+	if err := reconciling.ReconcileSecrets(ctx, []reconciling.NamedSecretReconcilerFactory{reconciler}, secretNamespace, client); err != nil {
+		return nil, fmt.Errorf("failed to ensure Secret: %w", err)
 	}
 
 	return &providerconfig.GlobalSecretKeySelector{
 		ObjectReference: corev1.ObjectReference{
-			Name:      name,
+			Name:      secretName,
+			Namespace: secretNamespace,
+		},
+	}, nil
+}
+
+func ensureCredentialSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster, secretData map[string][]byte) (*providerconfig.GlobalSecretKeySelector, error) {
+	reconciler, err := credentialSecretReconcilerFactory(cluster.GetSecretName(), cluster.Labels, secretData)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := reconciling.ReconcileSecrets(ctx, []reconciling.NamedSecretReconcilerFactory{reconciler}, resources.KubermaticNamespace, seedClient); err != nil {
+		return nil, err
+	}
+
+	return &providerconfig.GlobalSecretKeySelector{
+		ObjectReference: corev1.ObjectReference{
+			Name:      cluster.GetSecretName(),
 			Namespace: resources.KubermaticNamespace,
 		},
 	}, nil
 }
 
-func createOrUpdateAWSSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
+func credentialSecretReconcilerFactory(secretName string, clusterLabels map[string]string, secretData map[string][]byte) (reconciling.NamedSecretReconcilerFactory, error) {
+	projectID := clusterLabels[kubermaticv1.ProjectIDLabelKey]
+	if len(projectID) == 0 {
+		return nil, fmt.Errorf("cluster is missing '%s' label", kubermaticv1.ProjectIDLabelKey)
+	}
+
+	return func() (name string, reconciler reconciling.SecretReconciler) {
+		return secretName, func(existing *corev1.Secret) (*corev1.Secret, error) {
+			if existing.Labels == nil {
+				existing.Labels = map[string]string{}
+			}
+
+			existing.Labels[kubermaticv1.ProjectIDLabelKey] = projectID
+			existing.Data = secretData
+
+			return existing, nil
+		}
+	}, nil
+}
+
+func createOrUpdateAWSSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
 	spec := cluster.Spec.Cloud.AWS
 
 	// already migrated
 	if spec.AccessKeyID == "" && spec.SecretAccessKey == "" {
-		return nil
+		return false, nil
 	}
 
 	// move credentials into dedicated Secret
@@ -147,7 +151,7 @@ func createOrUpdateAWSSecret(ctx context.Context, seedClient ctrlruntimeclient.C
 		resources.AWSSecretAccessKey: []byte(spec.SecretAccessKey),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// add secret key selectors to cluster object
@@ -157,15 +161,15 @@ func createOrUpdateAWSSecret(ctx context.Context, seedClient ctrlruntimeclient.C
 	cluster.Spec.Cloud.AWS.AccessKeyID = ""
 	cluster.Spec.Cloud.AWS.SecretAccessKey = ""
 
-	return nil
+	return true, nil
 }
 
-func createOrUpdateAzureSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
+func createOrUpdateAzureSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
 	spec := cluster.Spec.Cloud.Azure
 
 	// already migrated
 	if spec.TenantID == "" && spec.SubscriptionID == "" && spec.ClientID == "" && spec.ClientSecret == "" {
-		return nil
+		return false, nil
 	}
 
 	// move credentials into dedicated Secret
@@ -176,7 +180,7 @@ func createOrUpdateAzureSecret(ctx context.Context, seedClient ctrlruntimeclient
 		resources.AzureClientSecret:   []byte(spec.ClientSecret),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// add secret key selectors to cluster object
@@ -188,15 +192,15 @@ func createOrUpdateAzureSecret(ctx context.Context, seedClient ctrlruntimeclient
 	cluster.Spec.Cloud.Azure.ClientID = ""
 	cluster.Spec.Cloud.Azure.ClientSecret = ""
 
-	return nil
+	return true, nil
 }
 
-func createOrUpdateDigitaloceanSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
+func createOrUpdateDigitaloceanSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
 	spec := cluster.Spec.Cloud.Digitalocean
 
 	// already migrated
 	if spec.Token == "" {
-		return nil
+		return false, nil
 	}
 
 	// move credentials into dedicated Secret
@@ -204,7 +208,7 @@ func createOrUpdateDigitaloceanSecret(ctx context.Context, seedClient ctrlruntim
 		resources.DigitaloceanToken: []byte(spec.Token),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// add secret key selectors to cluster object
@@ -213,15 +217,15 @@ func createOrUpdateDigitaloceanSecret(ctx context.Context, seedClient ctrlruntim
 	// clean old inline credentials
 	cluster.Spec.Cloud.Digitalocean.Token = ""
 
-	return nil
+	return true, nil
 }
 
-func createOrUpdateGCPSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
+func createOrUpdateGCPSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
 	spec := cluster.Spec.Cloud.GCP
 
 	// already migrated
 	if spec.ServiceAccount == "" {
-		return nil
+		return false, nil
 	}
 
 	// move credentials into dedicated Secret
@@ -229,7 +233,7 @@ func createOrUpdateGCPSecret(ctx context.Context, seedClient ctrlruntimeclient.C
 		resources.GCPServiceAccount: []byte(spec.ServiceAccount),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// add secret key selectors to cluster object
@@ -238,15 +242,15 @@ func createOrUpdateGCPSecret(ctx context.Context, seedClient ctrlruntimeclient.C
 	// clean old inline credentials
 	cluster.Spec.Cloud.GCP.ServiceAccount = ""
 
-	return nil
+	return true, nil
 }
 
-func createOrUpdateHetznerSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
+func createOrUpdateHetznerSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
 	spec := cluster.Spec.Cloud.Hetzner
 
 	// already migrated
 	if spec.Token == "" {
-		return nil
+		return false, nil
 	}
 
 	// move credentials into dedicated Secret
@@ -254,7 +258,7 @@ func createOrUpdateHetznerSecret(ctx context.Context, seedClient ctrlruntimeclie
 		resources.HetznerToken: []byte(spec.Token),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// add secret key selectors to cluster object
@@ -263,54 +267,76 @@ func createOrUpdateHetznerSecret(ctx context.Context, seedClient ctrlruntimeclie
 	// clean old inline credentials
 	cluster.Spec.Cloud.Hetzner.Token = ""
 
-	return nil
+	return true, nil
 }
 
-func createOrUpdateOpenstackSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
+func createOrUpdateOpenstackSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
 	spec := cluster.Spec.Cloud.Openstack
+	secretKeySelector := provider.SecretKeySelectorValueFuncFactory(ctx, seedClient)
+
+	// TenantID and Tenant fields are deprecated, if we find them in the credentials reference secret
+	// then we have to trigger the secret update.
+	tenantToProjectMigrated := true
+	if val, _ := secretKeySelector(cluster.Spec.Cloud.Openstack.CredentialsReference, resources.OpenstackTenant); val != "" {
+		tenantToProjectMigrated = false
+	}
+	if val, _ := secretKeySelector(cluster.Spec.Cloud.Openstack.CredentialsReference, resources.OpenstackTenantID); val != "" {
+		tenantToProjectMigrated = false
+	}
+	clusterSpecMigrated := spec.Username == "" && spec.Password == "" && spec.Project == "" && spec.ProjectID == "" && spec.Domain == "" && spec.ApplicationCredentialID == "" && spec.ApplicationCredentialSecret == "" && !spec.UseToken
 
 	// already migrated
-	if spec.Username == "" && spec.Password == "" && spec.Tenant == "" && spec.TenantID == "" && spec.Domain == "" && spec.ApplicationCredentialID == "" && spec.ApplicationCredentialSecret == "" && !spec.UseToken {
-		return nil
+	if tenantToProjectMigrated && clusterSpecMigrated {
+		return false, nil
 	}
 
-	secretKeySelector := provider.SecretKeySelectorValueFuncFactory(ctx, seedClient)
 	oldCred, err := openstack.GetCredentialsForCluster(cluster.Spec.Cloud, secretKeySelector)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if spec.Tenant == "" {
-		spec.Tenant = oldCred.Tenant
+	if spec.Project == "" {
+		spec.Project = oldCred.Project
 	}
-	if spec.TenantID == "" {
-		spec.TenantID = oldCred.TenantID
+	if spec.ProjectID == "" {
+		spec.ProjectID = oldCred.ProjectID
 	}
 	if spec.Domain == "" {
 		spec.Domain = oldCred.Domain
 	}
+	if spec.Username == "" {
+		spec.Username = oldCred.Username
+	}
+	if spec.Password == "" {
+		spec.Password = oldCred.Password
+	}
+	if spec.ApplicationCredentialID == "" {
+		spec.ApplicationCredentialID = oldCred.ApplicationCredentialID
+	}
+	if spec.ApplicationCredentialSecret == "" {
+		spec.ApplicationCredentialSecret = oldCred.ApplicationCredentialSecret
+	}
+
 	authToken := ""
 	if spec.UseToken {
-		t := ctx.Value(middleware.RawTokenContextKey)
-		token, ok := t.(string)
-		if !ok || token == "" {
-			return fmt.Errorf("failed to get authentication token")
+		if spec.Token == "" {
+			return false, fmt.Errorf("failed to get authentication token")
 		}
-		authToken = token
+		authToken = spec.Token
 	}
 
 	// move credentials into dedicated Secret
 	credentialRef, err := ensureCredentialSecret(ctx, seedClient, cluster, map[string][]byte{
 		resources.OpenstackUsername:                    []byte(spec.Username),
 		resources.OpenstackPassword:                    []byte(spec.Password),
-		resources.OpenstackTenant:                      []byte(spec.Tenant),
-		resources.OpenstackTenantID:                    []byte(spec.TenantID),
+		resources.OpenstackProject:                     []byte(spec.Project),
+		resources.OpenstackProjectID:                   []byte(spec.ProjectID),
 		resources.OpenstackDomain:                      []byte(spec.Domain),
 		resources.OpenstackApplicationCredentialID:     []byte(spec.ApplicationCredentialID),
 		resources.OpenstackApplicationCredentialSecret: []byte(spec.ApplicationCredentialSecret),
 		resources.OpenstackToken:                       []byte(authToken),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// add secret key selectors to cluster object
@@ -319,57 +345,29 @@ func createOrUpdateOpenstackSecret(ctx context.Context, seedClient ctrlruntimecl
 	// clean old inline credentials
 	cluster.Spec.Cloud.Openstack.Username = ""
 	cluster.Spec.Cloud.Openstack.Password = ""
-	cluster.Spec.Cloud.Openstack.Tenant = ""
-	cluster.Spec.Cloud.Openstack.TenantID = ""
+	cluster.Spec.Cloud.Openstack.Project = ""
+	cluster.Spec.Cloud.Openstack.ProjectID = ""
 	cluster.Spec.Cloud.Openstack.Domain = ""
 	cluster.Spec.Cloud.Openstack.ApplicationCredentialSecret = ""
 	cluster.Spec.Cloud.Openstack.ApplicationCredentialID = ""
 	cluster.Spec.Cloud.Openstack.UseToken = false
 
-	return nil
+	return true, nil
 }
 
-func createOrUpdatePacketSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
-	spec := cluster.Spec.Cloud.Packet
-
-	// already migrated
-	if spec.APIKey == "" && spec.ProjectID == "" {
-		return nil
-	}
-
-	// move credentials into dedicated Secret
-	credentialRef, err := ensureCredentialSecret(ctx, seedClient, cluster, map[string][]byte{
-		resources.PacketAPIKey:    []byte(spec.APIKey),
-		resources.PacketProjectID: []byte(spec.ProjectID),
-	})
-	if err != nil {
-		return err
-	}
-
-	// add secret key selectors to cluster object
-	cluster.Spec.Cloud.Packet.CredentialsReference = credentialRef
-
-	// clean old inline credentials
-	cluster.Spec.Cloud.Packet.APIKey = ""
-	cluster.Spec.Cloud.Packet.ProjectID = ""
-
-	return nil
-}
-
-func createOrUpdateKubevirtSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
+func createOrUpdateKubevirtSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
 	spec := cluster.Spec.Cloud.Kubevirt
-
 	// already migrated
 	if spec.Kubeconfig == "" {
-		return nil
+		return false, nil
 	}
 
 	// move credentials into dedicated Secret
 	credentialRef, err := ensureCredentialSecret(ctx, seedClient, cluster, map[string][]byte{
-		resources.KubevirtKubeConfig: []byte(spec.Kubeconfig),
+		resources.KubeVirtKubeconfig: []byte(spec.Kubeconfig),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// add secret key selectors to cluster object
@@ -378,15 +376,15 @@ func createOrUpdateKubevirtSecret(ctx context.Context, seedClient ctrlruntimecli
 	// clean old inline credentials
 	cluster.Spec.Cloud.Kubevirt.Kubeconfig = ""
 
-	return nil
+	return true, nil
 }
 
-func createVSphereSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
+func createVSphereSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
 	spec := cluster.Spec.Cloud.VSphere
 
 	// already migrated
 	if spec.Username == "" && spec.Password == "" && spec.InfraManagementUser.Username == "" && spec.InfraManagementUser.Password == "" {
-		return nil
+		return false, nil
 	}
 
 	// move credentials into dedicated Secret
@@ -397,7 +395,7 @@ func createVSphereSecret(ctx context.Context, seedClient ctrlruntimeclient.Clien
 		resources.VsphereInfraManagementUserPassword: []byte(spec.InfraManagementUser.Password),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// add secret key selectors to cluster object
@@ -409,15 +407,46 @@ func createVSphereSecret(ctx context.Context, seedClient ctrlruntimeclient.Clien
 	cluster.Spec.Cloud.VSphere.InfraManagementUser.Username = ""
 	cluster.Spec.Cloud.VSphere.InfraManagementUser.Password = ""
 
-	return nil
+	return true, nil
 }
 
-func createAlibabaSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
+// createOrUpdateBaremetalSecret checks and migrates Tinkerbell credentials from inline storage to a dedicated Kubernetes secret.
+// Returns true if migration occurs, false otherwise along with any error encountered.
+func createOrUpdateBaremetalSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
+	spec := cluster.Spec.Cloud.Baremetal
+
+	// Ensure Tinkerbell provisioner is configured, as it is mandatory.
+	if spec.Tinkerbell == nil {
+		return false, errors.New("tinkerbell provisioner configuration is required but missing")
+	}
+
+	// Check if migration is necessary; return early if not.
+	if spec.Tinkerbell.Kubeconfig == "" {
+		return false, nil // Not an error, just no action needed.
+	}
+
+	// Move credentials into a dedicated Secret and retrieve reference.
+	credentialRef, err := ensureCredentialSecret(ctx, seedClient, cluster, map[string][]byte{
+		resources.TinkerbellKubeconfig: []byte(spec.Tinkerbell.Kubeconfig),
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to ensure credential secret: %w", err)
+	}
+
+	// Update the cluster object with the new credentials reference.
+	cluster.Spec.Cloud.Baremetal.CredentialsReference = credentialRef
+	cluster.Spec.Cloud.Baremetal.Tinkerbell.Kubeconfig = "" // Clean old inline credentials.
+
+	// Indicate successful migration.
+	return true, nil
+}
+
+func createAlibabaSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
 	spec := cluster.Spec.Cloud.Alibaba
 
 	// already migrated
 	if spec.AccessKeyID == "" && spec.AccessKeySecret == "" {
-		return nil
+		return false, nil
 	}
 
 	// move credentials into dedicated Secret
@@ -426,7 +455,7 @@ func createAlibabaSecret(ctx context.Context, seedClient ctrlruntimeclient.Clien
 		resources.AlibabaAccessKeySecret: []byte(spec.AccessKeySecret),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// add secret key selectors to cluster object
@@ -436,15 +465,15 @@ func createAlibabaSecret(ctx context.Context, seedClient ctrlruntimeclient.Clien
 	cluster.Spec.Cloud.Alibaba.AccessKeyID = ""
 	cluster.Spec.Cloud.Alibaba.AccessKeySecret = ""
 
-	return nil
+	return true, nil
 }
 
-func createOrUpdateAnexiaSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) error {
+func createOrUpdateAnexiaSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
 	spec := cluster.Spec.Cloud.Anexia
 
 	// already migrated
 	if spec.Token == "" {
-		return nil
+		return false, nil
 	}
 
 	// move credentials into dedicated Secret
@@ -452,7 +481,7 @@ func createOrUpdateAnexiaSecret(ctx context.Context, seedClient ctrlruntimeclien
 		resources.AnexiaToken: []byte(spec.Token),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// add secret key selectors to cluster object
@@ -461,5 +490,79 @@ func createOrUpdateAnexiaSecret(ctx context.Context, seedClient ctrlruntimeclien
 	// clean old inline credentials
 	cluster.Spec.Cloud.Anexia.Token = ""
 
-	return nil
+	return true, nil
+}
+
+func createOrUpdateNutanixSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
+	spec := cluster.Spec.Cloud.Nutanix
+
+	// already migrated
+	if spec.Username == "" && spec.Password == "" && spec.ProxyURL == "" && (spec.CSI == nil || (spec.CSI.Username == "" && spec.CSI.Password == "")) {
+		return false, nil
+	}
+
+	secretData := map[string][]byte{
+		resources.NutanixUsername: []byte(spec.Username),
+		resources.NutanixPassword: []byte(spec.Password),
+	}
+
+	if spec.ProxyURL != "" {
+		secretData[resources.NutanixProxyURL] = []byte(spec.ProxyURL)
+	}
+
+	// clean old inline credentials
+	cluster.Spec.Cloud.Nutanix.Username = ""
+	cluster.Spec.Cloud.Nutanix.Password = ""
+	cluster.Spec.Cloud.Nutanix.ProxyURL = ""
+
+	if spec.CSI != nil {
+		secretData[resources.NutanixCSIUsername] = []byte(spec.CSI.Username)
+		secretData[resources.NutanixCSIPassword] = []byte(spec.CSI.Password)
+
+		cluster.Spec.Cloud.Nutanix.CSI.Username = ""
+		cluster.Spec.Cloud.Nutanix.CSI.Password = ""
+	}
+
+	credentialRef, err := ensureCredentialSecret(ctx, seedClient, cluster, secretData)
+	if err != nil {
+		return false, err
+	}
+
+	// add secret key reference to cluster object
+	cluster.Spec.Cloud.Nutanix.CredentialsReference = credentialRef
+
+	return true, nil
+}
+
+func createOrUpdateVMwareCloudDirectorSecret(ctx context.Context, seedClient ctrlruntimeclient.Client, cluster *kubermaticv1.Cluster) (bool, error) {
+	spec := cluster.Spec.Cloud.VMwareCloudDirector
+
+	// already migrated
+	if spec.Username == "" && spec.Password == "" && spec.Organization == "" && spec.VDC == "" && spec.APIToken == "" {
+		return false, nil
+	}
+
+	// move credentials into dedicated Secret
+	credentialRef, err := ensureCredentialSecret(ctx, seedClient, cluster, map[string][]byte{
+		resources.VMwareCloudDirectorUsername:     []byte(spec.Username),
+		resources.VMwareCloudDirectorPassword:     []byte(spec.Password),
+		resources.VMwareCloudDirectorAPIToken:     []byte(spec.APIToken),
+		resources.VMwareCloudDirectorOrganization: []byte(spec.Organization),
+		resources.VMwareCloudDirectorVDC:          []byte(spec.VDC),
+	})
+	if err != nil {
+		return false, err
+	}
+
+	// add secret key selectors to cluster object
+	cluster.Spec.Cloud.VMwareCloudDirector.CredentialsReference = credentialRef
+
+	// clean old inline credentials
+	cluster.Spec.Cloud.VMwareCloudDirector.Username = ""
+	cluster.Spec.Cloud.VMwareCloudDirector.Password = ""
+	cluster.Spec.Cloud.VMwareCloudDirector.Organization = ""
+	cluster.Spec.Cloud.VMwareCloudDirector.VDC = ""
+	cluster.Spec.Cloud.VMwareCloudDirector.APIToken = ""
+
+	return true, nil
 }

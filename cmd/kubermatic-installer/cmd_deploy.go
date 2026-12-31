@@ -21,221 +21,267 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"time"
 
-	"github.com/Masterminds/semver/v3"
-	certmanagerv1 "github.com/jetstack/cert-manager/pkg/apis/certmanager/v1"
+	"github.com/go-logr/zapr"
 	"github.com/sirupsen/logrus"
-	"github.com/urfave/cli"
+	"github.com/spf13/cobra"
+	"go.uber.org/zap"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
 	"k8c.io/kubermatic/v2/pkg/install/helm"
 	"k8c.io/kubermatic/v2/pkg/install/stack"
 	"k8c.io/kubermatic/v2/pkg/install/stack/common"
 	kubermaticmaster "k8c.io/kubermatic/v2/pkg/install/stack/kubermatic-master"
 	kubermaticseed "k8c.io/kubermatic/v2/pkg/install/stack/kubermatic-seed"
+	seedmla "k8c.io/kubermatic/v2/pkg/install/stack/seed-mla"
+	userclustermla "k8c.io/kubermatic/v2/pkg/install/stack/usercluster-mla"
 	"k8c.io/kubermatic/v2/pkg/log"
-	"k8c.io/kubermatic/v2/pkg/util/edition"
-	kubermaticversion "k8c.io/kubermatic/v2/pkg/version/kubermatic"
+	kubernetesprovider "k8c.io/kubermatic/v2/pkg/provider/kubernetes"
+	"k8c.io/kubermatic/v2/pkg/util/flagopts"
+	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	ctrlruntimeconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	ctrlruntimelog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
 var (
-	minHelmVersion = semver.MustParse("v3.0.0")
-
-	deployForceFlag = cli.BoolFlag{
-		Name:  "force",
-		Usage: "Perform Helm upgrades even when the release is up-to-date",
-	}
-	deployConfigFlag = cli.StringFlag{
-		Name:   "config",
-		Usage:  "Full path to the KubermaticConfiguration YAML file",
-		EnvVar: "CONFIG_YAML",
-	}
-	deployHelmValuesFlag = cli.StringFlag{
-		Name:   "helm-values",
-		Usage:  "Full path to the Helm values.yaml used for customizing all charts",
-		EnvVar: "VALUES_YAML",
-	}
-	deployKubeconfigFlag = cli.StringFlag{
-		Name:   "kubeconfig",
-		Usage:  "Full path to where a kubeconfig with cluster-admin permissions for the target cluster",
-		EnvVar: "KUBECONFIG",
-	}
-	deployKubeContextFlag = cli.StringFlag{
-		Name:   "kube-context",
-		Usage:  "Context to use from the given kubeconfig",
-		EnvVar: "KUBE_CONTEXT",
-	}
-	deployHelmTimeoutFlag = cli.DurationFlag{
-		Name:  "helm-timeout",
-		Usage: "Time to wait for Helm operations to finish",
-		Value: 5 * time.Minute,
-	}
-	deployHelmBinaryFlag = cli.StringFlag{
-		Name:   "helm-binary",
-		Usage:  "Full path to the Helm 3 binary to use",
-		Value:  "helm",
-		EnvVar: "HELM_BINARY",
-	}
-	deployStorageClassFlag = cli.StringFlag{
-		Name:  "storageclass",
-		Usage: fmt.Sprintf("Type of StorageClass to create (one of %v)", common.SupportedStorageClassProviders().List()),
-	}
-	enableCertManagerV2MigrationFlag = cli.BoolFlag{
-		Name:  "migrate-cert-manager",
-		Usage: "enable the migration for cert-manager CRDs from v1alpha2 to v1",
-	}
-	migrateOpenstackCSIdriversFlag = cli.BoolFlag{
-		Name:  "migrate-openstack-csidrivers",
-		Usage: "(kubermatic-seed STACK only) enable the data migration of CSIDriver of openstack user-clusters",
-	}
-	migrateLogrotateFlag = cli.BoolFlag{
-		Name:  "migrate-logrotate",
-		Usage: "enable the data migration to delete the logrotate addon",
-	}
-	disableTelemetryFlag = cli.BoolFlag{
-		Name:  "disable-telemetry",
-		Usage: "disable telemetry agents",
-	}
+	UserClusterMinHelmTimeout = 15 * time.Minute
 )
 
-func DeployCommand(logger *logrus.Logger, versions kubermaticversion.Versions) cli.Command {
-	return cli.Command{
-		Name:      "deploy",
-		Usage:     "Installs or upgrades the current installation to the installer's built-in version",
-		Action:    DeployAction(logger, versions),
-		ArgsUsage: "[STACK=kubermatic-master]",
-		Flags: []cli.Flag{
-			deployForceFlag,
-			deployConfigFlag,
-			deployHelmValuesFlag,
-			deployKubeconfigFlag,
-			deployKubeContextFlag,
-			deployHelmTimeoutFlag,
-			deployHelmBinaryFlag,
-			deployStorageClassFlag,
-			enableCertManagerV2MigrationFlag,
-			migrateOpenstackCSIdriversFlag,
-			migrateLogrotateFlag,
-			disableTelemetryFlag,
-		},
-	}
+type DeployOptions struct {
+	Options
+
+	Config string
+
+	Kubeconfig  string
+	KubeContext string
+
+	HelmBinary string
+	HelmValues []string
+
+	// CABundle and AdditionalCABundles are PEM files whose contents are injected into the
+	// kubermatic-operator chart's caBundle values, so that administrators do not have to
+	// wrap their certificates in a Helm values file by hand.
+	CABundle            string
+	AdditionalCABundles []string
+
+	HelmTimeout        time.Duration
+	SkipDependencies   bool
+	SkipSeedValidation sets.Set[string]
+	Force              bool
+
+	StorageClass       string
+	DisableTelemetry   bool
+	AllowEditionChange bool
+	SeparateSeed       bool
+
+	MigrateCertManager         bool
+	MigrateUpstreamCertManager bool
+	// MigrateNginx binds the --migrate-upstream-nginx-ingress flag.
+	//
+	// Deprecated: As of KKP 2.31 nginx-ingress-controller has been removed in favour of
+	// Gateway API; this field is no longer read and is retained only so the flag still
+	// parses for backwards compatibility.
+	MigrateNginx bool
+	// MigrateGatewayAPI binds the --migrate-gateway-api flag.
+	//
+	// Deprecated: As of KKP 2.31 Gateway API is the enforced default; this field is no
+	// longer read and is retained only so the flag still parses for backwards compatibility.
+	MigrateGatewayAPI bool
+	// SkipIngressCleanup binds the --skip-ingress-cleanup flag. When set, the
+	// installer leaves the pre-existing nginx-ingress Ingress objects in place so
+	// nginx can keep serving traffic while the operator flips DNS to the new Envoy
+	// Gateway. Cleanup is then expected to happen on a deliberate later run once DNS
+	// has been confirmed on the new Gateway. Cannot be combined with CleanNginxLB.
+	SkipIngressCleanup bool
+	// CleanNginxLB controls cleanup of the legacy nginx-ingress-controller Helm release
+	// after Gateway API has taken over.
+	CleanNginxLB bool
+
+	MLASkipMinio             bool
+	MLASkipMinioLifecycleMgr bool
+	MLAForceMLASecrets       bool
+	MLAIncludeIap            bool
+	MLASkipLogging           bool
+
+	DeployDefaultAppCatalog bool
+
+	SkipCharts []string
+
+	DeployDefaultPolicyTemplateCatalog bool
 }
 
-func DeployAction(logger *logrus.Logger, versions kubermaticversion.Versions) cli.ActionFunc {
-	return handleErrors(logger, setupLogger(logger, func(ctx *cli.Context) error {
+func DeployCommand(logger *logrus.Logger, versions kubermatic.Versions) *cobra.Command {
+	opt := DeployOptions{
+		HelmTimeout:        5 * time.Minute,
+		HelmBinary:         "helm",
+		SkipSeedValidation: sets.New[string](),
+	}
+
+	cmd := &cobra.Command{
+		Use:          "deploy [kubermatic-master | kubermatic-seed | seed-mla | usercluster-mla]",
+		Short:        "Install or upgrade the current installation to the installer's built-in version",
+		Long:         "Installs or upgrades the current installation to the installer's built-in version",
+		RunE:         DeployFunc(logger, versions, &opt),
+		SilenceUsage: true,
+		PreRun: func(cmd *cobra.Command, args []string) {
+			options.CopyInto(&opt.Options)
+
+			if opt.Config == "" {
+				opt.Config = os.Getenv("CONFIG_YAML")
+			}
+			if opt.Kubeconfig == "" {
+				opt.Kubeconfig = os.Getenv("KUBECONFIG")
+			}
+			if opt.KubeContext == "" {
+				opt.KubeContext = os.Getenv("KUBE_CONTEXT")
+			}
+			if len(opt.HelmValues) == 0 {
+				if envVal := os.Getenv("HELM_VALUES"); envVal != "" {
+					opt.HelmValues = []string{envVal}
+				}
+			}
+			if opt.HelmBinary == "" {
+				opt.HelmBinary = os.Getenv("HELM_BINARY")
+			}
+		},
+	}
+
+	cmd.PersistentFlags().StringVar(&opt.Config, "config", "", "full path to the KubermaticConfiguration YAML file (only required during first installation, on upgrades the configuration can automatically be read from the cluster instead)")
+	cmd.PersistentFlags().StringVar(&opt.Kubeconfig, "kubeconfig", "", "full path to where a kubeconfig with cluster-admin permissions for the target cluster")
+	cmd.PersistentFlags().StringVar(&opt.KubeContext, "kube-context", "", "context to use from the given kubeconfig")
+
+	cmd.PersistentFlags().StringSliceVar(&opt.HelmValues, "helm-values", nil, "full path to the Helm values.yaml used for customizing all charts (can be specified multiple times)")
+	cmd.PersistentFlags().StringVar(&opt.CABundle, "ca-bundle", "", "full path to a PEM file that replaces the CA bundle shipped with the kubermatic-operator chart")
+	cmd.PersistentFlags().StringSliceVar(&opt.AdditionalCABundles, "additional-ca-bundle", nil, "full path to a PEM file that is appended to the CA bundle (can be specified multiple times)")
+	cmd.PersistentFlags().DurationVar(&opt.HelmTimeout, "helm-timeout", opt.HelmTimeout, "time to wait for Helm operations to finish")
+	cmd.PersistentFlags().StringVar(&opt.HelmBinary, "helm-binary", opt.HelmBinary, "full path to the Helm 3 binary to use")
+	cmd.PersistentFlags().BoolVar(&opt.SkipDependencies, "skip-dependencies", false, "skip pulling Helm chart dependencies (requires chart dependencies to be already downloaded)")
+	cmd.PersistentFlags().Var(flagopts.SetFlag(opt.SkipSeedValidation), "skip-seed-validation", "comma-separated list of seed clusters to skip running the preflight checks on (use with caution, as this can lead to defunct KKP setups)")
+	cmd.PersistentFlags().BoolVar(&opt.Force, "force", false, "perform Helm upgrades even when the release is up-to-date")
+
+	cmd.PersistentFlags().StringVar(&opt.StorageClass, "storageclass", "", fmt.Sprintf("type of StorageClass to create (one of %v)", sets.List(common.SupportedStorageClassProviders())))
+	cmd.PersistentFlags().BoolVar(&opt.DisableTelemetry, "disable-telemetry", false, "disable telemetry agents")
+	cmd.PersistentFlags().BoolVar(&opt.AllowEditionChange, "allow-edition-change", false, "allow up- or downgrading between Community and Enterprise editions")
+	cmd.PersistentFlags().BoolVar(&opt.SeparateSeed, "separate-seed", false, "indicates a separate seed cluster; deploy ingress or Gateway API seed components and cert-manager for the kubermatic-seed stack and keep MLA/IAP HTTPRoute Gateway values seed-scoped")
+
+	cmd.PersistentFlags().BoolVar(&opt.MigrateCertManager, "migrate-cert-manager", false, "enable the migration for cert-manager CRDs from v1alpha2 to v1")
+	cmd.PersistentFlags().BoolVar(&opt.MigrateUpstreamCertManager, "migrate-upstream-cert-manager", false, "enable the migration for cert-manager to chart version 2.1.0+")
+	cmd.PersistentFlags().BoolVar(&opt.MigrateNginx, "migrate-upstream-nginx-ingress", false, "DEPRECATED: This flag is no-op. nginx-ingress-controller has been removed in favour of Gateway API.")
+	cmd.PersistentFlags().BoolVar(&opt.MigrateGatewayAPI, "migrate-gateway-api", false, "DEPRECATED: This flag is no-op. Gateway API is now the default and always enabled.")
+	cmd.PersistentFlags().BoolVar(&opt.SkipIngressCleanup, "skip-ingress-cleanup", false, "skip removal of pre-existing nginx-ingress Ingress objects during the 2.30 → 2.31 migration. Set this on the initial 2.31 run if DNS still points at the nginx LoadBalancer, then re-run without the flag once DNS has been flipped to the new Envoy Gateway. Cannot be combined with --clean-nginx-lb.")
+	cmd.PersistentFlags().BoolVar(&opt.CleanNginxLB, "clean-nginx-lb", false, "uninstall the legacy nginx-ingress-controller Helm release after Gateway API is healthy. When not set, nginx is left in place and a warning is logged.")
+
+	cmd.PersistentFlags().BoolVar(&opt.MLASkipMinio, "mla-skip-minio", false, "(UserCluster MLA) skip installation of UserCluster MLA Minio")
+	cmd.PersistentFlags().BoolVar(&opt.MLASkipMinioLifecycleMgr, "mla-skip-minio-lifecycle-mgr", false, "(UserCluster MLA) skip installation of UserCluster MLA Minio Bucket Lifecycle Manager")
+	cmd.PersistentFlags().BoolVar(&opt.MLAForceMLASecrets, "mla-force-secrets", false, "(UserCluster MLA) force re-installation of mla-secrets Helm chart")
+	cmd.PersistentFlags().BoolVar(&opt.MLAIncludeIap, "mla-include-iap", false, "(UserCluster MLA) Include Identity-Aware Proxy installation")
+	cmd.PersistentFlags().BoolVar(&opt.MLASkipLogging, "mla-skip-logging", false, "Skip logging stack installation")
+
+	wrapDeployFlags(cmd.PersistentFlags(), &opt)
+
+	cmd.PersistentFlags().StringSliceVar(&opt.SkipCharts, "skip-charts", nil, "skip helm chart deployment (some of cert-manager, envoy-gateway-controller, dex)")
+
+	return cmd
+}
+
+func DeployFunc(logger *logrus.Logger, versions kubermatic.Versions, opt *DeployOptions) cobraFuncE {
+	return handleErrors(logger, func(cmd *cobra.Command, args []string) error {
 		fields := logrus.Fields{
-			"version": versions.Kubermatic,
-			"edition": edition.KubermaticEdition,
-		}
-		if ctx.GlobalBool("verbose") {
-			fields["git"] = versions.KubermaticCommit
+			"version": versions.GitVersion,
+			"edition": versions.KubermaticEdition,
 		}
 
-		// error out early if there is no useful Helm binary
-		kubeconfig := ctx.String(deployKubeconfigFlag.Name)
-		kubeContext := ctx.String(deployKubeContextFlag.Name)
-		helmTimeout := ctx.Duration(deployHelmTimeoutFlag.Name)
-		helmBinary := ctx.String(deployHelmBinaryFlag.Name)
-
-		helmClient, err := helm.NewCLI(helmBinary, kubeconfig, kubeContext, helmTimeout, logger)
+		helmClient, err := setupHelmClient(logger, opt)
 		if err != nil {
-			return fmt.Errorf("failed to create Helm client: %v", err)
+			return fmt.Errorf("failed to create the helm client: %w", err)
 		}
 
-		helmVersion, err := helmClient.Version()
+		kubermaticStack, err := setupKubermaticStack(logger, args, opt)
 		if err != nil {
-			return fmt.Errorf("failed to check Helm version: %v", err)
+			return fmt.Errorf("failed to define the stack: %w", err)
 		}
 
-		if helmVersion.LessThan(minHelmVersion) {
-			return fmt.Errorf(
-				"the installer requires Helm >= %s, but detected %q as %s (use --%s or $%s to override)",
-				minHelmVersion,
-				helmBinary,
-				helmVersion,
-				deployHelmBinaryFlag.Name,
-				deployHelmBinaryFlag.EnvVar)
+		logger.WithFields(fields).Info("🚀 Initializing installer…")
+
+		if opt.SkipIngressCleanup && opt.CleanNginxLB {
+			return errors.New("--skip-ingress-cleanup cannot be combined with --clean-nginx-lb: removing the nginx-ingress LoadBalancer while keeping the legacy Ingress objects that point at it is contradictory. Run the installer first with --skip-ingress-cleanup to stage DNS, then re-run without --skip-ingress-cleanup (optionally with --clean-nginx-lb) once DNS is flipped to the new Envoy Gateway")
 		}
-
-		var kubermaticStack stack.Stack
-		stackName := ctx.Args().First()
-
-		switch stackName {
-		case "kubermatic-seed":
-			kubermaticStack = kubermaticseed.NewStack()
-		case "kubermatic-master", "":
-			kubermaticStack = kubermaticmaster.NewStack()
-		default:
-			return fmt.Errorf("unknown stack %q specified", stackName)
-		}
-
-		logger.WithFields(fields).Info("🛫 Initializing installer…")
 
 		// load config files
-		if len(kubeconfig) == 0 {
-			return fmt.Errorf("no kubeconfig (--%s or $%s) given", deployKubeContextFlag.Name, deployKubeconfigFlag.EnvVar)
+		if len(opt.Kubeconfig) == 0 {
+			return errors.New("no kubeconfig (--kubeconfig or $KUBECONFIG) given")
 		}
 
-		kubermaticConfig, rawKubermaticConfig, err := loadKubermaticConfiguration(ctx.String(deployConfigFlag.Name))
+		// this can result in both configs being nil, if no --config is given
+		kubermaticConfig, rawKubermaticConfig, err := loadKubermaticConfiguration(opt.Config)
 		if err != nil {
-			return fmt.Errorf("failed to load KubermaticConfiguration: %v", err)
+			return fmt.Errorf("failed to load KubermaticConfiguration: %w", err)
 		}
 
-		helmValues, err := loadHelmValues(ctx.String(deployHelmValuesFlag.Name))
+		helmValues, err := loadHelmValues(opt.HelmValues)
 		if err != nil {
-			return fmt.Errorf("failed to load Helm values: %v", err)
+			return fmt.Errorf("failed to load Helm values: %w", err)
 		}
 
-		opt := stack.DeployOptions{
-			HelmClient:                        helmClient,
-			HelmValues:                        helmValues,
-			KubermaticConfiguration:           kubermaticConfig,
-			RawKubermaticConfiguration:        rawKubermaticConfig,
-			StorageClassProvider:              ctx.String(deployStorageClassFlag.Name),
-			ForceHelmReleaseUpgrade:           ctx.Bool(deployForceFlag.Name),
-			ChartsDirectory:                   ctx.GlobalString(chartsDirectoryFlag.Name),
-			EnableCertManagerV2Migration:      ctx.Bool(enableCertManagerV2MigrationFlag.Name),
-			EnableOpenstackCSIDriverMigration: ctx.Bool(migrateOpenstackCSIdriversFlag.Name),
-			EnableLogrotateMigration:          ctx.Bool(migrateLogrotateFlag.Name),
-			DisableTelemetry:                  ctx.Bool(disableTelemetryFlag.Name),
+		if err := applyCABundleFlags(logger, helmValues, opt.ChartsDirectory, opt.CABundle, opt.AdditionalCABundles); err != nil {
+			return fmt.Errorf("failed to apply CA bundle: %w", err)
 		}
 
-		// validate the configuration
-		logger.Info("🚦 Validating the provided configuration…")
-
-		subLogger := log.Prefix(logrus.NewEntry(logger), "   ")
-
-		kubermaticConfig, helmValues, validationErrors := kubermaticStack.ValidateConfiguration(kubermaticConfig, helmValues, opt, subLogger)
-		if len(validationErrors) > 0 {
-			logger.Error("⛔ The provided configuration files are invalid:")
-
-			for _, e := range validationErrors {
-				subLogger.Errorf("%v", e)
-			}
-
-			return errors.New("please review your configuration and try again")
+		deployOptions := stack.DeployOptions{
+			HelmClient:                         helmClient,
+			HelmValues:                         helmValues,
+			KubermaticConfiguration:            kubermaticConfig,
+			RawKubermaticConfiguration:         rawKubermaticConfig,
+			StorageClassProvider:               opt.StorageClass,
+			ForceHelmReleaseUpgrade:            opt.Force,
+			ChartsDirectory:                    opt.ChartsDirectory,
+			EnableCertManagerV2Migration:       opt.MigrateCertManager,
+			SeparateSeed:                       opt.SeparateSeed,
+			EnableCertManagerUpstreamMigration: opt.MigrateUpstreamCertManager,
+			EnableNginxIngressMigration:        opt.MigrateNginx,
+			DisableTelemetry:                   opt.DisableTelemetry,
+			DisableDependencyUpdate:            opt.SkipDependencies,
+			AllowEditionChange:                 opt.AllowEditionChange,
+			MLASkipMinio:                       opt.MLASkipMinio,
+			MLASkipMinioLifecycleMgr:           opt.MLASkipMinioLifecycleMgr,
+			MLAForceSecrets:                    opt.MLAForceMLASecrets,
+			MLAIncludeIap:                      opt.MLAIncludeIap,
+			MLASkipLogging:                     opt.MLASkipLogging,
+			Versions:                           versions,
+			SkipCharts:                         opt.SkipCharts,
+			DeployDefaultAppCatalog:            opt.DeployDefaultAppCatalog,
+			DeployDefaultPolicyTemplateCatalog: opt.DeployDefaultPolicyTemplateCatalog,
+			SkipSeedValidation:                 opt.SkipSeedValidation,
+			MigrateToGatewayAPI:                true,
+			SkipIngressCleanup:                 opt.SkipIngressCleanup,
+			CleanNginxLB:                       opt.CleanNginxLB,
 		}
 
-		logger.Info("✅ Provided configuration is valid.")
-
-		// prepapre Kubernetes and Helm clients
-		ctrlConfig, err := ctrlruntimeconfig.GetConfigWithContext(kubeContext)
+		// prepare Kubernetes and Helm clients
+		ctrlConfig, err := loadKubeconfig(opt.Kubeconfig, opt.KubeContext)
 		if err != nil {
-			return fmt.Errorf("failed to get config: %v", err)
+			return fmt.Errorf("failed to get config: %w", err)
 		}
+
+		ctrlruntimelog.SetLogger(zapr.NewLogger(zap.NewNop()))
 
 		mgr, err := manager.New(ctrlConfig, manager.Options{
-			MetricsBindAddress:     "0",
+			Metrics:                metricsserver.Options{BindAddress: "0"},
 			HealthProbeBindAddress: "0",
 		})
 		if err != nil {
-			return fmt.Errorf("failed to construct mgr: %v", err)
+			return fmt.Errorf("failed to construct mgr: %w", err)
+		}
+
+		if err := setupKubermaticInstallerScheme(mgr); err != nil {
+			return fmt.Errorf("failed to setup installer scheme: %w", err)
 		}
 
 		// start the manager in its own goroutine
@@ -256,37 +302,76 @@ func DeployAction(logger *logrus.Logger, versions kubermaticversion.Versions) cl
 
 		kubeClient := mgr.GetClient()
 
-		if err := apiextensionsv1.AddToScheme(mgr.GetScheme()); err != nil {
-			return fmt.Errorf("failed to add scheme: %v", err)
+		// try to auto-find the KubermaticConfiguration
+		if kubermaticConfig == nil {
+			kubermaticConfig, err = findKubermaticConfiguration(appContext, kubeClient, kubermaticmaster.KubermaticOperatorNamespace)
+			if err != nil {
+				return fmt.Errorf("failed to detect current KubermaticConfiguration: %w", err)
+			}
 		}
 
-		if err := kubermaticv1.AddToScheme(mgr.GetScheme()); err != nil {
-			return fmt.Errorf("failed to add scheme: %v", err)
+		// validate the configuration (in order to auto-fetch the config during upgrades,
+		// this validation has to happen after we connected to the cluster)
+		logger.Info("🚦 Validating the provided configuration…")
+
+		subLogger := log.Prefix(logrus.NewEntry(logger), "   ")
+
+		kubermaticConfig, helmValues, validationErrors := kubermaticStack.ValidateConfiguration(kubermaticConfig, helmValues, deployOptions, subLogger)
+		if len(validationErrors) > 0 {
+			logger.Error("⛔ The provided configuration files are invalid:")
+
+			for _, e := range validationErrors {
+				subLogger.Errorf("%v", e)
+			}
+
+			return errors.New("please review your configuration and try again")
 		}
 
-		if err := operatorv1alpha1.AddToScheme(mgr.GetScheme()); err != nil {
-			return fmt.Errorf("failed to add scheme: %v", err)
+		logger.Info("✅ Provided configuration is valid.")
+
+		// prepare seed access components
+		seedsGetter, err := seedsGetterFactory(appContext, kubeClient)
+		if err != nil {
+			return fmt.Errorf("failed to create Seeds getter: %w", err)
 		}
 
-		if err := certmanagerv1.AddToScheme(mgr.GetScheme()); err != nil {
-			return fmt.Errorf("failed to add scheme: %v", err)
+		seedKubeconfigGetter, err := seedKubeconfigGetterFactory(appContext, kubeClient)
+		if err != nil {
+			return fmt.Errorf("failed to create Seed kubeconfig getter: %w", err)
 		}
 
-		opt.KubermaticConfiguration = kubermaticConfig
-		opt.HelmValues = helmValues
-		opt.KubeClient = kubeClient
-		opt.Logger = subLogger
+		deployOptions.KubermaticConfiguration = kubermaticConfig
+		deployOptions.HelmValues = helmValues
+		deployOptions.KubeClient = kubeClient
+		deployOptions.RestConfig = ctrlConfig
+		deployOptions.Logger = subLogger
+		deployOptions.SeedsGetter = seedsGetter
+		deployOptions.SeedClientGetter = kubernetesprovider.SeedClientGetterFactory(seedKubeconfigGetter)
 
-		logger.Infof("🧩 Deploying %s…", kubermaticStack.Name())
+		logger.Info("🚦 Validating existing installation…")
 
-		if err := kubermaticStack.Deploy(appContext, opt); err != nil {
+		if errs := kubermaticStack.ValidateState(appContext, deployOptions); len(errs) > 0 {
+			logger.Error("⛔ Cannot proceed with the installation:")
+
+			for _, e := range errs {
+				subLogger.Errorf("%v", e)
+			}
+
+			return errors.New("preflight checks have failed")
+		}
+
+		logger.Info("✅ Existing installation is valid.")
+
+		logger.Infof("🛫 Deploying %s…", kubermaticStack.Name())
+
+		if err := kubermaticStack.Deploy(appContext, deployOptions); err != nil {
 			return err
 		}
 
 		logger.Infof("🛬 Installation completed successfully. %s", greeting())
 
 		return nil
-	}))
+	})
 }
 
 func greeting() string {
@@ -298,4 +383,67 @@ func greeting() string {
 	}
 
 	return greetings[rand.Intn(len(greetings))]
+}
+
+// loadKubeconfig loads the kubeconfig the same way Helm does when it is given
+// KUBECONFIG=<kubeconfig>, so that the installer and Helm always talk to the
+// same cluster. Like $KUBECONFIG, the value can be a list of files.
+func loadKubeconfig(kubeconfig string, kubeContext string) (*rest.Config, error) {
+	paths := filepath.SplitList(kubeconfig)
+
+	loadingRules := &clientcmd.ClientConfigLoadingRules{Precedence: paths}
+	if len(paths) == 1 {
+		// a single file has to exist, so that a typo is not reported as an empty configuration
+		loadingRules = &clientcmd.ClientConfigLoadingRules{ExplicitPath: paths[0]}
+	}
+
+	overrides := &clientcmd.ConfigOverrides{CurrentContext: kubeContext}
+
+	config, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides).ClientConfig()
+	if err != nil {
+		return nil, fmt.Errorf("failed to load kubeconfig %q: %w", kubeconfig, err)
+	}
+
+	// keep controller-runtime's default of relying on API priority and fairness
+	// instead of client-side rate limiting
+	if config.QPS == 0 {
+		config.QPS = -1
+	}
+
+	return config, nil
+}
+
+func setupHelmClient(logger *logrus.Logger, opt *DeployOptions) (helm.Client, error) {
+	helmClient, err := helm.NewCLI(opt.HelmBinary, opt.Kubeconfig, opt.KubeContext, opt.HelmTimeout, logger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Helm client: %w", err)
+	}
+
+	return helmClient, nil
+}
+
+func setupKubermaticStack(logger *logrus.Logger, args []string, opt *DeployOptions) (stack.Stack, error) {
+	stackName := ""
+	if len(args) > 0 {
+		stackName = args[0]
+	}
+	if stackName == "usercluster-mla" && opt.HelmTimeout <= UserClusterMinHelmTimeout {
+		logger.Infof("🚦️ For usercluster-mla deployment, it is recommended to use Helm timeout value of at least %v. Overriding the current value of %s.", UserClusterMinHelmTimeout, opt.HelmTimeout)
+		opt.HelmTimeout = UserClusterMinHelmTimeout
+	}
+
+	var kubermaticStack stack.Stack
+	switch stackName {
+	case "seed-mla":
+		kubermaticStack = seedmla.NewStack()
+	case "usercluster-mla":
+		kubermaticStack = userclustermla.NewStack()
+	case "kubermatic-seed":
+		kubermaticStack = kubermaticseed.NewStack()
+	case "kubermatic-master", "":
+		kubermaticStack = kubermaticmaster.NewStack(true)
+	default:
+		return nil, fmt.Errorf("unknown stack %q specified", stackName)
+	}
+	return kubermaticStack, nil
 }

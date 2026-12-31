@@ -22,23 +22,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	"k8c.io/kubermatic/v2/pkg/handler/test"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
+	"k8c.io/kubermatic/v2/pkg/test/generator"
 
-	"k8s.io/apimachinery/pkg/runtime"
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
-
-var (
-	testScheme = runtime.NewScheme()
-)
-
-func init() {
-	utilruntime.Must(kubermaticv1.AddToScheme(testScheme))
-}
 
 func TestAuthorize(t *testing.T) {
 	t.Parallel()
@@ -53,9 +42,9 @@ func TestAuthorize(t *testing.T) {
 		{
 			name:      "user is authorized to access alertmanager of cluster which belongs to the user",
 			userEmail: "bob@acme.com",
-			clusterID: test.DefaultClusterID,
-			existingKubermaticObjects: test.GenDefaultKubermaticObjects(
-				test.GenDefaultCluster(),
+			clusterID: generator.DefaultClusterID,
+			existingKubermaticObjects: generator.GenDefaultKubermaticObjects(
+				generator.GenDefaultCluster(),
 			),
 			expectedError:      false,
 			expectedAuthorized: true,
@@ -63,18 +52,18 @@ func TestAuthorize(t *testing.T) {
 		{
 			name:                      "authorization should fail if cluster doesn't exist",
 			userEmail:                 "john@acme.com",
-			clusterID:                 test.DefaultClusterID,
-			existingKubermaticObjects: test.GenDefaultKubermaticObjects(),
+			clusterID:                 generator.DefaultClusterID,
+			existingKubermaticObjects: generator.GenDefaultKubermaticObjects(),
 			expectedError:             true,
 			expectedAuthorized:        false,
 		},
 		{
 			name:      "user is NOT authorized to access alertmanager of cluster which does NOT belong to the user",
 			userEmail: "john@acme.com",
-			clusterID: test.DefaultClusterID,
-			existingKubermaticObjects: test.GenDefaultKubermaticObjects(
-				test.GenDefaultCluster(),
-				test.GenAdminUser("John", "john@acme.com", false),
+			clusterID: generator.DefaultClusterID,
+			existingKubermaticObjects: generator.GenDefaultKubermaticObjects(
+				generator.GenDefaultCluster(),
+				generator.GenAdminUser("John", "john@acme.com", false),
 			),
 			expectedError:      false,
 			expectedAuthorized: false,
@@ -82,10 +71,22 @@ func TestAuthorize(t *testing.T) {
 		{
 			name:      "admin user is authorized to access alertmanager of any clusters",
 			userEmail: "john@acme.com",
-			clusterID: test.DefaultClusterID,
-			existingKubermaticObjects: test.GenDefaultKubermaticObjects(
-				test.GenDefaultCluster(),
-				test.GenAdminUser("John", "john@acme.com", true),
+			clusterID: generator.DefaultClusterID,
+			existingKubermaticObjects: generator.GenDefaultKubermaticObjects(
+				generator.GenDefaultCluster(),
+				generator.GenAdminUser("John", "john@acme.com", true),
+			),
+			expectedError:      false,
+			expectedAuthorized: true,
+		},
+		{
+			name:      "user is authorized to access alertmanager through group project bindings",
+			userEmail: "john@acme.com",
+			clusterID: generator.DefaultClusterID,
+			existingKubermaticObjects: generator.GenDefaultKubermaticObjects(
+				generator.GenDefaultCluster(),
+				generator.GenUserWithGroups("user", "John", "john@acme.com", []string{"projectgroup"}),
+				generator.GenGroupBinding(generator.GenDefaultProject().Name, "projectgroup", "viewers"),
 			),
 			expectedError:      false,
 			expectedAuthorized: true,
@@ -95,8 +96,7 @@ func TestAuthorize(t *testing.T) {
 	log := kubermaticlog.New(true, kubermaticlog.FormatConsole).Sugar()
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			client := fakectrlruntimeclient.NewClientBuilder().
-				WithScheme(testScheme).
+			client := fake.NewClientBuilder().
 				WithObjects(tc.existingKubermaticObjects...).
 				Build()
 
@@ -104,7 +104,7 @@ func TestAuthorize(t *testing.T) {
 				client: client,
 				log:    log,
 			}
-			authorized, err := server.authorize(context.Background(), tc.userEmail, tc.clusterID)
+			authorized, _, err := server.authorize(context.Background(), tc.userEmail, tc.clusterID)
 			assert.Equal(t, tc.expectedAuthorized, authorized)
 			if tc.expectedError {
 				assert.Error(t, err)
@@ -113,5 +113,4 @@ func TestAuthorize(t *testing.T) {
 			}
 		})
 	}
-
 }

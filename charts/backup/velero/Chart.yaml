@@ -12,18 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-apiVersion: v1
+apiVersion: v2
 name: velero
-version: 1.5.1
-appVersion: v1.6.3
+version: 9.9.9-dev
+appVersion: v1.17.1
 description: A Helm chart for Velero
 keywords:
-- kubermatic
-- backup
-- velero
+  - kubermatic
+  - backup
+  - velero
 home: https://velero.io/
 sources:
-- https://github.com/vmware-tanzu/velero
+  - https://github.com/vmware-tanzu/velero
 maintainers:
-- name: The Kubermatic Kubernetes Platform contributors
-  email: support@kubermatic.com
+  - name: The Kubermatic Kubernetes Platform contributors
+    email: support@kubermatic.com
+dependencies:
+  - repository: oci://quay.io/kubermatic-mirror/helm-charts
+    name: velero
+    version: 11.3.2

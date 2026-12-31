@@ -19,11 +19,27 @@ set -euo pipefail
 cd $(dirname $0)/..
 source hack/lib.sh
 
-containerize ./hack/update-velero-crds.sh
+if [ "$#" -lt 2 ] || [ "$1" == "--help" ]; then
+  cat << EOF
+Usage: $(basename $0) (version)
+where:
+    version:    Velero version used to generate the CRDs, e.g. v1.10.1
+e.g: $(basename $0) v1.10.1
+EOF
+  exit 0
+fi
 
+containerize ./hack/update-velero-crds.sh $1
+
+# positional args refer to the args of containerize() function, not the script. So, we skip one
+# echo $*
+# ./hack/update-velero-crds.sh v1.10.1
+if is_containerized; then
+  version="$2"
+fi
 velero=velero
+
 if ! [ -x "$(command -v $velero)" ]; then
-  version=v1.6.3
   url="https://github.com/vmware-tanzu/velero/releases/download/$version/velero-$version-linux-amd64.tar.gz"
   velero=/tmp/velero
 
@@ -33,21 +49,21 @@ if ! [ -x "$(command -v $velero)" ]; then
   echodate "Done!"
 fi
 
-cd charts/backup/velero/
-mkdir -p crd
+crd_dir="pkg/ee/cluster-backup/user-cluster/velero-controller/resources/static"
+cd "$crd_dir"
 
 version=$($velero version --client-only | grep Version | cut -d' ' -f2)
 crds=$($velero install --crds-only --dry-run -o json | jq -c '.items[]')
 
 while IFS= read -r crd; do
   name=$(echo "$crd" | jq -r '.spec.names.plural')
-  filename="crd/$name.yaml"
+  filename="$name.yaml"
 
-  pretty=$(echo "$crd" | yq -P r -)
+  pretty=$(echo "$crd" | yq --prettyPrint)
 
   echo "# This file has been generated with Velero $version. Do not edit." > $filename
-  echo -e "---\n$pretty" >> $filename
+  echo -e "\n$pretty" >> $filename
 
   # remove misleading values
-  yq delete -i -d'*' $filename 'metadata.creationTimestamp'
+  yq --inplace 'del(.metadata.creationTimestamp)' $filename
 done <<< "$crds"

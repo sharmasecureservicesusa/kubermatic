@@ -16,14 +16,10 @@ global:
   scrape_interval: 30s
   scrape_timeout: 10s
   evaluation_interval: 30s
-  {{- if or .Values.prometheus.externalLabels .Values.prometheus.thanos.enabled }}
+  {{- if .Values.prometheus.externalLabels }}
   external_labels:
     {{- range $k, $v := .Values.prometheus.externalLabels }}
     {{ $k }}: {{ $v | quote }}
-    {{- end }}
-    {{- if .Values.prometheus.thanos.enabled }}
-    # Each Prometheus has to have unique labels.
-    replica: $(POD_NAME)
     {{- end }}
   {{- end }}
 
@@ -39,6 +35,10 @@ rule_files:
 
 {{- if or .Values.prometheus.alertmanagers.files .Values.prometheus.alertmanagers.configs }}
 alerting:
+{{- if .Values.prometheus.alerting.alert_relabel_configs }}
+  alert_relabel_configs:
+{{- toYaml .Values.prometheus.alerting.alert_relabel_configs | nindent 4 }}
+{{- end }}
   alertmanagers:
   {{- range .Values.prometheus.alertmanagers.files }}
   {{- range $filename, $content := $.Files.Glob . }}

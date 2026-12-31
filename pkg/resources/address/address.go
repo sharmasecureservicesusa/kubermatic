@@ -24,12 +24,13 @@ import (
 
 	"go.uber.org/zap"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	utilnet "k8s.io/utils/net"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -43,8 +44,6 @@ type ModifiersBuilder struct {
 	externalURL string
 	// used to ease unit tests
 	lookupFunction lookupFunction
-	// ip used by tunneling agents (tunneling expose strategy only)
-	tunnelingAgentIP string
 }
 
 func NewModifiersBuilder(log *zap.SugaredLogger) *ModifiersBuilder {
@@ -74,11 +73,6 @@ func (m *ModifiersBuilder) ExternalURL(e string) *ModifiersBuilder {
 	return m
 }
 
-func (m *ModifiersBuilder) TunnelingAgentIP(ip string) *ModifiersBuilder {
-	m.tunnelingAgentIP = ip
-	return m
-}
-
 func (m *ModifiersBuilder) lookupFunc(l lookupFunction) *ModifiersBuilder {
 	m.lookupFunction = l
 	return m
@@ -101,43 +95,41 @@ func (m *ModifiersBuilder) Build(ctx context.Context) ([]func(*kubermaticv1.Clus
 		subdomain = m.seed.Spec.SeedDNSOverwrite
 	}
 
-	frontProxyLoadBalancerServiceIP := ""
+	frontProxyLBServiceIP := ""
+	frontProxyLBServiceHostname := ""
 	if m.cluster.Spec.ExposeStrategy == kubermaticv1.ExposeStrategyLoadBalancer {
 		frontProxyLoadBalancerService := &corev1.Service{}
 		nn := types.NamespacedName{Namespace: m.cluster.Status.NamespaceName, Name: resources.FrontLoadBalancerServiceName}
 		if err := m.client.Get(ctx, nn, frontProxyLoadBalancerService); err != nil {
-			return nil, fmt.Errorf("failed to get the front-loadbalancer service: %v", err)
+			return nil, fmt.Errorf("failed to get the front-loadbalancer service: %w", err)
 		}
-		// Use this as default in case the implementation doesn't populate the status
-		frontProxyLoadBalancerServiceIP = frontProxyLoadBalancerService.Spec.LoadBalancerIP
-		// Supposively there is only one if not..Good luck
-		for _, ingress := range frontProxyLoadBalancerService.Status.LoadBalancer.Ingress {
-			if ingress.IP != "" {
-				frontProxyLoadBalancerServiceIP = ingress.IP
-			}
-		}
+		frontProxyLBServiceIP, frontProxyLBServiceHostname = m.getFrontProxyLBServiceData(frontProxyLoadBalancerService)
 	}
 
 	// External Name
 	externalName := ""
 	if m.cluster.Spec.ExposeStrategy == kubermaticv1.ExposeStrategyLoadBalancer {
-		externalName = frontProxyLoadBalancerServiceIP
+		if frontProxyLBServiceIP != "" {
+			externalName = frontProxyLBServiceIP
+		} else {
+			externalName = frontProxyLBServiceHostname
+		}
 	} else {
 		externalName = fmt.Sprintf("%s.%s.%s", m.cluster.Name, subdomain, m.externalURL)
 	}
 
-	if m.cluster.Address.ExternalName != externalName {
+	if m.cluster.Status.Address.ExternalName != externalName {
 		modifiers = append(modifiers, func(c *kubermaticv1.Cluster) {
-			c.Address.ExternalName = externalName
+			c.Status.Address.ExternalName = externalName
 		})
 		m.log.Debugw("Set external name for cluster", "externalName", externalName)
 	}
 
 	// Internal name
 	internalName := fmt.Sprintf("%s.%s.svc.cluster.local.", resources.ApiserverServiceName, m.cluster.Status.NamespaceName)
-	if m.cluster.Address.InternalName != internalName {
+	if m.cluster.Status.Address.InternalName != internalName {
 		modifiers = append(modifiers, func(c *kubermaticv1.Cluster) {
-			c.Address.InternalName = internalName
+			c.Status.Address.InternalName = internalName
 		})
 		m.log.Debugw("Set internal name for cluster", "internalName", internalName)
 	}
@@ -149,20 +141,29 @@ func (m *ModifiersBuilder) Build(ctx context.Context) ([]func(*kubermaticv1.Clus
 	// controller manager.
 	switch m.cluster.Spec.ExposeStrategy {
 	case kubermaticv1.ExposeStrategyLoadBalancer:
-		ip = frontProxyLoadBalancerServiceIP
+		if frontProxyLBServiceIP != "" {
+			ip = frontProxyLBServiceIP
+		} else if frontProxyLBServiceHostname != "" {
+			var err error
+			// Always lookup IP address, in case it changes
+			ip, err = m.getExternalIP(frontProxyLBServiceHostname)
+			if err != nil {
+				return nil, err
+			}
+		}
 	case kubermaticv1.ExposeStrategyNodePort:
+		fallthrough
+	case kubermaticv1.ExposeStrategyTunneling:
 		var err error
 		// Always lookup IP address, in case it changes (IP's on AWS LB's change)
-		ip, err = m.getExternalIPv4(externalName)
+		ip, err = m.getExternalIP(externalName)
 		if err != nil {
 			return nil, err
 		}
-	case kubermaticv1.ExposeStrategyTunneling:
-		ip = m.tunnelingAgentIP
 	}
-	if m.cluster.Address.IP != ip {
+	if m.cluster.Status.Address.IP != ip {
 		modifiers = append(modifiers, func(c *kubermaticv1.Cluster) {
-			c.Address.IP = ip
+			c.Status.Address.IP = ip
 		})
 		m.log.Debugw("Set IP for cluster", "ip", ip)
 	}
@@ -176,8 +177,41 @@ func (m *ModifiersBuilder) Build(ctx context.Context) ([]func(*kubermaticv1.Clus
 		return nil, fmt.Errorf("service %q has no port configured", serviceKey.String())
 	}
 
+	if service.Spec.Type == corev1.ServiceTypeLoadBalancer {
+		apiServerHostName := ""
+		apiServerIP := ""
+		for _, ingress := range service.Status.LoadBalancer.Ingress {
+			if ingress.Hostname != "" {
+				apiServerHostName = ingress.Hostname
+				break
+			}
+
+			// Picks the first available IP address.
+			if len(ingress.IP) > 0 && apiServerIP == "" {
+				apiServerIP = ingress.IP
+			}
+		}
+
+		// Hostname has precedence over IP.
+		if apiServerHostName != "" {
+			if m.cluster.Status.Address.APIServerExternalAddress != fmt.Sprintf("https://%s", apiServerHostName) {
+				modifiers = append(modifiers, func(c *kubermaticv1.Cluster) {
+					c.Status.Address.APIServerExternalAddress = fmt.Sprintf("https://%s", apiServerHostName)
+				})
+				m.log.Debugw("Set APIServer hostname for cluster", "hostname", apiServerHostName)
+			}
+		} else if apiServerIP != "" {
+			if m.cluster.Status.Address.APIServerExternalAddress != fmt.Sprintf("https://%s", apiServerIP) {
+				modifiers = append(modifiers, func(c *kubermaticv1.Cluster) {
+					c.Status.Address.APIServerExternalAddress = fmt.Sprintf("https://%s", apiServerIP)
+				})
+				m.log.Debugw("Set APIServer IP for cluster", "ip", apiServerIP)
+			}
+		}
+	}
+
 	// Port
-	var port int32 = service.Spec.Ports[0].TargetPort.IntVal
+	var port = service.Spec.Ports[0].TargetPort.IntVal
 	if m.cluster.Spec.ExposeStrategy != kubermaticv1.ExposeStrategyTunneling {
 		port = service.Spec.Ports[0].NodePort
 	}
@@ -185,18 +219,18 @@ func (m *ModifiersBuilder) Build(ctx context.Context) ([]func(*kubermaticv1.Clus
 	// Use the nodeport value for KAS secure port when strategy is NodePort or
 	// LoadBalancer. This is because the same service will be accessed both
 	// locally and passing from nodeport proxy.
-	if m.cluster.Address.Port != port {
+	if m.cluster.Status.Address.Port != port {
 		modifiers = append(modifiers, func(c *kubermaticv1.Cluster) {
-			c.Address.Port = port
+			c.Status.Address.Port = port
 		})
 		m.log.Debugw("Set port for cluster", "port", port)
 	}
 
 	// URL
-	url := fmt.Sprintf("https://%s:%d", externalName, port)
-	if m.cluster.Address.URL != url {
+	url := fmt.Sprintf("https://%s", net.JoinHostPort(externalName, fmt.Sprintf("%d", port)))
+	if m.cluster.Status.Address.URL != url {
 		modifiers = append(modifiers, func(c *kubermaticv1.Cluster) {
-			c.Address.URL = url
+			c.Status.Address.URL = url
 		})
 		m.log.Debugw("Set URL for cluster", "url", url)
 	}
@@ -204,25 +238,98 @@ func (m *ModifiersBuilder) Build(ctx context.Context) ([]func(*kubermaticv1.Clus
 	return modifiers, nil
 }
 
-func (m *ModifiersBuilder) getExternalIPv4(hostname string) (string, error) {
+func (m *ModifiersBuilder) getFrontProxyLBServiceData(frontProxyLoadBalancerService *corev1.Service) (string, string) {
+	//  frontProxyLBServiceIP is set according to below priority
+	// 1. First public IPv4 from the status list
+	// 2. First private IPv4 from the status list
+	// 3. First public IPv6 from the status list
+	// 4. First private IPv6 from the status list
+	// 5. Default IP as per configured spec if status is not populated
+	serviceIP := ""
+	serviceHostname := ""
+	var publicIPv4, privateIPv4, privateIPv6, publicIPv6 []string
+
+	for _, ingress := range frontProxyLoadBalancerService.Status.LoadBalancer.Ingress {
+		if ingress.Hostname != "" {
+			serviceHostname = ingress.Hostname
+		}
+
+		if len(ingress.IP) == 0 {
+			continue
+		}
+
+		if utilnet.IsIPv4String(ingress.IP) {
+			if !net.ParseIP(ingress.IP).IsPrivate() {
+				publicIPv4 = append(publicIPv4, ingress.IP)
+			} else {
+				privateIPv4 = append(privateIPv4, ingress.IP)
+			}
+		} else if utilnet.IsIPv6String(ingress.IP) {
+			if !net.ParseIP(ingress.IP).IsPrivate() {
+				publicIPv6 = append(publicIPv6, ingress.IP)
+			} else {
+				privateIPv6 = append(privateIPv6, ingress.IP)
+			}
+		}
+	}
+
+	switch {
+	case len(publicIPv4) > 0:
+		serviceIP = publicIPv4[0]
+	case len(privateIPv4) > 0:
+		serviceIP = privateIPv4[0]
+	case len(publicIPv6) > 0:
+		serviceIP = publicIPv6[0]
+	case len(privateIPv6) > 0:
+		serviceIP = privateIPv6[0]
+	}
+
+	m.log.Debugw("From the ingress values in LB status, the following values will be used", "ip", serviceIP, "hostname", serviceHostname)
+
+	// default in case the implementation doesn't populate the status
+	if len(frontProxyLoadBalancerService.Status.LoadBalancer.Ingress) == 0 {
+		serviceIP = frontProxyLoadBalancerService.Spec.LoadBalancerIP
+	}
+
+	return serviceIP, serviceHostname
+}
+
+func (m *ModifiersBuilder) getExternalIP(hostname string) (string, error) {
 	resolvedIPs, err := m.lookupFunction(hostname)
 	if err != nil {
-		return "", fmt.Errorf("failed to lookup ip for %s: %v", hostname, err)
+		return "", fmt.Errorf("failed to lookup ip for %s: %w", hostname, err)
 	}
-	ipList := sets.NewString()
+	ipList := sets.New[string]()
 	for _, ip := range resolvedIPs {
 		if ip.To4() != nil {
 			ipList.Insert(ip.String())
 		}
 	}
-	ips := ipList.List()
-	if len(ips) == 0 {
-		return "", fmt.Errorf("no ip addresses found for %s: %v", hostname, err)
+
+	// If no IPv4 address was found, look for IPv6 addresses.
+	if len(ipList) == 0 {
+		for _, ip := range resolvedIPs {
+			if ip.To16() != nil && len(ip.To16()) == net.IPv6len {
+				ipList.Insert(ip.String())
+			}
+		}
 	}
 
-	// Just one ipv4
-	if len(ips) > 1 {
-		m.log.Debugw("Lookup returned multiple ipv4 addresses. Picking the first one after sorting", "hostname", hostname, "foundAddresses", ips, "pickedAddress", ips[0])
+	ips := sets.List(ipList)
+	if len(ips) == 0 {
+		return "", fmt.Errorf("no ip addresses found for %s: %w", hostname, err)
 	}
+	// Return the first IP address.
+	if len(ips) > 1 {
+		m.log.Debugw("Lookup returned multiple IP addresses. Picking the first one after sorting", "hostname", hostname, "foundAddresses", ips, "pickedAddress", ips[0])
+	}
+
+	// If the current cluster external address is found among the resolved IPs, the same IP will be returned, as there's no
+	// need to change the user cluster external endpoint. Otherwise, the cluster control plane components may enter an
+	// infinite reconciliation loop
+	if ipList.Has(m.cluster.Status.Address.IP) {
+		return m.cluster.Status.Address.IP, nil
+	}
+
 	return ips[0], nil
 }

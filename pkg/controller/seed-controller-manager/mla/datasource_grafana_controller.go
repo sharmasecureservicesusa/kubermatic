@@ -17,41 +17,41 @@ limitations under the License.
 package mla
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"reflect"
 	"time"
 
 	"go.uber.org/zap"
 
 	grafanasdk "github.com/kubermatic/grafanasdk"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	controllerutil "k8c.io/kubermatic/v2/pkg/controller/util"
 	predicateutil "k8c.io/kubermatic/v2/pkg/controller/util/predicate"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	kubermaticv1helper "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1/helper"
 	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/reconciling/modifier"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
-	apiErrors "k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
-	"k8s.io/utils/pointer"
+	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
-	prometheusType = "prometheus"
-	lokiType       = "loki"
+	PrometheusType   = "prometheus"
+	lokiType         = "loki"
+	alertmanagerType = "alertmanager"
 )
 
 // datasourceGrafanaReconciler stores necessary components that are required to manage MLA(Monitoring, Logging, and Alerting) setup.
@@ -60,7 +60,7 @@ type datasourceGrafanaReconciler struct {
 
 	log                         *zap.SugaredLogger
 	workerName                  string
-	recorder                    record.EventRecorder
+	recorder                    events.EventRecorder
 	versions                    kubermatic.Versions
 	datasourceGrafanaController *datasourceGrafanaController
 }
@@ -74,33 +74,27 @@ func newDatasourceGrafanaReconciler(
 	datasourceGrafanaController *datasourceGrafanaController,
 ) error {
 	client := mgr.GetClient()
+	subname := "grafana-datasource"
 
 	reconciler := &datasourceGrafanaReconciler{
 		Client: client,
 
-		log:                         log,
+		log:                         log.Named(subname),
 		workerName:                  workerName,
-		recorder:                    mgr.GetEventRecorderFor(ControllerName),
+		recorder:                    mgr.GetEventRecorder(controllerName(subname)),
 		versions:                    versions,
 		datasourceGrafanaController: datasourceGrafanaController,
 	}
 
-	ctrlOptions := controller.Options{
-		Reconciler:              reconciler,
-		MaxConcurrentReconciles: numWorkers,
-	}
-	c, err := controller.New(ControllerName, mgr, ctrlOptions)
-	if err != nil {
-		return err
-	}
+	_, err := builder.ControllerManagedBy(mgr).
+		Named(controllerName(subname)).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: numWorkers,
+		}).
+		For(&kubermaticv1.Cluster{}).
+		Watches(&kubermaticv1.MLAAdminSetting{}, controllerutil.EnqueueClusterForNamespacedObject(mgr.GetClient()), builder.WithPredicates(predicateutil.ByName(resources.MLAAdminSettingsName))).
+		Build(reconciler)
 
-	if err := c.Watch(&source.Kind{Type: &kubermaticv1.Cluster{}}, &handler.EnqueueRequestForObject{}); err != nil {
-		return fmt.Errorf("failed to watch Clusters: %w", err)
-	}
-	if err := c.Watch(&source.Kind{Type: &kubermaticv1.MLAAdminSetting{}},
-		controllerutil.EnqueueClusterForNamespacedObject(mgr.GetClient()), predicateutil.ByName(resources.MLAAdminSettingsName)); err != nil {
-		return fmt.Errorf("failed to watch MLAAdminSetting: %w", err)
-	}
 	return err
 }
 
@@ -118,34 +112,39 @@ func (r *datasourceGrafanaReconciler) Reconcile(ctx context.Context, request rec
 		return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
+	if cluster.Status.Address.ExternalName == "" {
+		log.Debug("Skipping cluster reconciling because it has no external name yet")
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+
 	// Add a wrapping here so we can emit an event on error
-	result, err := kubermaticv1helper.ClusterReconcileWrapper(
+	result, err := controllerutil.ClusterReconcileWrapper(
 		ctx,
-		r.Client,
+		r,
 		r.workerName,
 		cluster,
 		r.versions,
 		kubermaticv1.ClusterConditionMLAControllerReconcilingSuccess,
 		func() (*reconcile.Result, error) {
-			return r.datasourceGrafanaController.reconcile(ctx, cluster)
+			return r.datasourceGrafanaController.reconcile(ctx, cluster, log)
 		},
 	)
-	if err != nil {
-		r.log.Errorw("Failed to reconcile cluster", "cluster", cluster.Name, zap.Error(err))
-		r.recorder.Event(cluster, corev1.EventTypeWarning, "ReconcilingError", err.Error())
-	}
-	if result == nil {
+
+	if result == nil || err != nil {
 		result = &reconcile.Result{}
 	}
+
+	if err != nil {
+		r.recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ReconcilingError", "Reconciling", err.Error())
+	}
+
 	return *result, err
 }
 
 type datasourceGrafanaController struct {
 	ctrlruntimeclient.Client
-	httpClient   *http.Client
-	grafanaURL   string
-	grafanaAuth  string
-	mlaNamespace string
+	clientProvider grafanaClientProvider
+	mlaNamespace   string
 
 	log               *zap.SugaredLogger
 	overwriteRegistry string
@@ -153,83 +152,86 @@ type datasourceGrafanaController struct {
 
 func newDatasourceGrafanaController(
 	client ctrlruntimeclient.Client,
-	httpClient *http.Client,
-	grafanaURL string,
-	grafanaAuth string,
+	clientProvider grafanaClientProvider,
 	mlaNamespace string,
 
 	log *zap.SugaredLogger,
 	overwriteRegistry string,
 ) *datasourceGrafanaController {
 	return &datasourceGrafanaController{
-		Client:       client,
-		mlaNamespace: mlaNamespace,
-		httpClient:   httpClient,
-		grafanaURL:   grafanaURL,
-		grafanaAuth:  grafanaAuth,
+		Client:         client,
+		mlaNamespace:   mlaNamespace,
+		clientProvider: clientProvider,
 
 		log:               log,
 		overwriteRegistry: overwriteRegistry,
 	}
 }
 
-func (r *datasourceGrafanaController) reconcile(ctx context.Context, cluster *kubermaticv1.Cluster) (*reconcile.Result, error) {
+func (r *datasourceGrafanaController) reconcile(ctx context.Context, cluster *kubermaticv1.Cluster, log *zap.SugaredLogger) (*reconcile.Result, error) {
 	// disabled by default
 	if cluster.Spec.MLA == nil {
 		cluster.Spec.MLA = &kubermaticv1.MLASettings{}
-	}
-	grafanaClient, err := grafanasdk.NewClient(r.grafanaURL, r.grafanaAuth, r.httpClient)
-	if err != nil {
-		return nil, fmt.Errorf("unable to initialize grafana client")
 	}
 	projectID, ok := cluster.GetLabels()[kubermaticv1.ProjectIDLabelKey]
 	if !ok {
 		return nil, fmt.Errorf("unable to get project name from label")
 	}
 
+	grafanaClient, err := r.clientProvider(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Grafana client: %w", err)
+	}
+
 	project := &kubermaticv1.Project{}
 	err = r.Get(ctx, types.NamespacedName{Name: projectID}, project)
-	if err != nil {
-		if apiErrors.IsNotFound(err) {
-			// if project removed before cluster we need only to remove resources and finalizer
-			if err := r.handleDeletion(ctx, nil, cluster); err != nil {
-				return nil, fmt.Errorf("handling deletion: %w", err)
-			}
-			return nil, nil
+	if (err != nil && apierrors.IsNotFound(err)) || (err == nil && !project.DeletionTimestamp.IsZero()) {
+		// if project removed before cluster we need only to remove resources and finalizer
+		if err := r.handleDeletion(ctx, cluster, nil); err != nil {
+			return nil, fmt.Errorf("handling deletion: %w", err)
 		}
+		return nil, nil
+	}
+	if err != nil {
 		return nil, fmt.Errorf("failed to get project: %w", err)
 	}
+
+	if grafanaClient == nil {
+		return nil, nil
+	}
+
 	org, err := getOrgByProject(ctx, grafanaClient, project)
 	if err != nil {
-		return nil, err
+		// This fails very often because of racing between the controllers - can't get a grafana organization from a project before it gets assigned
+		// Once the organization controller adds the annotation to the project, we will reconcile again, so we skip reconciliation in this case
+		// This works around potential resources abuse documented in https://github.com/kubermatic/kubermatic/issues/9970
+		log.Warnf("failed to get grafana org from a project, waiting until the next reconciliation: %s", err)
+		return nil, nil
 	}
 	// set header from the very beginning so all other calls will be within this organization
 	grafanaClient.SetOrgIDHeader(org.ID)
 
 	mlaDisabled := !cluster.Spec.MLA.LoggingEnabled && !cluster.Spec.MLA.MonitoringEnabled
 	if !cluster.DeletionTimestamp.IsZero() || mlaDisabled {
-		if err := r.handleDeletion(ctx, grafanaClient, cluster); err != nil {
+		if err := r.handleDeletion(ctx, cluster, grafanaClient); err != nil {
 			return nil, fmt.Errorf("handling deletion: %w", err)
 		}
 		return nil, nil
 	}
 
-	if !kubernetes.HasFinalizer(cluster, mlaFinalizer) {
-		kubernetes.AddFinalizer(cluster, mlaFinalizer)
-		if err := r.Update(ctx, cluster); err != nil {
-			return nil, fmt.Errorf("updating finalizers: %w", err)
-		}
+	if err := kubernetes.TryAddFinalizer(ctx, r, cluster, mlaFinalizer); err != nil {
+		return nil, fmt.Errorf("failed to add finalizer: %w", err)
 	}
 
 	data := resources.NewTemplateDataBuilder().
 		WithContext(ctx).
-		WithClient(r.Client).
+		WithClient(r).
 		WithCluster(cluster).
 		WithOverwriteRegistry(r.overwriteRegistry).
 		Build()
 
 	settings := &kubermaticv1.MLAAdminSetting{}
-	if err := r.Get(ctx, types.NamespacedName{Name: resources.MLAAdminSettingsName, Namespace: cluster.Status.NamespaceName}, settings); err != nil && !apiErrors.IsNotFound(err) {
+	if err := r.Get(ctx, types.NamespacedName{Name: resources.MLAAdminSettingsName, Namespace: cluster.Status.NamespaceName}, settings); err != nil && !apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("failed to get MLAAdminSetting: %w", err)
 	}
 
@@ -242,8 +244,28 @@ func (r *datasourceGrafanaController) reconcile(ctx context.Context, cluster *ku
 	if err := r.ensureDeployments(ctx, cluster, data, settings); err != nil {
 		return nil, fmt.Errorf("failed to reconcile Deployments in namespace %s: %w", cluster.Status.NamespaceName, err)
 	}
+	err = r.mlaGatewayHealth(ctx, cluster)
+	if err != nil {
+		return nil, err
+	}
 	if err := r.ensureServices(ctx, cluster); err != nil {
 		return nil, fmt.Errorf("failed to reconcile Services in namespace %s: %w", "mla", err)
+	}
+
+	alertmanagerDS := grafanasdk.Datasource{
+		OrgID:  org.ID,
+		UID:    getDatasourceUIDForCluster(alertmanagerType, cluster),
+		Name:   getAlertmanagerDatasourceNameForCluster(cluster),
+		Type:   alertmanagerType,
+		Access: "proxy",
+		URL:    fmt.Sprintf("http://mla-gateway.%s.svc.cluster.local/api/prom", cluster.Status.NamespaceName),
+		JSONData: map[string]interface{}{
+			"handleGrafanaManagedAlerts": true,
+			"implementation":             "cortex",
+		},
+	}
+	if err := r.reconcileDatasource(ctx, cluster.Spec.MLA.MonitoringEnabled || cluster.Spec.MLA.LoggingEnabled, alertmanagerDS, grafanaClient); err != nil {
+		return nil, fmt.Errorf("failed to ensure Grafana Alertmanager Datasources: %w", err)
 	}
 
 	lokiDS := grafanasdk.Datasource{
@@ -253,27 +275,55 @@ func (r *datasourceGrafanaController) reconcile(ctx context.Context, cluster *ku
 		Type:   lokiType,
 		Access: "proxy",
 		URL:    fmt.Sprintf("http://mla-gateway.%s.svc.cluster.local", cluster.Status.NamespaceName),
+		JSONData: map[string]interface{}{
+			"alertmanagerUid": getDatasourceUIDForCluster(alertmanagerType, cluster),
+		},
 	}
-	if err := r.reconcileDatasource(ctx, grafanaClient, cluster.Spec.MLA.LoggingEnabled, lokiDS); err != nil {
+	if err := r.reconcileDatasource(ctx, cluster.Spec.MLA.LoggingEnabled, lokiDS, grafanaClient); err != nil {
 		return nil, fmt.Errorf("failed to ensure Grafana Loki Datasources: %w", err)
 	}
 
 	prometheusDS := grafanasdk.Datasource{
 		OrgID:  org.ID,
-		UID:    getDatasourceUIDForCluster(prometheusType, cluster),
+		UID:    getDatasourceUIDForCluster(PrometheusType, cluster),
 		Name:   getPrometheusDatasourceNameForCluster(cluster),
-		Type:   prometheusType,
+		Type:   PrometheusType,
 		Access: "proxy",
 		URL:    fmt.Sprintf("http://mla-gateway.%s.svc.cluster.local/api/prom", cluster.Status.NamespaceName),
+		JSONData: map[string]interface{}{
+			"alertmanagerUid": getDatasourceUIDForCluster(alertmanagerType, cluster),
+			"httpMethod":      "POST",
+		},
 	}
-	if err := r.reconcileDatasource(ctx, grafanaClient, cluster.Spec.MLA.MonitoringEnabled, prometheusDS); err != nil {
+	if err := r.reconcileDatasource(ctx, cluster.Spec.MLA.MonitoringEnabled, prometheusDS, grafanaClient); err != nil {
 		return nil, fmt.Errorf("failed to ensure Grafana Prometheus Datasources: %w", err)
 	}
 
 	return nil, nil
 }
 
-func (r *datasourceGrafanaController) reconcileDatasource(ctx context.Context, grafanaClient *grafanasdk.Client, enabled bool, expected grafanasdk.Datasource) error {
+// datasourcesEqual returns true if both datasources are identical with
+// regards to the fields set by this reconciler. Grafana defaults some
+// fields server-side which this function is meant to ignore.
+func datasourcesEqual(a, b grafanasdk.Datasource) bool {
+	if a.OrgID != b.OrgID || a.UID != b.UID || a.Name != b.Name || a.Type != b.Type || a.Access != b.Access || a.URL != b.URL {
+		return false
+	}
+
+	jsonA, err := json.Marshal(a.JSONData)
+	if err != nil {
+		return false
+	}
+
+	jsonB, err := json.Marshal(b.JSONData)
+	if err != nil {
+		return false
+	}
+
+	return bytes.Equal(jsonA, jsonB)
+}
+
+func (r *datasourceGrafanaController) reconcileDatasource(ctx context.Context, enabled bool, expected grafanasdk.Datasource, grafanaClient *grafanasdk.Client) error {
 	if enabled {
 		ds, err := grafanaClient.GetDatasourceByUID(ctx, expected.UID)
 		if err != nil {
@@ -281,7 +331,7 @@ func (r *datasourceGrafanaController) reconcileDatasource(ctx context.Context, g
 				status, err := grafanaClient.CreateDatasource(ctx, expected)
 				if err != nil {
 					return fmt.Errorf("unable to add datasource: %w (status: %s, message: %s)",
-						err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
+						err, ptr.Deref(status.Status, "no status"), ptr.Deref(status.Message, "no message"))
 				}
 				if status.ID != nil {
 					return nil
@@ -294,98 +344,131 @@ func (r *datasourceGrafanaController) reconcileDatasource(ctx context.Context, g
 			}
 		}
 		expected.ID = ds.ID
-		if !reflect.DeepEqual(ds, expected) {
+		if !datasourcesEqual(ds, expected) {
 			if status, err := grafanaClient.UpdateDatasource(ctx, expected); err != nil {
 				return fmt.Errorf("unable to update datasource: %w (status: %s, message: %s)",
-					err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
+					err, ptr.Deref(status.Status, "no status"), ptr.Deref(status.Message, "no message"))
 			}
 		}
-	} else if status, err := grafanaClient.DeleteDatasourceByUID(ctx, expected.UID); err != nil {
+	} else if status, err := grafanaClient.DeleteDatasourceByUID(ctx, expected.UID); err != nil && !errors.As(err, &grafanasdk.ErrNotFound{}) {
 		return fmt.Errorf("unable to delete datasource: %w (status: %s, message: %s)",
-			err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
+			err, ptr.Deref(status.Status, "no status"), ptr.Deref(status.Message, "no message"))
 	}
 	return nil
-
 }
 
 func (r *datasourceGrafanaController) ensureDeployments(ctx context.Context, c *kubermaticv1.Cluster, data *resources.TemplateData, settings *kubermaticv1.MLAAdminSetting) error {
-	creators := []reconciling.NamedDeploymentCreatorGetter{
-		GatewayDeploymentCreator(data, settings),
+	creators := []reconciling.NamedDeploymentReconcilerFactory{
+		GatewayDeploymentReconciler(data, settings),
 	}
-	if err := reconciling.ReconcileDeployments(ctx, creators, c.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(c))); err != nil {
+	err := reconciling.ReconcileDeployments(ctx, creators, c.Status.NamespaceName, r, modifier.RevisionHistoryLimit(2))
+	if err != nil {
 		return err
 	}
 	return nil
 }
 
 func (r *datasourceGrafanaController) ensureConfigMaps(ctx context.Context, c *kubermaticv1.Cluster, settings *kubermaticv1.MLAAdminSetting) error {
-	creators := []reconciling.NamedConfigMapCreatorGetter{
-		GatewayConfigMapCreator(c, r.mlaNamespace, settings),
+	creators := []reconciling.NamedConfigMapReconcilerFactory{
+		GatewayConfigMapReconciler(c, r.mlaNamespace, settings),
 	}
-	if err := reconciling.ReconcileConfigMaps(ctx, creators, c.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(c))); err != nil {
-		return fmt.Errorf("failed to ensure that the ConfigMap exists: %v", err)
+	if err := reconciling.ReconcileConfigMaps(ctx, creators, c.Status.NamespaceName, r); err != nil {
+		return fmt.Errorf("failed to ensure that the ConfigMap exists: %w", err)
 	}
 	return nil
 }
 
 func (r *datasourceGrafanaController) ensureSecrets(ctx context.Context, c *kubermaticv1.Cluster, data *resources.TemplateData) error {
-	creators := []reconciling.NamedSecretCreatorGetter{
-		GatewayCACreator(),
-		GatewayCertificateCreator(c, data.GetMLAGatewayCA),
+	creators := []reconciling.NamedSecretReconcilerFactory{
+		GatewayCAReconciler(),
+		GatewayCertificateReconciler(c, data.GetMLAGatewayCA),
 	}
-	if err := reconciling.ReconcileSecrets(ctx, creators, c.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(c))); err != nil {
-		return fmt.Errorf("failed to ensure that the Secrets exist: %v", err)
+	if err := reconciling.ReconcileSecrets(ctx, creators, c.Status.NamespaceName, r); err != nil {
+		return fmt.Errorf("failed to ensure that the Secrets exist: %w", err)
 	}
 	return nil
 }
 
 func (r *datasourceGrafanaController) ensureServices(ctx context.Context, c *kubermaticv1.Cluster) error {
-	creators := []reconciling.NamedServiceCreatorGetter{
-		GatewayInternalServiceCreator(),
-		GatewayExternalServiceCreator(c),
+	creators := []reconciling.NamedServiceReconcilerFactory{
+		GatewayInternalServiceReconciler(),
+		GatewayExternalServiceReconciler(c),
 	}
-	return reconciling.ReconcileServices(ctx, creators, c.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(c)))
+	return reconciling.ReconcileServices(ctx, creators, c.Status.NamespaceName, r)
 }
 
-func (r *datasourceGrafanaController) cleanUp(ctx context.Context) error {
+func (r *datasourceGrafanaController) CleanUp(ctx context.Context) error {
 	clusterList := &kubermaticv1.ClusterList{}
 	if err := r.List(ctx, clusterList); err != nil {
 		return err
 	}
 	for _, cluster := range clusterList.Items {
-		if err := r.handleDeletion(ctx, nil, &cluster); err != nil {
-			return err
+		if err := r.handleDeletion(ctx, &cluster, nil); err != nil {
+			return fmt.Errorf("failed to handle Grafana datasource cleanup for cluster %s: %w", cluster.Name, err)
 		}
 	}
 	return nil
 }
 
-func (r *datasourceGrafanaController) handleDeletion(ctx context.Context, grafanaClient *grafanasdk.Client, cluster *kubermaticv1.Cluster) error {
+func (r *datasourceGrafanaController) cleanUpMLAGatewayHealthStatus(ctx context.Context, cluster *kubermaticv1.Cluster, resourceDeletionErr error) error {
+	return controllerutil.UpdateClusterStatus(ctx, r, cluster, func(c *kubermaticv1.Cluster) {
+		// Remove the health status in Cluster CR
+		c.Status.ExtendedHealth.MLAGateway = nil
+		if resourceDeletionErr != nil && !apierrors.IsNotFound(resourceDeletionErr) {
+			down := kubermaticv1.HealthStatusDown
+			c.Status.ExtendedHealth.MLAGateway = &down
+		}
+	})
+}
+
+func (r *datasourceGrafanaController) handleDeletion(ctx context.Context, cluster *kubermaticv1.Cluster, grafanaClient *grafanasdk.Client) error {
 	if grafanaClient != nil {
 		// that's mostly means that Grafana organization doesn't exists anymore
-		if status, err := grafanaClient.DeleteDatasourceByUID(ctx, getDatasourceUIDForCluster(lokiType, cluster)); err != nil {
+		// ErrNotFound is tolerated below because the datasource may already be
+		// gone, e.g. removed together with its org or by an earlier attempt
+		if status, err := grafanaClient.DeleteDatasourceByUID(ctx, getDatasourceUIDForCluster(alertmanagerType, cluster)); err != nil && !errors.As(err, &grafanasdk.ErrNotFound{}) {
 			return fmt.Errorf("unable to delete datasource: %w (status: %s, message: %s)",
-				err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
+				err, ptr.Deref(status.Status, "no status"), ptr.Deref(status.Message, "no message"))
 		}
-		if status, err := grafanaClient.DeleteDatasourceByUID(ctx, getDatasourceUIDForCluster(prometheusType, cluster)); err != nil {
+		if status, err := grafanaClient.DeleteDatasourceByUID(ctx, getDatasourceUIDForCluster(lokiType, cluster)); err != nil && !errors.As(err, &grafanasdk.ErrNotFound{}) {
 			return fmt.Errorf("unable to delete datasource: %w (status: %s, message: %s)",
-				err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
+				err, ptr.Deref(status.Status, "no status"), ptr.Deref(status.Message, "no message"))
+		}
+		if status, err := grafanaClient.DeleteDatasourceByUID(ctx, getDatasourceUIDForCluster(PrometheusType, cluster)); err != nil && !errors.As(err, &grafanasdk.ErrNotFound{}) {
+			return fmt.Errorf("unable to delete datasource: %w (status: %s, message: %s)",
+				err, ptr.Deref(status.Status, "no status"), ptr.Deref(status.Message, "no message"))
 		}
 	}
-
-	if cluster.DeletionTimestamp.IsZero() {
+	if cluster.DeletionTimestamp.IsZero() && cluster.Status.NamespaceName != "" {
 		for _, resource := range ResourcesOnDeletion(cluster.Status.NamespaceName) {
-			if err := r.Client.Delete(ctx, resource); err != nil && !apiErrors.IsNotFound(err) {
-				return fmt.Errorf("failed to delete %s: %v", resource.GetName(), err)
+			err := r.Delete(ctx, resource)
+			// Update Health status even in case of error
+			// If any resources could not be deleted (configmap, secret,.. not only deployment)
+			// The status will be kubermaticv1.HealthStatusDown until everything is cleaned up.
+			// Then the status will be removed
+			if errH := r.cleanUpMLAGatewayHealthStatus(ctx, cluster, err); errH != nil {
+				return fmt.Errorf("failed to update mlaGateway status in cluster: %w", errH)
+			}
+			if err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("failed to delete %s: %w", resource.GetName(), err)
 			}
 		}
 	}
 
-	if kubernetes.HasFinalizer(cluster, mlaFinalizer) {
-		kubernetes.RemoveFinalizer(cluster, mlaFinalizer)
-		if err := r.Update(ctx, cluster); err != nil {
-			return fmt.Errorf("updating Cluster: %w", err)
-		}
+	return kubernetes.TryRemoveFinalizer(ctx, r, cluster, mlaFinalizer)
+}
+
+func (r *datasourceGrafanaController) mlaGatewayHealth(ctx context.Context, cluster *kubermaticv1.Cluster) error {
+	mlaGatewayHealth, err := resources.HealthyDeployment(ctx, r, types.NamespacedName{Namespace: cluster.Status.NamespaceName, Name: gatewayName}, 1)
+	if err != nil {
+		return fmt.Errorf("failed to get dep health %s: %w", resources.MLAMonitoringAgentDeploymentName, err)
+	}
+
+	err = controllerutil.UpdateClusterStatus(ctx, r, cluster, func(c *kubermaticv1.Cluster) {
+		c.Status.ExtendedHealth.MLAGateway = &mlaGatewayHealth
+	})
+	if err != nil {
+		return fmt.Errorf("error patching cluster health status: %w", err)
 	}
 
 	return nil

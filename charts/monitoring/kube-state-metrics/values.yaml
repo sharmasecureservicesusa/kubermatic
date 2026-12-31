@@ -12,38 +12,90 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-kubeStateMetrics:
-  image:
-    repository: k8s.gcr.io/kube-state-metrics/kube-state-metrics
-    tag: v2.2.0
+# More options can be found on the Upstream values file:
+# https://github.com/prometheus-community/helm-charts/blob/main/charts/kube-state-metrics/values.yaml
+
+kube-state-metrics:
+  fullnameOverride: kube-state-metrics
+  imagePullSecrets: []
   resources:
     requests:
-      cpu: 250m
-      memory: 32Mi
-    limits:
-      cpu: 1
+      cpu: 3m
       memory: 128Mi
+    limits:
+      cpu: 2
+      memory: 384Mi
 
-  resizer:
-    image:
-      repository: gcr.io/google_containers/addon-resizer
-      tag: '1.8.4' # is still the recommended version
-    resources:
-      requests:
-        cpu: 50m
-        memory: 32Mi
-      limits:
-        cpu: 100m
-        memory: 48Mi
+  # List of additional cli arguments to configure kube-state-metrics
+  # all the possible args can be found here: https://github.com/kubernetes/kube-state-metrics/blob/main/docs/developer/cli-arguments.md
+  extraArgs:
+  - --metric-labels-allowlist=pods=[app.kubernetes.io/name,app.kubernetes.io/component,app.kubernetes.io/instance,component,part-of,app,unit],deployments=[app.kubernetes.io/name,app.kubernetes.io/component,app.kubernetes.io/instance],persistentvolumeclaims=[excluded-from-alerts]
+
+  podAnnotations:
+    prometheus.io/scrape: 'true'
+    prometheus.io/port: '8080'
+    fluentbit.io/parser: glog
+    cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: tmp
+
+  serviceAccount:
+    # If false then the user will opt out of automounting API credentials.
+    automountServiceAccountToken: false
+
+  rbac:
+    # Add permissions for CustomResources' apiGroups in Role/ClusterRole. Should be used in conjunction with Custom Resource State Metrics configuration
+    # Example:
+    # - apiGroups: ["monitoring.coreos.com"]
+    #   resources: ["prometheuses"]
+    #   verbs: ["list", "watch"]
+    extraRules: []
+
+  # Enabling support for customResourceState, will create a configMap including your config that will be read from kube-state-metrics
+  customResourceState:
+    enabled: false
+    # Add ClusterRole permissions to list/watch the customResources defined in the config to rbac.extraRules
+    config: {}
 
   nodeSelector: {}
+  
   affinity:
     podAntiAffinity:
       preferredDuringSchedulingIgnoredDuringExecution:
       - podAffinityTerm:
           labelSelector:
             matchLabels:
-              app: kube-state-metrics
+              app.kubernetes.io/name: kube-state-metrics
           topologyKey: kubernetes.io/hostname
         weight: 100
+  
   tolerations: []
+
+  # Ref: https://kubernetes.io/docs/tasks/run-application/configure-pdb/
+  podDisruptionBudget:
+    maxUnavailable: 1
+
+  # Add /tmp as emptyDir, because readOnlyRootFilesystem is used.
+  volumes:
+  - name: tmp
+    emptyDir: {}
+
+  volumeMounts:
+  - name: tmp
+    mountPath: /tmp
+
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+      - ALL
+    readOnlyRootFilesystem: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    enabled: false
+
+  selfMonitor:
+    enabled: true

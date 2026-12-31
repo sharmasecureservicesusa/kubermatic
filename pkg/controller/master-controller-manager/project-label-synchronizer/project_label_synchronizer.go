@@ -19,20 +19,21 @@ package projectlabelsynchronizer
 import (
 	"context"
 	"fmt"
-	"time"
+	"maps"
 
 	"go.uber.org/zap"
 
-	controllerutil "k8c.io/kubermatic/v2/pkg/controller/util"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/controller/util"
+	kuberneteshelper "k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/util/workerlabel"
 
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
-	utilerrors "k8s.io/apimachinery/pkg/util/errors"
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	kerrors "k8s.io/apimachinery/pkg/util/errors"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -41,27 +42,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
-const ControllerName = "kubermatic_project_label_synchronizer"
+const ControllerName = "kkp-project-label-synchronizer"
 
 type reconciler struct {
 	log                     *zap.SugaredLogger
 	masterClient            ctrlruntimeclient.Client
-	seedClients             map[string]ctrlruntimeclient.Client
+	seedClients             kuberneteshelper.SeedClientMap
 	workerNameLabelSelector labels.Selector
 }
 
 // requestFromCluster returns a reconcile.Request for the project the given
 // cluster belongs to, if any.
-func requestFromCluster(log *zap.SugaredLogger) handler.EventHandler {
-	return handler.EnqueueRequestsFromMapFunc(func(mo ctrlruntimeclient.Object) []reconcile.Request {
-		cluster, ok := mo.(*kubermaticv1.Cluster)
-		if !ok {
-			err := fmt.Errorf("Object was not a cluster but a %T", mo)
-			log.Error(err)
-			utilruntime.HandleError(err)
-			return nil
-		}
-
+func requestFromCluster(log *zap.SugaredLogger) handler.TypedEventHandler[*kubermaticv1.Cluster, reconcile.Request] {
+	return handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, cluster *kubermaticv1.Cluster) []reconcile.Request {
 		labelValue, hasLabel := cluster.Labels[kubermaticv1.ProjectIDLabelKey]
 		if !hasLabel {
 			log.Debugw("Cluster has no project label", "cluster", cluster.Name)
@@ -74,7 +67,6 @@ func requestFromCluster(log *zap.SugaredLogger) handler.EventHandler {
 }
 
 func Add(
-	ctx context.Context,
 	masterManager manager.Manager,
 	seedManagers map[string]manager.Manager,
 	log *zap.SugaredLogger,
@@ -83,43 +75,41 @@ func Add(
 ) error {
 	workerSelector, err := workerlabel.LabelSelector(workerName)
 	if err != nil {
-		return fmt.Errorf("failed to build worker-name selector: %v", err)
+		return fmt.Errorf("failed to build worker-name selector: %w", err)
 	}
 
 	log = log.Named(ControllerName)
 	r := &reconciler{
 		log:                     log,
 		masterClient:            masterManager.GetClient(),
-		seedClients:             map[string]ctrlruntimeclient.Client{},
+		seedClients:             kuberneteshelper.SeedClientMap{},
 		workerNameLabelSelector: workerSelector,
 	}
 
-	ctrlOpts := controller.Options{
-		Reconciler:              r,
-		MaxConcurrentReconciles: numWorkers,
-	}
-	c, err := controller.New(ControllerName, masterManager, ctrlOpts)
-	if err != nil {
-		return fmt.Errorf("failed to construct controller: %v", err)
-	}
+	bldr := builder.ControllerManagedBy(masterManager).
+		Named(ControllerName).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: numWorkers,
+		}).
+		For(&kubermaticv1.Project{})
+
+	workerNamePred := workerlabel.TypedPredicate[*kubermaticv1.Cluster](workerName)
+	handler := requestFromCluster(log)
 
 	for seedName, seedManager := range seedManagers {
 		r.seedClients[seedName] = seedManager.GetClient()
 
-		seedClusterWatch := &source.Kind{Type: &kubermaticv1.Cluster{}}
-		if err := seedClusterWatch.InjectCache(seedManager.GetCache()); err != nil {
-			return fmt.Errorf("failed to inject cache for seed %q into watch: %v", seedName, err)
-		}
-		if err := c.Watch(seedClusterWatch, requestFromCluster(log), workerlabel.Predicates(workerName)); err != nil {
-			return fmt.Errorf("failed to watch clusters in seed %q: %v", seedName, err)
-		}
+		bldr.WatchesRawSource(source.Kind(
+			seedManager.GetCache(),
+			&kubermaticv1.Cluster{},
+			handler,
+			workerNamePred,
+		))
 	}
 
-	if err := c.Watch(&source.Kind{Type: &kubermaticv1.Project{}}, &handler.EnqueueRequestForObject{}); err != nil {
-		return fmt.Errorf("failed to watch projects: %v", err)
-	}
+	_, err = bldr.Build(r)
 
-	return nil
+	return err
 }
 
 func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
@@ -127,39 +117,30 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	log.Debug("Processing")
 
 	err := r.reconcile(ctx, log, request)
-	if controllerutil.IsCacheNotStarted(err) {
-		return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
-	}
-	if err != nil {
-		log.Errorw("ReconcilingError", zap.Error(err))
-	}
+
 	return reconcile.Result{}, err
 }
 
 func (r *reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, request reconcile.Request) error {
 	project := &kubermaticv1.Project{}
 	if err := r.masterClient.Get(ctx, request.NamespacedName, project); err != nil {
-		if controllerutil.IsCacheNotStarted(err) {
-			return err
-		}
-
-		if kerrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			log.Debug("Didn't find project, returning")
 			return nil
 		}
 
-		return fmt.Errorf("failed to get project %s: %v", request.Name, err)
+		return fmt.Errorf("failed to get project %s: %w", request.Name, err)
 	}
 
-	if len(project.Labels) == 0 {
-		log.Debug("Project has no labels, nothing to do")
+	if project.Status.Phase == "" {
+		log.Debug("Project has no phase set in its status, skipping reconciling")
 		return nil
 	}
 
 	workerNameLabelSelectorRequirements, _ := r.workerNameLabelSelector.Requirements()
 	projectLabelRequirement, err := labels.NewRequirement(kubermaticv1.ProjectIDLabelKey, selection.Equals, []string{project.Name})
 	if err != nil {
-		return fmt.Errorf("failed to construct label requirement for project: %v", err)
+		return fmt.Errorf("failed to construct label requirement for project: %w", err)
 	}
 
 	listOpts := &ctrlruntimeclient.ListOptions{
@@ -174,12 +155,7 @@ func (r *reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, requ
 
 		unfilteredClusters := &kubermaticv1.ClusterList{}
 		if err := seedClient.List(ctx, unfilteredClusters, listOpts); err != nil {
-			if controllerutil.IsCacheNotStarted(err) {
-				log.Debug("cache for seed client was not yet started, cannot list Clusters")
-			} else {
-				errs = append(errs, fmt.Errorf("failed to list clusters in seed %q: %v", seedName, err))
-			}
-
+			errs = append(errs, fmt.Errorf("failed to list clusters in seed %q: %w", seedName, err))
 			continue
 		}
 
@@ -187,21 +163,31 @@ func (r *reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, requ
 		for _, cluster := range filteredClusters {
 			log := log.With("cluster", cluster.Name)
 			changed, newClusterLabels := getLabelsForCluster(log, cluster.ObjectMeta.DeepCopy().Labels, project.Labels)
-			if !changed {
-				log.Debug("Labels on cluster are already up to date")
+			if changed {
+				oldCluster := cluster.DeepCopy()
+				cluster.Labels = newClusterLabels
+				log.Debug("Updating labels on cluster")
+				if err := seedClient.Patch(ctx, cluster, ctrlruntimeclient.MergeFrom(oldCluster)); err != nil {
+					errs = append(errs, fmt.Errorf("failed to update cluster %q", cluster.Name))
+				}
+			}
+
+			// Checked separately: the cluster labels can already match the Project labels,
+			// and labels removed from the Project stay in the cluster labels.
+			inheritedLabels := getInheritedLabels(project.Labels)
+			if maps.Equal(cluster.Status.InheritedLabels, inheritedLabels) {
+				log.Debug("Inherited labels on cluster are already up to date")
 				continue
 			}
-			oldCluster := cluster.DeepCopy()
-			cluster.Labels = newClusterLabels
-			cluster.Status.InheritedLabels = getInheritedLabels(project.Labels)
-			log.Debug("Updating labels on cluster")
-			if err := seedClient.Patch(ctx, cluster, ctrlruntimeclient.MergeFrom(oldCluster)); err != nil {
-				errs = append(errs, fmt.Errorf("failed to update cluster %q", cluster.Name))
+			if err := util.UpdateClusterStatus(ctx, seedClient, cluster, func(c *kubermaticv1.Cluster) {
+				c.Status.InheritedLabels = inheritedLabels
+			}); err != nil {
+				errs = append(errs, fmt.Errorf("failed to update status on cluster %q: %w", cluster.Name, err))
 			}
 		}
 	}
 
-	return utilerrors.NewAggregate(errs)
+	return kerrors.NewAggregate(errs)
 }
 
 func (r *reconciler) filterClustersByProjectID(
@@ -229,9 +215,8 @@ func getLabelsForCluster(
 	clusterLabels map[string]string,
 	projectLabels map[string]string,
 ) (changed bool, newClusterLabels map[string]string) {
-	// They shouldn't be nil as we skip projects without labels
-	// and need a label on the cluster to associate it to a project
-	// but better be safe than panicking.
+	// They shouldn't be nil as we need a label on the cluster to associate
+	// it to a project, but better be safe than panicking.
 	if clusterLabels == nil {
 		clusterLabels = map[string]string{}
 	}

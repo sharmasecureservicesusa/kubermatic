@@ -20,33 +20,34 @@ import (
 	"fmt"
 	"strings"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/resources"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const (
-	// OwnerGroupNamePrefix represents owners group prefix
+	// OwnerGroupNamePrefix represents owners group prefix.
 	OwnerGroupNamePrefix = "owners"
 
-	// EditorGroupNamePrefix represents editors group prefix
+	// EditorGroupNamePrefix represents editors group prefix.
 	EditorGroupNamePrefix = "editors"
 
-	// ViewerGroupNamePrefix represents viewers group prefix
+	// ViewerGroupNamePrefix represents viewers group prefix.
 	ViewerGroupNamePrefix = "viewers"
 
 	// ProjectManagerGroupNamePrefix represents project managers group prefix.
 	// Can create, update and delete projects and add/remove members & service accounts.
 	ProjectManagerGroupNamePrefix = "projectmanagers"
 
-	// RBACResourcesNamePrefix represents kubermatic group prefix
+	// RBACResourcesNamePrefix represents kubermatic group prefix.
 	RBACResourcesNamePrefix = "kubermatic"
 )
 
 const (
-	saSecretsNamespaceName = "kubermatic"
-
+	saSecretsNamespaceName              = "kubermatic"
 	alertmanagerName                    = "alertmanager"
 	defaultAlertmanagerConfigSecretName = "alertmanager"
 
@@ -57,7 +58,7 @@ const (
 //
 // Note:
 // adding a new group also requires updating generateVerbsForNamedResource method.
-// the actual names of groups are different see generateActualGroupNameFor function
+// the actual names of groups are different see generateActualGroupNameFor function.
 var AllGroupsPrefixes = []string{
 	OwnerGroupNamePrefix,
 	EditorGroupNamePrefix,
@@ -70,7 +71,7 @@ func GenerateActualGroupNameFor(projectName, groupName string) string {
 	return fmt.Sprintf("%s-%s", groupName, projectName)
 }
 
-// ExtractGroupPrefix extracts only group prefix from the given group name
+// ExtractGroupPrefix extracts only group prefix from the given group name.
 func ExtractGroupPrefix(groupName string) string {
 	ret := strings.Split(groupName, "-")
 	if len(ret) > 0 {
@@ -106,14 +107,15 @@ func generateRBACRoleNameForClusterNamespaceNamedResource(kind, resourceName, gr
 
 // generateClusterRBACRoleNamedResource generates ClusterRole for a named resource.
 // named resources have its rules set to a resource with the given name for example:
-// the following rule allows reading a ConfigMap named “my-config”
-//  rules:
-//   - apiGroups: [""]
-//   resources: ["configmaps"]
-//   resourceNames: ["my-config"]
-//   verbs: ["get"]
+// the following rule allows reading a ConfigMap named "my-config"
 //
-// Note that for some kinds we don't want to generate ClusterRole in that case a nil cluster resource will be returned without an error
+//	rules:
+//	 - apiGroups: [""]
+//	   resources: ["configmaps"]
+//	   resourceNames: ["my-config"]
+//	   verbs: ["get"]
+//
+// Note that for some kinds we don't want to generate ClusterRole in that case a nil cluster resource will be returned without an error.
 func generateClusterRBACRoleNamedResource(kind, groupName, policyResource, policyAPIGroups, policyResourceName string, oRef metav1.OwnerReference) (*rbacv1.ClusterRole, error) {
 	verbs, err := generateVerbsForNamedResource(groupName, kind)
 	if err != nil {
@@ -126,6 +128,9 @@ func generateClusterRBACRoleNamedResource(kind, groupName, policyResource, polic
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            generateRBACRoleNameForNamedResource(kind, policyResourceName, groupName),
 			OwnerReferences: []metav1.OwnerReference{oRef},
+			Labels: map[string]string{
+				kubermaticv1.AuthZRoleLabel: groupName,
+			},
 		},
 		Rules: []rbacv1.PolicyRule{
 			{
@@ -140,7 +145,7 @@ func generateClusterRBACRoleNamedResource(kind, groupName, policyResource, polic
 }
 
 // generateClusterRBACRoleBindingNamedResource generates ClusterRoleBiding for the given group
-// that will be bound to the corresponding ClusterRole
+// that will be bound to the corresponding ClusterRole.
 func generateClusterRBACRoleBindingNamedResource(kind, resourceName, groupName string, oRef metav1.OwnerReference) *rbacv1.ClusterRoleBinding {
 	binding := &rbacv1.ClusterRoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
@@ -164,7 +169,7 @@ func generateClusterRBACRoleBindingNamedResource(kind, resourceName, groupName s
 }
 
 // generateClusterRBACRoleForResource generates ClusterRole for the given resource
-// Note that for some groups we don't want to generate ClusterRole in that case a nil will be returned
+// Note that for some groups we don't want to generate ClusterRole in that case a nil will be returned.
 func generateClusterRBACRoleForResource(groupName, policyResource, policyAPIGroups, kind string) (*rbacv1.ClusterRole, error) {
 	verbs, err := generateVerbsForResource(groupName, kind)
 	if err != nil {
@@ -176,6 +181,9 @@ func generateClusterRBACRoleForResource(groupName, policyResource, policyAPIGrou
 	role := &rbacv1.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: generateRBACRoleNameForResources(policyResource, groupName),
+			Labels: map[string]string{
+				kubermaticv1.AuthZRoleLabel: groupName,
+			},
 		},
 		Rules: []rbacv1.PolicyRule{
 			{
@@ -209,8 +217,8 @@ func generateClusterRBACRoleBindingForResource(resourceName, groupName string) *
 	return binding
 }
 
-// generateClusterRBACRoleBindingForResourceWithServiceAccount creates a ClusterRoleBinding with a ServiceAccount as a subject, instead of a group
-func generateClusterRBACRoleBindingForResourceWithServiceAccount(resourceName, kind, groupName, sa, namespace string, oRef metav1.OwnerReference) *rbacv1.ClusterRoleBinding {
+// generateEtcdRBACRoleBindingForResourceWithServiceAccount creates a ClusterRoleBinding with etcd-launcher ServiceAccounts as a subject.
+func generateEtcdRBACRoleBindingForResourceWithServiceAccount(resourceName, kind, groupName, clusterName, sa, namespace string, oRef metav1.OwnerReference) *rbacv1.ClusterRoleBinding {
 	binding := &rbacv1.ClusterRoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            generateRBACRoleNameForNamedResourceWithServiceAccount(kind, resourceName, sa),
@@ -222,6 +230,12 @@ func generateClusterRBACRoleBindingForResourceWithServiceAccount(resourceName, k
 				Kind:      rbacv1.ServiceAccountKind,
 				Name:      sa,
 				Namespace: namespace,
+			},
+			{
+				APIGroup:  "",
+				Kind:      rbacv1.ServiceAccountKind,
+				Name:      fmt.Sprintf("%s-%s", sa, clusterName),
+				Namespace: metav1.NamespaceSystem,
 			},
 		},
 		RoleRef: rbacv1.RoleRef{
@@ -256,8 +270,8 @@ func generateRBACRoleBindingForResource(resourceName, groupName, namespace strin
 }
 
 // generateRBACRoleForResource generates Role for the given resource in the given namespace
-// Note that for some groups we don't want to generate Role in that case a nil will be returned
-func generateRBACRoleForResource(groupName, policyResource, policyAPIGroups, kind string, namespace string) (*rbacv1.Role, error) {
+// Note that for some groups we don't want to generate Role in that case a nil will be returned.
+func generateRBACRoleForResource(groupName, policyResource, policyAPIGroups, kind, namespace string) (*rbacv1.Role, error) {
 	verbs, err := generateVerbsForNamespacedResource(groupName, kind, namespace)
 	if err != nil {
 		return nil, err
@@ -269,6 +283,9 @@ func generateRBACRoleForResource(groupName, policyResource, policyAPIGroups, kin
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      generateRBACRoleNameForResources(policyResource, groupName),
 			Namespace: namespace,
+			Labels: map[string]string{
+				kubermaticv1.AuthZRoleLabel: groupName,
+			},
 		},
 		Rules: []rbacv1.PolicyRule{
 			{
@@ -283,15 +300,16 @@ func generateRBACRoleForResource(groupName, policyResource, policyAPIGroups, kin
 
 // generateRBACRoleNamedResource generates Role for a named resource.
 // named resources have its rules set to a resource with the given name for example:
-// the following rule allows reading a ConfigMap named “my-config”
-//  rules:
-//   - apiGroups: [""]
-//   resources: ["configmaps"]
-//   resourceNames: ["my-config"]
-//   verbs: ["get"]
+// the following rule allows reading a ConfigMap named "my-config"
 //
-// Note that for some kinds we don't want to generate Role in that case a nil cluster resource will be returned without an error
-func generateRBACRoleNamedResource(kind, groupName, policyResource, policyAPIGroups, policyResourceName string, namespace string, oRef metav1.OwnerReference) (*rbacv1.Role, error) {
+//	rules:
+//	 - apiGroups: [""]
+//	   resources: ["configmaps"]
+//	   resourceNames: ["my-config"]
+//	   verbs: ["get"]
+//
+// Note that for some kinds we don't want to generate Role in that case a nil cluster resource will be returned without an error.
+func generateRBACRoleNamedResource(kind, groupName, policyResource, policyAPIGroups, policyResourceName, namespace string, oRef metav1.OwnerReference) (*rbacv1.Role, error) {
 	verbs, err := generateVerbsForNamedResourceInNamespace(groupName, kind, namespace)
 	if err != nil {
 		return nil, err
@@ -304,6 +322,9 @@ func generateRBACRoleNamedResource(kind, groupName, policyResource, policyAPIGro
 			Name:            generateRBACRoleNameForNamedResource(kind, policyResourceName, groupName),
 			OwnerReferences: []metav1.OwnerReference{oRef},
 			Namespace:       namespace,
+			Labels: map[string]string{
+				kubermaticv1.AuthZRoleLabel: groupName,
+			},
 		},
 		Rules: []rbacv1.PolicyRule{
 			{
@@ -318,7 +339,7 @@ func generateRBACRoleNamedResource(kind, groupName, policyResource, policyAPIGro
 }
 
 // generateRBACRoleBindingNamedResource generates RoleBiding for the given group
-// that will be bound to the corresponding Role
+// that will be bound to the corresponding Role.
 func generateRBACRoleBindingNamedResource(kind, resourceName, groupName, namespace string, oRef metav1.OwnerReference) *rbacv1.RoleBinding {
 	binding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
@@ -343,7 +364,7 @@ func generateRBACRoleBindingNamedResource(kind, resourceName, groupName, namespa
 }
 
 // generateRBACRoleForClusterNamespaceResource generates per-cluster Role for the given cluster in the cluster namespace
-// Note that for some groups we don't want to generate Role in that case a nil will be returned
+// Note that for some groups we don't want to generate Role in that case a nil will be returned.
 func generateRBACRoleForClusterNamespaceResource(cluster *kubermaticv1.Cluster, groupName, policyResource, policyAPIGroups, kind string) (*rbacv1.Role, error) {
 	verbs, err := generateVerbsForClusterNamespaceResource(cluster, groupName, kind)
 	if err != nil {
@@ -356,6 +377,9 @@ func generateRBACRoleForClusterNamespaceResource(cluster *kubermaticv1.Cluster, 
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      generateRBACRoleNameForClusterNamespaceResource(kind, groupName),
 			Namespace: cluster.Status.NamespaceName,
+			Labels: map[string]string{
+				kubermaticv1.AuthZRoleLabel: groupName,
+			},
 		},
 		Rules: []rbacv1.PolicyRule{
 			{
@@ -368,7 +392,7 @@ func generateRBACRoleForClusterNamespaceResource(cluster *kubermaticv1.Cluster, 
 	return role, nil
 }
 
-// generateRBACRoleBindingForClusterNamespaceResource generates per-cluster RoleBinding for the given cluster in the cluster namespace
+// generateRBACRoleBindingForClusterNamespaceResource generates per-cluster RoleBinding for the given cluster in the cluster namespace.
 func generateRBACRoleBindingForClusterNamespaceResource(cluster *kubermaticv1.Cluster, groupName, kind string) *rbacv1.RoleBinding {
 	binding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
@@ -392,7 +416,7 @@ func generateRBACRoleBindingForClusterNamespaceResource(cluster *kubermaticv1.Cl
 }
 
 // generateRBACRoleForClusterNamespaceNamedResource generates per-cluster Role of named resource for the given cluster in the cluster namespace
-// Note that for some groups we don't want to generate Role in that case a nil will be returned
+// Note that for some groups we don't want to generate Role in that case a nil will be returned.
 func generateRBACRoleForClusterNamespaceNamedResource(cluster *kubermaticv1.Cluster, groupName, policyAPIGroups, policyResource, kind, resourceName string) (*rbacv1.Role, error) {
 	verbs, err := generateVerbsForClusterNamespaceNamedResource(cluster, groupName, kind, resourceName)
 	if err != nil {
@@ -405,6 +429,9 @@ func generateRBACRoleForClusterNamespaceNamedResource(cluster *kubermaticv1.Clus
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      generateRBACRoleNameForClusterNamespaceNamedResource(kind, resourceName, groupName),
 			Namespace: cluster.Status.NamespaceName,
+			Labels: map[string]string{
+				kubermaticv1.AuthZRoleLabel: groupName,
+			},
 		},
 		Rules: []rbacv1.PolicyRule{
 			{
@@ -418,7 +445,7 @@ func generateRBACRoleForClusterNamespaceNamedResource(cluster *kubermaticv1.Clus
 	return role, nil
 }
 
-// generateRBACRoleBindingForClusterNamespaceNamedResource generates per-cluster RoleBinding for the given cluster in the cluster namespace
+// generateRBACRoleBindingForClusterNamespaceNamedResource generates per-cluster RoleBinding for the given cluster in the cluster namespace.
 func generateRBACRoleBindingForClusterNamespaceNamedResource(cluster *kubermaticv1.Cluster, groupName, kind, resourceName string) *rbacv1.RoleBinding {
 	binding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
@@ -441,7 +468,7 @@ func generateRBACRoleBindingForClusterNamespaceNamedResource(cluster *kubermatic
 	return binding
 }
 
-// generateRBACRoleForClusterNamespaceResourceAndServiceAccount generates per-cluster Role for the given cluster and service account in the cluster namespace
+// generateRBACRoleForClusterNamespaceResourceAndServiceAccount generates per-cluster Role for the given cluster and service account in the cluster namespace.
 func generateRBACRoleForClusterNamespaceResourceAndServiceAccount(cluster *kubermaticv1.Cluster, verbs []string, serviceAccountName, policyResource, policyAPIGroups, kind string) (*rbacv1.Role, error) {
 	role := &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{
@@ -459,8 +486,8 @@ func generateRBACRoleForClusterNamespaceResourceAndServiceAccount(cluster *kuber
 	return role, nil
 }
 
-// generateRBACRoleBindingForClusterNamespaceResourceAndServiceAccount generates per-cluster RoleBinding for the given cluster and service account in the cluster namespace
-func generateRBACRoleBindingForClusterNamespaceResourceAndServiceAccount(cluster *kubermaticv1.Cluster, serviceAccountName, kind string) *rbacv1.RoleBinding {
+// generateRBACRoleBindingForEtcdLauncherServiceAccount generates per-cluster RoleBinding for the given cluster and service account in the cluster namespace.
+func generateRBACRoleBindingForEtcdLauncherServiceAccount(cluster *kubermaticv1.Cluster, serviceAccountName, kind string) *rbacv1.RoleBinding {
 	binding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      generateRBACRoleNameForClusterNamespaceResourceAndServiceAccount(kind, serviceAccountName),
@@ -473,6 +500,12 @@ func generateRBACRoleBindingForClusterNamespaceResourceAndServiceAccount(cluster
 				Name:      serviceAccountName,
 				Namespace: cluster.Status.NamespaceName,
 			},
+			{
+				APIGroup:  "",
+				Kind:      rbacv1.ServiceAccountKind,
+				Name:      fmt.Sprintf("%s-%s", serviceAccountName, cluster.Name),
+				Namespace: metav1.NamespaceSystem,
+			},
 		},
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: rbacv1.GroupName,
@@ -484,8 +517,11 @@ func generateRBACRoleBindingForClusterNamespaceResourceAndServiceAccount(cluster
 }
 
 // generateVerbsForNamedResource generates a set of verbs for a named resource
-// for example a "cluster" named "beefy-john"
+// for example a "cluster" named "beefy-john".
 func generateVerbsForNamedResource(groupName, resourceKind string) ([]string, error) {
+	if resourceKind == kubermaticv1.ResourceQuotaKindName {
+		return []string{"get"}, nil
+	}
 	// verbs for owners
 	//
 	// owners of a named resource
@@ -495,58 +531,70 @@ func generateVerbsForNamedResource(groupName, resourceKind string) ([]string, er
 
 	// verbs for editors
 	//
-	// editors of a project
-	// special case - editors are not allowed to delete a project
-	if strings.HasPrefix(groupName, EditorGroupNamePrefix) && resourceKind == kubermaticv1.ProjectKindName {
-		return []string{"get", "update", "patch"}, nil
-	}
-	// special case - editors are not allowed to interact with members of a project (UserProjectBinding)
-	if strings.HasPrefix(groupName, EditorGroupNamePrefix) && resourceKind == kubermaticv1.UserProjectBindingKind {
-		return nil, nil
-	}
-	// special case - editors are not allowed to interact with service accounts (User)
-	if strings.HasPrefix(groupName, EditorGroupNamePrefix) && resourceKind == kubermaticv1.UserKindName {
-		return nil, nil
-	}
-
-	// editors of a named resource
 	if strings.HasPrefix(groupName, EditorGroupNamePrefix) {
+		// editors of a project
+		// special case - editors are not allowed to delete a project
+		if resourceKind == kubermaticv1.ProjectKindName {
+			return []string{"get", "update", "patch"}, nil
+		}
+
+		// special case - editors are not allowed to interact with members of a project (UserProjectBinding, GroupProjectBinding)
+		if resourceKind == kubermaticv1.UserProjectBindingKind || resourceKind == kubermaticv1.GroupProjectBindingKind {
+			return nil, nil
+		}
+
+		// special case - editors are not allowed to interact with service accounts (User)
+		if resourceKind == kubermaticv1.UserKindName {
+			return nil, nil
+		}
+
+		// editors of a named resource
 		return []string{"get", "update", "patch", "delete"}, nil
 	}
 
 	// verbs for viewers
 	//
-	// viewers of a named resource
-	// special case - viewers are not allowed to interact with members of a project (UserProjectBinding)
-	if strings.HasPrefix(groupName, ViewerGroupNamePrefix) && resourceKind == kubermaticv1.UserProjectBindingKind {
-		return nil, nil
-	}
-	// special case - viewers are not allowed to interact with service accounts (User)
-	if strings.HasPrefix(groupName, ViewerGroupNamePrefix) && resourceKind == kubermaticv1.UserKindName {
-		return nil, nil
-	}
 	if strings.HasPrefix(groupName, ViewerGroupNamePrefix) {
+		// viewers of a named resource
+		// special case - viewers are not allowed to interact with members of a project (UserProjectBinding, GroupProjectBinding)
+		if resourceKind == kubermaticv1.UserProjectBindingKind || resourceKind == kubermaticv1.GroupProjectBindingKind {
+			return nil, nil
+		}
+
+		// special case - viewers are not allowed to interact with service accounts (User)
+		if resourceKind == kubermaticv1.UserKindName {
+			return nil, nil
+		}
+
 		return []string{"get"}, nil
 	}
 
 	// verbs for projectmanagers
 	//
-	// special case - projectmanagers are not allowed to interact with clusters
-	if strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix) && resourceKind == kubermaticv1.ClusterKindName {
-		return nil, nil
-	}
-	if strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix) && resourceKind == kubermaticv1.ExternalClusterKind {
-		return nil, nil
-	}
-	if strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix) && resourceKind == kubermaticv1.ClusterTemplateInstanceKindName {
-		return nil, nil
-	}
 	if strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix) {
+		// special cases - projectmanagers are not allowed to interact with clusters
+		if resourceKind == kubermaticv1.ClusterKindName {
+			return nil, nil
+		}
+
+		if resourceKind == kubermaticv1.ExternalClusterKind {
+			return nil, nil
+		}
+
+		if resourceKind == kubermaticv1.ClusterTemplateInstanceKindName {
+			return nil, nil
+		}
+
+		// special case - projectmanagers are not allowed to interact with Kyverno policy templates
+		if resourceKind == kubermaticv1.PolicyTemplateKind {
+			return nil, nil
+		}
+
 		return []string{"get", "update", "patch", "delete"}, nil
 	}
 
 	// unknown group passed
-	return nil, fmt.Errorf("unable to generate verbs, unknown group name passed in = %s", groupName)
+	return nil, fmt.Errorf("unable to generate verbs, unknown group name %q passed in", groupName)
 }
 
 // generateVerbsForResource generates verbs for a resource for example "cluster"
@@ -560,6 +608,15 @@ func generateVerbsForResource(groupName, resourceKind string) ([]string, error) 
 	case strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix) && resourceKind == kubermaticv1.UserProjectBindingKind:
 		return []string{"create"}, nil
 	case resourceKind == kubermaticv1.UserProjectBindingKind:
+		return nil, nil
+	}
+
+	// special case - only the owners of a project can bind groups to it
+	//
+	switch {
+	case strings.HasPrefix(groupName, OwnerGroupNamePrefix) && resourceKind == kubermaticv1.GroupProjectBindingKind:
+		return []string{"create"}, nil
+	case resourceKind == kubermaticv1.GroupProjectBindingKind:
 		return nil, nil
 	}
 
@@ -596,57 +653,108 @@ func generateVerbsForResource(groupName, resourceKind string) ([]string, error) 
 	}
 
 	// unknown group passed
-	return nil, fmt.Errorf("unable to generate verbs, unknown group name passed in = %s", groupName)
+	return nil, fmt.Errorf("unable to generate verbs, unknown group name %q given", groupName)
 }
 
 func generateVerbsForNamespacedResource(groupName, resourceKind, namespace string) ([]string, error) {
-	// special case - only the owners of a project and project managers can create secrets in "saSecretsNamespaceName" namespace
+	// special case - only the owners of a project and project managers can create secrets in "kubermatic" namespace
 	//
-	if namespace == saSecretsNamespaceName {
-		switch {
-		case strings.HasPrefix(groupName, OwnerGroupNamePrefix) && resourceKind == secretV1Kind:
-			return []string{"create"}, nil
-		case strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix) && resourceKind == secretV1Kind:
-			return []string{"create"}, nil
-		case resourceKind == secretV1Kind:
-			return nil, nil
-		}
+	if !isAcceptedNamespace(namespace) {
+		return nil, fmt.Errorf("unable to generate verbs, unsupported namespace %q given", namespace)
+	}
+	switch resourceKind {
+	case secretV1Kind:
+		return generateVerbsForNamespacedSecretKind(groupName)
+
+	case kubermaticv1.ClusterBackupStorageLocationKind:
+		return generateVerbsForNamespacedCBSLKind(groupName)
 	}
 
 	// unknown group passed
-	return nil, fmt.Errorf("unable to generate verbs, unknown group name passed in = %s, namespace = %s", groupName, namespace)
+	return nil, fmt.Errorf("unable to generate verbs, unknown group name %q, namespace %q given", groupName, namespace)
 }
 
 // generateVerbsForNamedResourceInNamespace generates a set of verbs for a named resource in a given namespace
-// for example a "cluster" named "beefy-john"
+// for example a "cluster" named "beefy-john".
 func generateVerbsForNamedResourceInNamespace(groupName, resourceKind, namespace string) ([]string, error) {
-	// special case - only the owners of a project can manipulate secrets in "ssaSecretsNamespaceNam" namespace
+	// special case - only the owners of a project can manipulate secrets in "ssaSecretsNamespaceName" namespace
 	//
-	if namespace == saSecretsNamespaceName {
+	if !isAcceptedNamespace(namespace) {
+		return nil, fmt.Errorf("unable to generate verbs, unsupported namespace %q given", namespace)
+	}
+	switch resourceKind {
+	case secretV1Kind:
+		return generateVerbsForNamedSecretKindInNamespace(groupName)
 
-		switch {
-		case strings.HasPrefix(groupName, OwnerGroupNamePrefix) && resourceKind == secretV1Kind:
-			return []string{"get", "update", "delete"}, nil
-		case strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix) && resourceKind == secretV1Kind:
-			return []string{"get", "update", "delete"}, nil
-		case resourceKind == secretV1Kind:
-			return nil, nil
-		}
+	case kubermaticv1.ClusterBackupStorageLocationKind:
+		return generateVerbsForNamedCBSLKindInNamespace(groupName)
 	}
 
 	// unknown group passed
-	return nil, fmt.Errorf("unable to generate verbs for group = %s, kind = %s, namespace = %s", groupName, resourceKind, namespace)
+	return nil, fmt.Errorf("unable to generate verbs for group %q, kind %q and namespace %q", groupName, resourceKind, namespace)
+}
+
+func isAcceptedNamespace(namespace string) bool {
+	return namespace == resources.KubermaticNamespace || strings.HasPrefix(namespace, resources.KubeOneNamespacePrefix)
+}
+
+func generateVerbsForNamespacedSecretKind(groupName string) ([]string, error) {
+	switch {
+	case strings.HasPrefix(groupName, OwnerGroupNamePrefix):
+		return []string{"create"}, nil
+	case strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix):
+		return []string{"create"}, nil
+	default:
+		return nil, nil
+	}
+}
+
+func generateVerbsForNamespacedCBSLKind(groupName string) ([]string, error) {
+	switch {
+	case strings.HasPrefix(groupName, OwnerGroupNamePrefix):
+		return []string{"create"}, nil
+	case strings.HasPrefix(groupName, EditorGroupNamePrefix):
+		return []string{"create"}, nil
+	case strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix):
+		return []string{"create"}, nil
+	default:
+		return nil, nil
+	}
+}
+
+func generateVerbsForNamedSecretKindInNamespace(groupName string) ([]string, error) {
+	switch {
+	case strings.HasPrefix(groupName, OwnerGroupNamePrefix):
+		return []string{"get", "update", "delete"}, nil
+	case strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix):
+		return []string{"get", "update", "delete"}, nil
+	default:
+		return nil, nil
+	}
+}
+
+func generateVerbsForNamedCBSLKindInNamespace(groupName string) ([]string, error) {
+	switch {
+	case strings.HasPrefix(groupName, OwnerGroupNamePrefix):
+		return []string{"get", "list", "create", "patch", "update", "delete"}, nil
+	case strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix):
+		return []string{"get", "list", "create", "patch", "update", "delete"}, nil
+	case strings.HasPrefix(groupName, EditorGroupNamePrefix):
+		return []string{"get", "list", "create", "patch", "update", "delete"}, nil
+	case strings.HasPrefix(groupName, ViewerGroupNamePrefix):
+		return []string{"get", "list"}, nil
+	default:
+		return nil, nil
+	}
 }
 
 func generateVerbsForClusterNamespaceResource(cluster *kubermaticv1.Cluster, groupName, kind string) ([]string, error) {
-	if strings.HasPrefix(groupName, ViewerGroupNamePrefix) &&
-		(kind == kubermaticv1.AddonKindName || kind == kubermaticv1.ConstraintKind || kind == kubermaticv1.RuleGroupKindName ||
-			kind == kubermaticv1.EtcdBackupConfigKindName || kind == kubermaticv1.EtcdRestoreKindName) {
+	if strings.HasPrefix(groupName, ViewerGroupNamePrefix) {
 		return []string{"get", "list"}, nil
 	}
 
 	if strings.HasPrefix(groupName, OwnerGroupNamePrefix) || strings.HasPrefix(groupName, EditorGroupNamePrefix) {
-		return []string{"get", "list", "create", "update", "delete"}, nil
+		return []string{"get", "list", "create", "update", "patch", "delete"}, nil
 	}
 
 	if strings.HasPrefix(groupName, ProjectManagerGroupNamePrefix) {
@@ -654,7 +762,7 @@ func generateVerbsForClusterNamespaceResource(cluster *kubermaticv1.Cluster, gro
 	}
 
 	// unknown group passed
-	return nil, fmt.Errorf("unable to generate verbs for cluster namespace resource cluster = %s, group = %s, kind = %s", cluster.Name, groupName, kind)
+	return nil, fmt.Errorf("unable to generate verbs for cluster namespace resource cluster %q, group %q and kind %q", cluster.Name, groupName, kind)
 }
 
 func generateVerbsForClusterNamespaceNamedResource(cluster *kubermaticv1.Cluster, groupName, kind, name string) ([]string, error) {
@@ -679,5 +787,9 @@ func generateVerbsForClusterNamespaceNamedResource(cluster *kubermaticv1.Cluster
 	}
 
 	// unknown group passed
-	return nil, fmt.Errorf("unable to generate verbs for cluster namespace resource cluster = %s, group = %s, kind = %s, name = %s", cluster.Name, groupName, kind, name)
+	return nil, fmt.Errorf("unable to generate verbs for cluster namespace resource cluster %q, group %q, kind %q and name %q", cluster.Name, groupName, kind, name)
+}
+
+func formatMapping(rmapping *meta.RESTMapping) string {
+	return rmapping.GroupVersionKind.Kind
 }

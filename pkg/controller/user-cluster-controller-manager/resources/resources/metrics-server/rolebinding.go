@@ -18,14 +18,15 @@ package metricsserver
 
 import (
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// RolebindingAuthReaderCreator returns a func to create/update the RoleBinding used by the metrics-server to get access to the token subject review API
-func RolebindingAuthReaderCreator() reconciling.NamedRoleBindingCreatorGetter {
-	return func() (string, reconciling.RoleBindingCreator) {
+// RolebindingAuthReaderReconciler returns a func to create/update the RoleBinding used by the metrics-server to get access to the token subject review API.
+func RolebindingAuthReaderReconciler(isKonnectivityEnabled bool) reconciling.NamedRoleBindingReconcilerFactory {
+	return func() (string, reconciling.RoleBindingReconciler) {
 		return resources.MetricsServerAuthReaderRoleName, func(rb *rbacv1.RoleBinding) (*rbacv1.RoleBinding, error) {
 			rb.Labels = resources.BaseAppLabels(Name, nil)
 
@@ -34,13 +35,27 @@ func RolebindingAuthReaderCreator() reconciling.NamedRoleBindingCreatorGetter {
 				Kind:     "Role",
 				APIGroup: rbacv1.GroupName,
 			}
-			rb.Subjects = []rbacv1.Subject{
-				{
-					Kind:     "User",
-					Name:     resources.MetricsServerCertUsername,
-					APIGroup: rbacv1.GroupName,
-				},
+
+			if isKonnectivityEnabled {
+				// metrics server running in the user cluster - ServiceAccount
+				rb.Subjects = []rbacv1.Subject{
+					{
+						Kind:      rbacv1.ServiceAccountKind,
+						Name:      resources.MetricsServerServiceAccountName,
+						Namespace: metav1.NamespaceSystem,
+					},
+				}
+			} else {
+				// metrics server running in the seed cluster - User
+				rb.Subjects = []rbacv1.Subject{
+					{
+						Kind:     rbacv1.UserKind,
+						Name:     resources.MetricsServerCertUsername,
+						APIGroup: rbacv1.GroupName,
+					},
+				}
 			}
+
 			return rb, nil
 		}
 	}

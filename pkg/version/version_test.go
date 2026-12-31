@@ -19,10 +19,9 @@ package version
 import (
 	"testing"
 
-	"github.com/Masterminds/semver/v3"
+	semverlib "github.com/Masterminds/semver/v3"
 
-	apiv1 "k8c.io/kubermatic/v2/pkg/api/v1"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 )
 
 func TestAutomaticUpdate(t *testing.T) {
@@ -31,7 +30,6 @@ func TestAutomaticUpdate(t *testing.T) {
 	tests := []struct {
 		name            string
 		manager         *Manager
-		clusterType     string
 		versionFrom     string
 		expectedVersion string
 		expectedError   string
@@ -40,24 +38,20 @@ func TestAutomaticUpdate(t *testing.T) {
 			name:            "test best automatic update for kubernetes cluster",
 			versionFrom:     "1.10.0",
 			expectedVersion: "1.10.1",
-			clusterType:     apiv1.KubernetesClusterType,
 			manager: New([]*Version{
 				{
-					Version: semver.MustParse("1.10.0"),
+					Version: semverlib.MustParse("1.10.0"),
 					Default: false,
-					Type:    apiv1.KubernetesClusterType,
 				},
 				{
-					Version: semver.MustParse("1.10.1"),
+					Version: semverlib.MustParse("1.10.1"),
 					Default: true,
-					Type:    apiv1.KubernetesClusterType,
 				},
 			}, []*Update{
 				{
 					From:      "1.10.0",
 					To:        "1.10.1",
 					Automatic: true,
-					Type:      apiv1.KubernetesClusterType,
 				},
 			}, nil),
 		},
@@ -65,32 +59,27 @@ func TestAutomaticUpdate(t *testing.T) {
 			name:            "test Kubernetes best automatic update with wild card for kubernetes cluster",
 			versionFrom:     "1.10.0",
 			expectedVersion: "1.10.1",
-			clusterType:     apiv1.KubernetesClusterType,
 			manager: New([]*Version{
 				{
-					Version: semver.MustParse("1.10.0"),
+					Version: semverlib.MustParse("1.10.0"),
 					Default: false,
-					Type:    apiv1.KubernetesClusterType,
 				},
 				{
-					Version: semver.MustParse("1.10.1"),
+					Version: semverlib.MustParse("1.10.1"),
 					Default: true,
-					Type:    apiv1.KubernetesClusterType,
 				},
 			}, []*Update{
 				{
 					From:      "1.10.*",
 					To:        "1.10.1",
 					Automatic: true,
-					Type:      apiv1.KubernetesClusterType,
 				},
 			}, nil),
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-
-			updateVersion, err := tc.manager.AutomaticControlplaneUpdate(tc.versionFrom, tc.clusterType)
+			updateVersion, err := tc.manager.AutomaticControlplaneUpdate(tc.versionFrom)
 
 			if len(tc.expectedError) > 0 {
 				if err == nil {
@@ -99,9 +88,7 @@ func TestAutomaticUpdate(t *testing.T) {
 				if tc.expectedError != err.Error() {
 					t.Fatalf("Expected error: %s got %v", tc.expectedError, err)
 				}
-
 			} else {
-
 				if err != nil {
 					t.Fatalf("Unexpected error: %v", err)
 				}
@@ -119,150 +106,131 @@ func TestProviderIncompatibilitiesVersions(t *testing.T) {
 	tests := []struct {
 		name             string
 		manager          *Manager
-		clusterType      string
-		conditions       []ConditionType
+		conditions       []kubermaticv1.ConditionType
 		provider         kubermaticv1.ProviderType
 		expectedVersions []*Version
 	}{
 		{
-			name:        "No incompatibility for given provider",
-			provider:    kubermaticv1.ProviderAWS,
-			clusterType: apiv1.KubernetesClusterType,
+			name:     "No incompatibility for given provider",
+			provider: kubermaticv1.AWSCloudProvider,
 			manager: New([]*Version{
 				{
-					Version: semver.MustParse("1.21.0"),
+					Version: semverlib.MustParse("1.21.0"),
 					Default: true,
-					Type:    apiv1.KubernetesClusterType,
 				},
 				{
-					Version: semver.MustParse("1.22.0"),
+					Version: semverlib.MustParse("1.22.0"),
 					Default: false,
-					Type:    apiv1.KubernetesClusterType,
 				},
 			}, nil,
 				[]*ProviderIncompatibility{
 					{
-						Provider:  kubermaticv1.ProviderVSphere,
+						Provider:  kubermaticv1.VSphereCloudProvider,
 						Version:   "1.22.*",
-						Operation: CreateOperation,
-						Type:      apiv1.KubernetesClusterType,
+						Operation: kubermaticv1.CreateOperation,
 					},
 				}),
 			expectedVersions: []*Version{
 				{
-					Version: semver.MustParse("1.21.0"),
+					Version: semverlib.MustParse("1.21.0"),
 				},
 				{
-					Version: semver.MustParse("1.22.0"),
+					Version: semverlib.MustParse("1.22.0"),
 				},
 			},
 		},
 		{
-			name:        "Always Incompatibility for given provider",
-			provider:    kubermaticv1.ProviderVSphere,
-			clusterType: apiv1.KubernetesClusterType,
+			name:     "Always Incompatibility for given provider",
+			provider: kubermaticv1.VSphereCloudProvider,
 			manager: New([]*Version{
 				{
-					Version: semver.MustParse("1.21.0"),
+					Version: semverlib.MustParse("1.21.0"),
 					Default: true,
-					Type:    apiv1.KubernetesClusterType,
 				},
 				{
-					Version: semver.MustParse("1.22.0"),
+					Version: semverlib.MustParse("1.22.0"),
 					Default: false,
-					Type:    apiv1.KubernetesClusterType,
 				},
 			}, nil,
 				[]*ProviderIncompatibility{
 					{
-						Provider:  kubermaticv1.ProviderVSphere,
+						Provider:  kubermaticv1.VSphereCloudProvider,
 						Version:   "1.22.*",
-						Operation: CreateOperation,
-						Condition: AlwaysCondition,
-						Type:      apiv1.KubernetesClusterType,
+						Operation: kubermaticv1.CreateOperation,
+						Condition: kubermaticv1.AlwaysCondition,
 					},
 				}),
 			expectedVersions: []*Version{
 				{
-					Version: semver.MustParse("1.21.0"),
+					Version: semverlib.MustParse("1.21.0"),
 				},
 			},
 		},
 		{
-			name:        "Matching Incompatibility for given provider",
-			provider:    kubermaticv1.ProviderVSphere,
-			clusterType: apiv1.KubernetesClusterType,
-			conditions:  []ConditionType{ExternalCloudProviderCondition},
+			name:       "Matching Incompatibility for given provider",
+			provider:   kubermaticv1.VSphereCloudProvider,
+			conditions: []kubermaticv1.ConditionType{kubermaticv1.ExternalCloudProviderCondition},
 			manager: New([]*Version{
 				{
-					Version: semver.MustParse("1.21.0"),
+					Version: semverlib.MustParse("1.21.0"),
 					Default: true,
-					Type:    apiv1.KubernetesClusterType,
 				},
 				{
-					Version: semver.MustParse("1.22.0"),
+					Version: semverlib.MustParse("1.22.0"),
 					Default: false,
-					Type:    apiv1.KubernetesClusterType,
 				},
 			}, nil,
 				[]*ProviderIncompatibility{
 					{
-						Provider:  kubermaticv1.ProviderVSphere,
+						Provider:  kubermaticv1.VSphereCloudProvider,
 						Version:   "1.22.*",
-						Operation: CreateOperation,
-						Condition: ExternalCloudProviderCondition,
-						Type:      apiv1.KubernetesClusterType,
+						Operation: kubermaticv1.CreateOperation,
+						Condition: kubermaticv1.ExternalCloudProviderCondition,
 					},
 				}),
 			expectedVersions: []*Version{
 				{
-					Version: semver.MustParse("1.21.0"),
+					Version: semverlib.MustParse("1.21.0"),
 				},
 			},
 		},
 		{
-			name:        "Multiple Incompatibilities for different providers",
-			provider:    kubermaticv1.ProviderVSphere,
-			clusterType: apiv1.KubernetesClusterType,
+			name:     "Multiple Incompatibilities for different providers",
+			provider: kubermaticv1.VSphereCloudProvider,
 			manager: New([]*Version{
 				{
-					Version: semver.MustParse("1.21.0"),
+					Version: semverlib.MustParse("1.21.0"),
 					Default: true,
-					Type:    apiv1.KubernetesClusterType,
 				},
 				{
-					Version: semver.MustParse("1.22.0"),
+					Version: semverlib.MustParse("1.22.0"),
 					Default: false,
-					Type:    apiv1.KubernetesClusterType,
 				},
 			}, nil,
 				[]*ProviderIncompatibility{
 					{
-						Provider:  kubermaticv1.ProviderVSphere,
+						Provider:  kubermaticv1.VSphereCloudProvider,
 						Version:   "1.21.*",
-						Operation: CreateOperation,
-						Condition: AlwaysCondition,
-						Type:      apiv1.KubernetesClusterType,
+						Operation: kubermaticv1.CreateOperation,
+						Condition: kubermaticv1.AlwaysCondition,
 					},
 					{
-						Provider:  kubermaticv1.ProviderAWS,
+						Provider:  kubermaticv1.AWSCloudProvider,
 						Version:   "1.22.*",
-						Operation: CreateOperation,
-						Condition: AlwaysCondition,
-						Type:      apiv1.KubernetesClusterType,
+						Operation: kubermaticv1.CreateOperation,
+						Condition: kubermaticv1.AlwaysCondition,
 					},
 				}),
 			expectedVersions: []*Version{
 				{
-					Version: semver.MustParse("1.22.0"),
+					Version: semverlib.MustParse("1.22.0"),
 				},
 			},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-
-			availableVersions, err := tc.manager.GetVersionsV2(tc.clusterType, tc.provider, tc.conditions...)
+			availableVersions, err := tc.manager.GetVersionsForProvider(tc.provider, tc.conditions...)
 			if err != nil {
 				t.Fatalf("unexpected error %s", err)
 			}
@@ -301,127 +269,238 @@ func TestProviderIncompatibilitiesUpdate(t *testing.T) {
 	tests := []struct {
 		name             string
 		manager          *Manager
-		clusterType      string
 		provider         kubermaticv1.ProviderType
 		fromVersion      string
-		conditions       []ConditionType
+		conditions       []kubermaticv1.ConditionType
 		expectedVersions []*Version
 	}{
 		{
 			name:        "Check with no incompatibility for given provider",
-			provider:    kubermaticv1.ProviderAWS,
-			clusterType: apiv1.KubernetesClusterType,
+			provider:    kubermaticv1.AWSCloudProvider,
 			fromVersion: "1.21.0",
 			manager: New([]*Version{
 				{
-					Version: semver.MustParse("1.21.0"),
+					Version: semverlib.MustParse("1.21.0"),
 					Default: true,
-					Type:    apiv1.KubernetesClusterType,
 				},
 				{
-					Version: semver.MustParse("1.22.0"),
+					Version: semverlib.MustParse("1.22.0"),
 					Default: false,
-					Type:    apiv1.KubernetesClusterType,
 				},
 			}, []*Update{
 				{
 					From:      "1.21.*",
 					To:        "1.22.*",
 					Automatic: true,
-					Type:      apiv1.KubernetesClusterType,
 				},
 			}, []*ProviderIncompatibility{
 				{
-					Provider:  kubermaticv1.ProviderVSphere,
+					Provider:  kubermaticv1.VSphereCloudProvider,
 					Version:   "1.22.*",
-					Type:      apiv1.KubernetesClusterType,
-					Condition: AlwaysCondition,
-					Operation: CreateOperation,
+					Condition: kubermaticv1.AlwaysCondition,
+					Operation: kubermaticv1.CreateOperation,
 				},
 			}),
 			expectedVersions: []*Version{
 				{
-					Version: semver.MustParse("1.22.0"),
+					Version: semverlib.MustParse("1.22.0"),
 				},
 			},
 		},
 		{
 			name:        "Check with conditioned Incompatibility for given provider",
-			provider:    kubermaticv1.ProviderVSphere,
-			clusterType: apiv1.KubernetesClusterType,
+			provider:    kubermaticv1.VSphereCloudProvider,
 			fromVersion: "1.21.0",
-			conditions:  []ConditionType{ExternalCloudProviderCondition},
+			conditions:  []kubermaticv1.ConditionType{kubermaticv1.ExternalCloudProviderCondition},
 			manager: New([]*Version{
 				{
-					Version: semver.MustParse("1.21.0"),
+					Version: semverlib.MustParse("1.21.0"),
 					Default: true,
-					Type:    apiv1.KubernetesClusterType,
 				},
 				{
-					Version: semver.MustParse("1.22.0"),
+					Version: semverlib.MustParse("1.22.0"),
 					Default: false,
-					Type:    apiv1.KubernetesClusterType,
 				},
 			}, []*Update{
 				{
 					From:      "1.21.*",
 					To:        "1.22.*",
 					Automatic: true,
-					Type:      apiv1.KubernetesClusterType,
 				},
 			}, []*ProviderIncompatibility{
 				{
-					Provider:  kubermaticv1.ProviderVSphere,
+					Provider:  kubermaticv1.VSphereCloudProvider,
 					Version:   "1.22.*",
-					Type:      apiv1.KubernetesClusterType,
-					Operation: UpdateOperation,
-					Condition: ExternalCloudProviderCondition,
+					Operation: kubermaticv1.UpdateOperation,
+					Condition: kubermaticv1.ExternalCloudProviderCondition,
 				},
 			}),
 			expectedVersions: []*Version{},
 		},
 		{
 			name:        "Check with unconditioned Incompatibility for given provider",
-			provider:    kubermaticv1.ProviderVSphere,
-			clusterType: apiv1.KubernetesClusterType,
+			provider:    kubermaticv1.VSphereCloudProvider,
 			fromVersion: "1.21.0",
 			manager: New([]*Version{
 				{
-					Version: semver.MustParse("1.21.0"),
+					Version: semverlib.MustParse("1.21.0"),
 					Default: true,
-					Type:    apiv1.KubernetesClusterType,
 				},
 				{
-					Version: semver.MustParse("1.22.0"),
+					Version: semverlib.MustParse("1.22.0"),
 					Default: false,
-					Type:    apiv1.KubernetesClusterType,
 				},
 			}, []*Update{
 				{
 					From:      "1.21.*",
 					To:        "1.22.*",
 					Automatic: true,
-					Type:      apiv1.KubernetesClusterType,
 				},
 			}, []*ProviderIncompatibility{
 				{
-					Provider:  kubermaticv1.ProviderVSphere,
+					Provider:  kubermaticv1.VSphereCloudProvider,
 					Version:   "1.22.*",
-					Type:      apiv1.KubernetesClusterType,
-					Condition: ExternalCloudProviderCondition,
+					Condition: kubermaticv1.ExternalCloudProviderCondition,
 				},
 			}),
 			expectedVersions: []*Version{
 				{
-					Version: semver.MustParse("1.22.0"),
+					Version: semverlib.MustParse("1.22.0"),
 				},
 			},
+		},
+		{
+			name:        "Check with InTreeCloudProvider Incompatibility for OpenStack 1.26",
+			provider:    kubermaticv1.OpenstackCloudProvider,
+			fromVersion: "1.25.0",
+			conditions:  []kubermaticv1.ConditionType{kubermaticv1.InTreeCloudProviderCondition},
+			manager: New([]*Version{
+				{
+					Version: semverlib.MustParse("1.25.0"),
+					Default: true,
+				},
+				{
+					Version: semverlib.MustParse("1.26.0"),
+					Default: false,
+				},
+			}, []*Update{
+				{
+					From:      "1.25.*",
+					To:        "1.26.*",
+					Automatic: true,
+				},
+			}, []*ProviderIncompatibility{
+				{
+					Provider:  kubermaticv1.OpenstackCloudProvider,
+					Version:   "1.26.0",
+					Operation: kubermaticv1.UpdateOperation,
+					Condition: kubermaticv1.InTreeCloudProviderCondition,
+				},
+			}),
+			expectedVersions: []*Version{},
+		},
+		{
+			name:        "Check with InTreeCloudProvider Incompatibility for OpenStack 1.26 with external CCM",
+			provider:    kubermaticv1.OpenstackCloudProvider,
+			fromVersion: "1.25.0",
+			conditions:  []kubermaticv1.ConditionType{kubermaticv1.ExternalCloudProviderCondition},
+			manager: New([]*Version{
+				{
+					Version: semverlib.MustParse("1.25.0"),
+					Default: true,
+				},
+				{
+					Version: semverlib.MustParse("1.26.0"),
+					Default: false,
+				},
+			}, []*Update{
+				{
+					From:      "1.25.*",
+					To:        "1.26.*",
+					Automatic: true,
+				},
+			}, []*ProviderIncompatibility{
+				{
+					Provider:  kubermaticv1.OpenstackCloudProvider,
+					Version:   "1.26.0",
+					Operation: kubermaticv1.UpdateOperation,
+					Condition: kubermaticv1.InTreeCloudProviderCondition,
+				},
+			}),
+			expectedVersions: []*Version{
+				{
+					Version: semverlib.MustParse("1.26.0"),
+				},
+			},
+		},
+		{
+			name:        "Check with InTreeCloudProvider Incompatibility for vSphere 1.25 with external CCM",
+			provider:    kubermaticv1.VSphereCloudProvider,
+			fromVersion: "1.24.0",
+			conditions:  []kubermaticv1.ConditionType{kubermaticv1.ExternalCloudProviderCondition},
+			manager: New([]*Version{
+				{
+					Version: semverlib.MustParse("1.24.0"),
+					Default: true,
+				},
+				{
+					Version: semverlib.MustParse("1.25.0"),
+					Default: false,
+				},
+			}, []*Update{
+				{
+					From:      "1.24.*",
+					To:        "1.25.*",
+					Automatic: true,
+				},
+			}, []*ProviderIncompatibility{
+				{
+					Provider:  kubermaticv1.VSphereCloudProvider,
+					Version:   "1.25.0",
+					Operation: kubermaticv1.UpdateOperation,
+					Condition: kubermaticv1.InTreeCloudProviderCondition,
+				},
+			}),
+			expectedVersions: []*Version{
+				{
+					Version: semverlib.MustParse("1.25.0"),
+				},
+			},
+		},
+		{
+			name:        "Check with InTreeCloudProvider Incompatibility for vSphere 1.25",
+			provider:    kubermaticv1.VSphereCloudProvider,
+			fromVersion: "1.24.0",
+			conditions:  []kubermaticv1.ConditionType{kubermaticv1.InTreeCloudProviderCondition},
+			manager: New([]*Version{
+				{
+					Version: semverlib.MustParse("1.24.0"),
+					Default: true,
+				},
+				{
+					Version: semverlib.MustParse("1.25.0"),
+					Default: false,
+				},
+			}, []*Update{
+				{
+					From:      "1.24.*",
+					To:        "1.25.*",
+					Automatic: true,
+				},
+			}, []*ProviderIncompatibility{
+				{
+					Provider:  kubermaticv1.VSphereCloudProvider,
+					Version:   "1.25.0",
+					Operation: kubermaticv1.UpdateOperation,
+					Condition: kubermaticv1.InTreeCloudProviderCondition,
+				},
+			}),
+			expectedVersions: []*Version{},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-
-			availableVersions, err := tc.manager.GetPossibleUpdates(tc.fromVersion, tc.clusterType, tc.provider, tc.conditions...)
+			availableVersions, err := tc.manager.GetPossibleUpdates(tc.fromVersion, tc.provider, tc.conditions...)
 			if err != nil {
 				t.Fatalf("unexpected error %s", err)
 			}

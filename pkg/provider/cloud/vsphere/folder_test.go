@@ -1,4 +1,4 @@
-// +build integration
+//go:build integration
 
 /*
 Copyright 2020 The Kubermatic Kubernetes Platform contributors.
@@ -20,99 +20,86 @@ package vsphere
 
 import (
 	"context"
-	"path"
 	"testing"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	"github.com/vmware/govmomi/find"
+
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 
 	"k8s.io/apimachinery/pkg/util/rand"
-	"k8s.io/apimachinery/pkg/util/sets"
 )
 
-func TestCreateVMFolder(t *testing.T) {
+func TestProvider_GetVMFolders(t *testing.T) {
+	sim := vSphereSimulator{t: t}
+	sim.setUp()
+	defer sim.tearDown()
+
 	dc := &kubermaticv1.DatacenterSpecVSphere{
-		Datacenter: vSphereDatacenter,
-		Endpoint:   vSphereEndpoint,
-		RootPath:   path.Join("/", vSphereDatacenter, "vm"),
+		RootPath: "/DC0/vm",
 	}
+	sim.fillClientInfo(dc)
 
 	ctx := context.Background()
-	session, err := newSession(ctx, dc, vSphereUsername, vSpherePassword, nil)
+	session, err := newSession(ctx, dc, sim.username(), sim.password(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Use a unique ID to prevent side effects when running this test concurrently
-	id := "kubermatic-e2e-" + rand.String(8)
-	folder := path.Join(dc.RootPath, id)
+	finder := find.NewFinder(session.Client.Client, true)
+	datacenter, err := finder.Datacenter(ctx, dc.Datacenter)
+	if err != nil {
+		t.Fatalf("failed to find datacenter: %v", err)
+	}
+	finder.SetDatacenter(datacenter)
 
-	// Cheap way to test idempotency
-	for i := 0; i < 2; i++ {
-		if err := createVMFolder(ctx, session, folder); err != nil {
-			t.Fatal(err)
+	vmFolder, err := finder.Folder(ctx, dc.RootPath)
+	if err != nil {
+		t.Fatalf("failed to find vm folder: %v", err)
+	}
+
+	testFolderName := "kubermatic-e2e-" + rand.String(8)
+	expectedFolderPath := dc.RootPath + "/" + testFolderName
+
+	if _, err = vmFolder.CreateFolder(ctx, testFolderName); err != nil {
+		t.Fatalf("failed to create folder: %v", err)
+	}
+	defer cleanupFolder(t, finder, ctx, expectedFolderPath)
+
+	folders, err := GetVMFolders(ctx, dc, sim.username(), sim.password(), nil)
+	if err != nil {
+		t.Fatalf("GetVMFolders failed: %v", err)
+	}
+
+	if len(folders) == 0 {
+		t.Fatal("expected at least one folder, got none")
+	}
+
+	folderFound := false
+	for _, folder := range folders {
+		if folder.Path == "" {
+			t.Error("folder Path should not be empty")
+		}
+		if folder.Path == expectedFolderPath {
+			folderFound = true
 		}
 	}
-	for i := 0; i < 2; i++ {
-		if err := deleteVMFolder(ctx, session, folder); err != nil {
-			t.Fatal(err)
-		}
+
+	if !folderFound {
+		t.Errorf("created folder %s not found in GetVMFolders results", expectedFolderPath)
 	}
 }
 
-func TestProvider_GetVMFolders(t *testing.T) {
-	tests := []struct {
-		name            string
-		dc              *kubermaticv1.DatacenterSpecVSphere
-		expectedFolders sets.String
-		// If we check for folders on the root we might have other tests creating folders, so we have to skip that check
-		skipAdditionalFoldersCheck bool
-	}{
-		{
-			name:                       "successfully-list-default-folders",
-			skipAdditionalFoldersCheck: true,
-			dc:                         getTestDC(),
-			expectedFolders: sets.NewString(
-				path.Join("/", vSphereDatacenter, "vm"),
-				path.Join("/", vSphereDatacenter, "vm", "kubermatic-e2e-tests"),
-				path.Join("/", vSphereDatacenter, "vm", "kubermatic-e2e-tests", "test-1"),
-				path.Join("/", vSphereDatacenter, "vm", "kubermatic-e2e-tests-2"),
-			),
-		},
-		{
-			name: "successfully-list-folders-below-custom-root",
-			dc: &kubermaticv1.DatacenterSpecVSphere{
-				Datacenter: vSphereDatacenter,
-				Endpoint:   vSphereEndpoint,
-				RootPath:   path.Join("/", vSphereDatacenter, "vm", "kubermatic-e2e-tests"),
-			},
-			expectedFolders: sets.NewString(
-				path.Join("/", vSphereDatacenter, "vm", "kubermatic-e2e-tests"),
-				path.Join("/", vSphereDatacenter, "vm", "kubermatic-e2e-tests", "test-1"),
-			),
-		},
+func cleanupFolder(t *testing.T, finder *find.Finder, ctx context.Context, path string) {
+	folder, err := finder.Folder(ctx, path)
+	if err != nil {
+		t.Logf("warning: failed to find test folder for cleanup: %v", err)
+		return
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			folders, err := GetVMFolders(test.dc, vSphereUsername, vSpherePassword, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			gotFolders := sets.NewString()
-			for _, folder := range folders {
-				gotFolders.Insert(folder.Path)
-			}
-			t.Logf("Got folders: %v", gotFolders.List())
-
-			if diff := test.expectedFolders.Difference(gotFolders); diff.Len() > 0 {
-				t.Errorf("Response is missing expected folders: %v", diff.List())
-			}
-			if !test.skipAdditionalFoldersCheck {
-				if diff := gotFolders.Difference(test.expectedFolders); diff.Len() > 0 {
-					t.Errorf("Response contains unexpected folders: %v", diff.List())
-				}
-			}
-		})
+	task, err := folder.Destroy(ctx)
+	if err != nil {
+		t.Logf("warning: failed to destroy test folder: %v", err)
+		return
 	}
+	_ = task.Wait(ctx)
 }

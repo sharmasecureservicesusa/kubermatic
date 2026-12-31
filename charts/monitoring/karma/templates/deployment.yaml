@@ -34,8 +34,12 @@ spec:
       annotations:
         fluentbit.io/parser: json_iso
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha1sum }}
+        cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: shared-config
     spec:
       serviceAccountName: '{{ template "name" .}}'
+      {{- if .Values.karma.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml .Values.karma.imagePullSecrets | nindent 8 }}
+      {{- end }}
       initContainers:
       - name: init-seeds
         image: '{{ .Values.karma.images.initContainer.repository }}:{{ .Values.karma.images.initContainer.tag }}'
@@ -53,7 +57,7 @@ spec:
 
           kubectl -n "$ns" get services -l 'app.kubernetes.io/name=seed-proxy' -o "custom-columns=name:{.metadata.labels['app\.kubernetes\.io/instance']}" --no-headers | while read seed; do
             echo "  - name: $seed" >> $out
-            echo "    uri: http://seed-proxy-$seed.$ns.svc.cluster.local:8001/api/v1/namespaces/monitoring/services/alertmanager:web/proxy/" >> $out
+            echo "    uri: http://seed-proxy-$seed.$ns.svc.cluster.local:8001/api/v1/namespaces/monitoring/services/alertmanager:http/proxy/" >> $out
             echo "    proxy: true" >> $out
           done
         volumeMounts:

@@ -18,29 +18,30 @@ package mla
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	"gopkg.in/yaml.v2"
+	"gopkg.in/yaml.v3"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
 	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
-	utilpointer "k8s.io/utils/pointer"
+	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlruntimefakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 func newTestRatelimitCortexReconciler(t *testing.T, objects []ctrlruntimeclient.Object) *ratelimitCortexReconciler {
-	dynamicClient := ctrlruntimefakeclient.
+	dynamicClient := fake.
 		NewClientBuilder().
 		WithObjects(objects...).
 		Build()
@@ -48,22 +49,22 @@ func newTestRatelimitCortexReconciler(t *testing.T, objects []ctrlruntimeclient.
 	reconciler := ratelimitCortexReconciler{
 		Client:                    dynamicClient,
 		log:                       kubermaticlog.Logger,
-		recorder:                  record.NewFakeRecorder(10),
+		recorder:                  events.NewFakeRecorder(10),
 		ratelimitCortexController: ratelimitCortexController,
 	}
 	return &reconciler
 }
 
 func TestRatelimitCortexReconcile(t *testing.T) {
-	oldTenantOverride := tenantOverride{
-		IngestionRate:      utilpointer.Int32(1),
-		MaxSeriesPerMetric: utilpointer.Int32(1),
-		MaxSeriesPerQuery:  utilpointer.Int32(1),
-		MaxSamplesPerQuery: utilpointer.Int32(1),
-		IngestionBurstSize: utilpointer.Int32(1),
-		MaxSeriesTotal:     utilpointer.Int32(1),
+	oldTenantOverride := TenantOverride{
+		IngestionRate:      ptr.To[int32](1),
+		MaxSeriesPerMetric: ptr.To[int32](1),
+		MaxSeriesPerQuery:  ptr.To[int32](1),
+		MaxSamplesPerQuery: ptr.To[int32](1),
+		IngestionBurstSize: ptr.To[int32](1),
+		MaxSeriesTotal:     ptr.To[int32](1),
 	}
-	oldRatelimitConfig := overrides{Overrides: map[string]tenantOverride{"old": oldTenantOverride}}
+	oldRatelimitConfig := Overrides{Overrides: map[string]TenantOverride{"old": oldTenantOverride}}
 	data, err := yaml.Marshal(oldRatelimitConfig)
 	assert.Nil(t, err)
 	oldRatelimitConfigData := string(data)
@@ -71,7 +72,7 @@ func TestRatelimitCortexReconcile(t *testing.T) {
 		name              string
 		request           types.NamespacedName
 		objects           []ctrlruntimeclient.Object
-		expectedOverrides overrides
+		expectedOverrides Overrides
 		hasFinalizer      bool
 		err               bool
 	}{
@@ -93,14 +94,14 @@ func TestRatelimitCortexReconcile(t *testing.T) {
 				},
 				&corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      runtimeConfigMap,
+						Name:      RuntimeConfigMap,
 						Namespace: "mla",
 					},
-					Data: map[string]string{runtimeConfigFileName: "overrides: {}"},
+					Data: map[string]string{RuntimeConfigFileName: "overrides: {}"},
 				},
 			},
-			expectedOverrides: overrides{
-				Overrides: map[string]tenantOverride{
+			expectedOverrides: Overrides{
+				Overrides: map[string]TenantOverride{
 					"123": {},
 				},
 			},
@@ -133,21 +134,21 @@ func TestRatelimitCortexReconcile(t *testing.T) {
 				},
 				&corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      runtimeConfigMap,
+						Name:      RuntimeConfigMap,
 						Namespace: "mla",
 					},
-					Data: map[string]string{runtimeConfigFileName: "overrides: {}"},
+					Data: map[string]string{RuntimeConfigFileName: "overrides: {}"},
 				},
 			},
-			expectedOverrides: overrides{
-				Overrides: map[string]tenantOverride{
+			expectedOverrides: Overrides{
+				Overrides: map[string]TenantOverride{
 					"123": {
-						IngestionRate:      utilpointer.Int32(1),
-						IngestionBurstSize: utilpointer.Int32(2),
-						MaxSeriesPerMetric: utilpointer.Int32(3),
-						MaxSeriesTotal:     utilpointer.Int32(4),
-						MaxSamplesPerQuery: utilpointer.Int32(5),
-						MaxSeriesPerQuery:  utilpointer.Int32(6),
+						IngestionRate:      ptr.To[int32](1),
+						IngestionBurstSize: ptr.To[int32](2),
+						MaxSeriesPerMetric: ptr.To[int32](3),
+						MaxSeriesTotal:     ptr.To[int32](4),
+						MaxSamplesPerQuery: ptr.To[int32](5),
+						MaxSeriesPerQuery:  ptr.To[int32](6),
 					},
 				},
 			},
@@ -180,21 +181,21 @@ func TestRatelimitCortexReconcile(t *testing.T) {
 				},
 				&corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      runtimeConfigMap,
+						Name:      RuntimeConfigMap,
 						Namespace: "mla",
 					},
-					Data: map[string]string{runtimeConfigFileName: oldRatelimitConfigData},
+					Data: map[string]string{RuntimeConfigFileName: oldRatelimitConfigData},
 				},
 			},
-			expectedOverrides: overrides{
-				Overrides: map[string]tenantOverride{
+			expectedOverrides: Overrides{
+				Overrides: map[string]TenantOverride{
 					"123": {
-						IngestionRate:      utilpointer.Int32(1),
-						IngestionBurstSize: utilpointer.Int32(2),
-						MaxSeriesPerMetric: utilpointer.Int32(3),
-						MaxSeriesTotal:     utilpointer.Int32(4),
-						MaxSamplesPerQuery: utilpointer.Int32(5),
-						MaxSeriesPerQuery:  utilpointer.Int32(6),
+						IngestionRate:      ptr.To[int32](1),
+						IngestionBurstSize: ptr.To[int32](2),
+						MaxSeriesPerMetric: ptr.To[int32](3),
+						MaxSeriesTotal:     ptr.To[int32](4),
+						MaxSamplesPerQuery: ptr.To[int32](5),
+						MaxSeriesPerQuery:  ptr.To[int32](6),
 					},
 					"old": oldTenantOverride,
 				},
@@ -220,14 +221,14 @@ func TestRatelimitCortexReconcile(t *testing.T) {
 				},
 				&corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      runtimeConfigMap,
+						Name:      RuntimeConfigMap,
 						Namespace: "mla",
 					},
-					Data: map[string]string{runtimeConfigFileName: oldRatelimitConfigData},
+					Data: map[string]string{RuntimeConfigFileName: oldRatelimitConfigData},
 				},
 			},
-			expectedOverrides: overrides{
-				Overrides: map[string]tenantOverride{
+			expectedOverrides: Overrides{
+				Overrides: map[string]TenantOverride{
 					"old": {
 						IngestionRate:      nil,
 						IngestionBurstSize: nil,
@@ -261,14 +262,14 @@ func TestRatelimitCortexReconcile(t *testing.T) {
 				},
 				&corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      runtimeConfigMap,
+						Name:      RuntimeConfigMap,
 						Namespace: "mla",
 					},
-					Data: map[string]string{runtimeConfigFileName: oldRatelimitConfigData},
+					Data: map[string]string{RuntimeConfigFileName: oldRatelimitConfigData},
 				},
 			},
-			expectedOverrides: overrides{
-				Overrides: map[string]tenantOverride{},
+			expectedOverrides: Overrides{
+				Overrides: map[string]TenantOverride{},
 			},
 			hasFinalizer: false,
 			err:          false,
@@ -287,11 +288,13 @@ func TestRatelimitCortexReconcile(t *testing.T) {
 			}
 			assert.Equal(t, tc.err, err != nil)
 			configMap := &corev1.ConfigMap{}
-			if err := controller.Get(ctx, types.NamespacedName{Namespace: "mla", Name: runtimeConfigMap}, configMap); err != nil {
+			if err := controller.Get(ctx, types.NamespacedName{Namespace: "mla", Name: RuntimeConfigMap}, configMap); err != nil {
 				t.Fatalf("unable to get configMap: %v", err)
 			}
-			actualOverrides := &overrides{}
-			err = yaml.Unmarshal([]byte(configMap.Data[runtimeConfigFileName]), actualOverrides)
+			actualOverrides := &Overrides{}
+			decoder := yaml.NewDecoder(strings.NewReader(configMap.Data[RuntimeConfigFileName]))
+			decoder.KnownFields(true)
+			err = decoder.Decode(actualOverrides)
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedOverrides, *actualOverrides)
 			mlaAdminSetting := &kubermaticv1.MLAAdminSetting{}

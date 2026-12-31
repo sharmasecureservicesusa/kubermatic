@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM alpine:3.13
-LABEL maintainer="support@kubermatic.com"
+FROM gcr.io/distroless/static-debian12:nonroot
+LABEL org.opencontainers.image.source="https://github.com/kubermatic/kubermatic/blob/main/cmd/s3-exporter/Dockerfile"
+LABEL org.opencontainers.image.vendor="Kubermatic"
+LABEL org.opencontainers.image.authors="support@kubermatic.com"
 
-RUN apk add --no-cache ca-certificates
+COPY ./_build/s3-exporter /usr/local/bin/
 
-COPY ./s3-exporter /usr/local/bin/
+ENTRYPOINT ["s3-exporter"]

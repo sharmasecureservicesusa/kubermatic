@@ -20,25 +20,21 @@ import (
 	"context"
 	"fmt"
 
-	kubermaticapiv1 "k8c.io/kubermatic/v2/pkg/api/v1"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kuberneteshelper "k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
 
 	corev1 "k8s.io/api/core/v1"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func (d *Deletion) cleanUpCredentialsSecrets(ctx context.Context, cluster *kubermaticv1.Cluster) error {
+func (d *Deletion) cleanupCredentialsSecrets(ctx context.Context, cluster *kubermaticv1.Cluster) error {
 	if err := d.deleteSecret(ctx, cluster); err != nil {
 		return err
 	}
 
-	oldCluster := cluster.DeepCopy()
-	kuberneteshelper.RemoveFinalizer(cluster, kubermaticapiv1.CredentialsSecretsCleanupFinalizer)
-	return d.seedClient.Patch(ctx, cluster, ctrlruntimeclient.MergeFrom(oldCluster))
+	return kuberneteshelper.TryRemoveFinalizer(ctx, d.seedClient, cluster, kubermaticv1.CredentialsSecretsCleanupFinalizer)
 }
 
 func (d *Deletion) deleteSecret(ctx context.Context, cluster *kubermaticv1.Cluster) error {
@@ -50,18 +46,18 @@ func (d *Deletion) deleteSecret(ctx context.Context, cluster *kubermaticv1.Clust
 	secret := &corev1.Secret{}
 	name := types.NamespacedName{Name: secretName, Namespace: resources.KubermaticNamespace}
 	err := d.seedClient.Get(ctx, name, secret)
-	// Its already gone
-	if kerrors.IsNotFound(err) {
+	// It's already gone
+	if apierrors.IsNotFound(err) {
 		return nil
 	}
 
 	// Something failed while loading the secret
 	if err != nil {
-		return fmt.Errorf("failed to get Secret %q: %v", name.String(), err)
+		return fmt.Errorf("failed to get Secret %q: %w", name.String(), err)
 	}
 
 	if err := d.seedClient.Delete(ctx, secret); err != nil {
-		return fmt.Errorf("failed to delete Secret %q: %v", name.String(), err)
+		return fmt.Errorf("failed to delete Secret %q: %w", name.String(), err)
 	}
 
 	// We successfully deleted the secret

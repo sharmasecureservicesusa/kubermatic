@@ -13,30 +13,53 @@
 # limitations under the License.
 
 minio:
+  # list of image pull secret references, e.g.
+  # imagePullSecrets:
+  #   - name: docker-io-pull-secret
+  #   - name: quay-io-pull-secret
+  imagePullSecrets: []
+
   image:
-    repository: docker.io/minio/minio
-    tag: RELEASE.2021-08-20T18-32-01Z
+    repository: quay.io/kubermatic-mirror/images/minio/minio
+    tag: RELEASE.2023-05-04T21-44-30Z
   storeSize: 100Gi
-  
+
   # The is required to enable the BackupRestore controller so it can backup
-  # and restore from the local minio deployment. The TLS certificates should be 
+  # and restore from the local minio deployment. The TLS certificates should be
   # signed by the global KKP CA.
-  certificateSecret: minio-certificates # tls secret used by minio.
-  
+  # If you are enabling it, make sure to enable prometheus scraping for minio as well.
+  certificateSecret: "" # tls secret used by minio.
+
+  # Management Console for Minio Access
+  console:
+    # configure a port enables the console
+    port: 80
+
   # These settings are required. Keys must be alphanumeric.
   credentials:
-    accessKey: '' # 32 byte long
-    secretKey: '' # 64 byte long
+    accessKey: "" # 32 byte long
+    secretKey: "" # 64 byte long
+
+    # existingSecret optionally points the MinIO deployment at a pre-created Secret
+    # instead of generating one from accessKey/secretKey above. When set, the chart
+    # skips creating the "minio" Secret. The referenced Secret must live in the
+    # release namespace and contain the keys "accessKey" and "secretKey".
+    existingSecret: ""
 
     # When set to true, a Secret will be created in the given namespace.
-    # Kubermatic requires an "s3-credentials" Secret in the kube-system
+    # Kubermatic requires an "kubermatic-s3-credentials" Secret in the kube-system
     # namespace to perform usercluster etcd snapshots, _if_ the default
     # backup containers are used (see KubermaticConfiguration).
     # Otherwise, this can be disabled for example by setting
     # `--set "minio.credentials.secret=null"` when running Helm.
     secret:
-      name: s3-credentials
+      name: kubermatic-s3-credentials
       namespace: kube-system
+      # existingSecret optionally points the etcd-backup integration at a pre-created
+      # Secret instead of generating the kube-system one above. When set, the chart
+      # skips creating the kube-system Secret; the operator must manage a Secret named
+      # `name` in `namespace` containing the keys "ACCESS_KEY_ID" and "SECRET_ACCESS_KEY".
+      existingSecret: ""
 
   flags:
     # Set to true to enable Minio's strict S3 compatibility mode.
@@ -46,11 +69,29 @@ minio:
     # hide sensitive information from logging
     anonymous: false
 
+  # Optional: Expose Minio external
+  ingress:
+    # configure a host name enables the ingress deployment
+    server:
+      host: "minio.kkp.example.com"
+    console:
+      host: "minio-console.kkp.example.com"
+    # if set to "non-existent", no Ingress resource will be created
+    class: "non-existent"
+
+  # the cert-manager Issuer (or ClusterIssuer) responsible for managing the certificates
+  certIssuer: null
+  # If you want to deploy a certificate using cert-manager
+  # uncomment the next lines and remove certIssuer configuration above.
+  # certIssuer:
+  #   name: letsencrypt-prod
+  #   kind: ClusterIssuer
+
   backup:
     enabled: true
     image:
       repository: quay.io/kubermatic/util
-      tag: 1.5.0
+      tag: 2.10.0
 
   # If your cluster does not have a default storage class,
   # you can specify the class to use for Minio. Note that

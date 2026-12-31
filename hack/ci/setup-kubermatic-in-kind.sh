@@ -36,35 +36,15 @@ if [ "$KUBERMATIC_EDITION" != "ce" ]; then
   REPOSUFFIX="-$KUBERMATIC_EDITION"
 fi
 
+INSTALLER_FLAGS=${INSTALLER_FLAGS:-}
+
 # This is just used as a const
 # NB: The CE requires Seeds to be named this way
 export SEED_NAME=kubermatic
-
-# This defines the Kubermatic API endpoint the e2e tests will communicate with.
-# The api service is kubectl-proxied later on.
-export KUBERMATIC_API_ENDPOINT="http://localhost:8080"
-
-# Tell the conformance tester what dummy account we configure for the e2e tests.
-export KUBERMATIC_DEX_VALUES_FILE=$(realpath hack/ci/testdata/oauth_values.yaml)
-export KUBERMATIC_OIDC_LOGIN="roxy@loodse.com"
-export KUBERMATIC_OIDC_PASSWORD="password"
+export KUBERMATIC_YAML="${KUBERMATIC_YAML:-hack/ci/testdata/kubermatic.yaml}"
 
 # Set docker config
 echo "$IMAGE_PULL_SECRET_DATA" | base64 -d > /config.json
-
-# The alias makes it easier to access the port-forwarded Dex inside the Kind cluster;
-# the token issuer cannot be localhost:5556, because pods inside the cluster would not
-# find Dex anymore. As this script can be run multiple times in the same CI job,
-# we must make sure to only add the alias once.
-if ! grep oauth /etc/hosts > /dev/null; then
-  echodate "Setting dex.oauth alias in /etc/hosts"
-  # The container runtime allows us to change the content but not to change the inode
-  # which is what sed -i does, so write to a tempfile and write the tempfiles content back.
-  temp_hosts="$(mktemp)"
-  sed 's/localhost/localhost dex.oauth/' /etc/hosts > $temp_hosts
-  cat $temp_hosts > /etc/hosts
-  echodate "Set dex.oauth alias in /etc/hosts"
-fi
 
 # Build binaries and load the Docker images into the kind cluster
 echodate "Building binaries for $KUBERMATIC_VERSION"
@@ -116,7 +96,9 @@ beforeDockerBuild=$(nowms)
   cd cmd/user-ssh-keys-agent
   make build
   IMAGE_NAME="quay.io/kubermatic/user-ssh-keys-agent:$KUBERMATIC_VERSION"
-  time retry 5 docker build -t "${IMAGE_NAME}" .
+  # label the image to auto-expire to save storage space on quay and be good netizens
+  time retry 5 docker build --tag "${IMAGE_NAME}" --label "quay.expires-after=24h" .
+  # we use docker push here as the agent is pulled by the worker nodes and therefore needs to be available on quay
   time retry 5 docker push "${IMAGE_NAME}"
 )
 (
@@ -126,16 +108,25 @@ beforeDockerBuild=$(nowms)
   time retry 5 docker build -t "${IMAGE_NAME}" -f cmd/etcd-launcher/Dockerfile .
   time retry 5 kind load docker-image "$IMAGE_NAME" --name "$KIND_CLUSTER_NAME"
 )
+(
+  echodate "Building network-interface-manager image"
+  TEST_NAME="Build network-interface-manager Docker image"
+  cd cmd/network-interface-manager
+  make build
+  IMAGE_NAME="quay.io/kubermatic/network-interface-manager:$KUBERMATIC_VERSION"
+  time retry 5 docker build -t "${IMAGE_NAME}" .
+  time retry 5 kind load docker-image "$IMAGE_NAME" --name "$KIND_CLUSTER_NAME"
+)
 
 pushElapsed kubermatic_docker_build_duration_milliseconds $beforeDockerBuild
 echodate "Successfully built and loaded all images"
 
 # prepare to run kubermatic-installer
-KUBERMATIC_CONFIG="$(mktemp)"
+export KUBERMATIC_CONFIG="$(mktemp)"
 IMAGE_PULL_SECRET_INLINE="$(echo "$IMAGE_PULL_SECRET_DATA" | base64 --decode | jq --compact-output --monochrome-output '.')"
 KUBERMATIC_DOMAIN="${KUBERMATIC_DOMAIN:-ci.kubermatic.io}"
 
-cp hack/ci/testdata/kubermatic.yaml $KUBERMATIC_CONFIG
+cp $KUBERMATIC_YAML $KUBERMATIC_CONFIG
 
 sed -i "s;__SERVICE_ACCOUNT_KEY__;$SERVICE_ACCOUNT_KEY;g" $KUBERMATIC_CONFIG
 sed -i "s;__IMAGE_PULL_SECRET__;$IMAGE_PULL_SECRET_INLINE;g" $KUBERMATIC_CONFIG
@@ -147,17 +138,51 @@ kubermaticOperator:
   image:
     repository: "quay.io/kubermatic/kubermatic$REPOSUFFIX"
     tag: "$KUBERMATIC_VERSION"
+
+minio:
+  credentials:
+    accessKey: test
+    secretKey: testtest
+
+nginx:
+  controller:
+    replicaCount: 1
+
+telemetry:
+  # this is a meaningless, random UUID; we use a static one to,
+  # if we ever had to, easily filter its data out of any data collector
+  uuid: "559a1b90-b5d0-40aa-a74d-bd9e808ec10f"
+
+  # ensure that we create at least one report
+  schedule: "* * * * *"
+
+  # instead of sending the data anywhere, we just print it to stdout
+  # and later check if telemetry pods exist and if they output something
+  reporterArgs:
+    - stdout
+    - --client-uuid=\$(CLIENT_UUID)
+    - --record-dir=\$(RECORD_DIR)
 EOF
 
-# append custom Dex configuration
-cat hack/ci/testdata/oauth_values.yaml >> $HELM_VALUES_FILE
+# Allow caller to append custom Helm values
+if [ -n "${HELM_VALUES_EXTRA:-}" ]; then
+  echo "$HELM_VALUES_EXTRA" >> $HELM_VALUES_FILE
+fi
+
+# prepare CRDs
+copy_crds_to_chart
+set_crds_version_annotation
 
 # install dependencies and Kubermatic Operator into cluster
-./_build/kubermatic-installer deploy --disable-telemetry \
+TEST_NAME="Install KKP into kind"
+
+export HELM_VALUES_STR="$(cat $HELM_VALUES_FILE)"
+
+./_build/kubermatic-installer deploy kubermatic-master \
   --storageclass copy-default \
   --config "$KUBERMATIC_CONFIG" \
   --helm-values "$HELM_VALUES_FILE" \
-  --helm-binary "helm3"
+  $INSTALLER_FLAGS
 
 # TODO: The installer should wait for everything to finish reconciling.
 echodate "Waiting for Kubermatic Operator to deploy Master components..."
@@ -168,7 +193,17 @@ retry 10 check_all_deployments_ready kubermatic
 
 echodate "Finished installing Kubermatic"
 
+TEST_NAME="Setup KKP Seed"
 echodate "Installing Seed..."
+
+# master&seed are the same cluster, but we still want to test that the
+# installer can setup the seed components. Effectively, in these tests
+# this is a NOP.
+./_build/kubermatic-installer deploy kubermatic-seed \
+  --storageclass copy-default \
+  --config "$KUBERMATIC_CONFIG" \
+  --helm-values "$HELM_VALUES_FILE"
+
 SEED_MANIFEST="$(mktemp)"
 SEED_KUBECONFIG="$(cat $KUBECONFIG | sed 's/127.0.0.1.*/kubernetes.default.svc.cluster.local./' | base64 -w0)"
 
@@ -178,22 +213,31 @@ sed -i "s/__SEED_NAME__/$SEED_NAME/g" $SEED_MANIFEST
 sed -i "s/__BUILD_ID__/$BUILD_ID/g" $SEED_MANIFEST
 sed -i "s/__KUBECONFIG__/$SEED_KUBECONFIG/g" $SEED_MANIFEST
 
-retry 8 kubectl apply -f $SEED_MANIFEST
+if [[ ! -z "${NUTANIX_E2E_ENDPOINT:-}" ]]; then
+  sed -i "s/__NUTANIX_ENDPOINT__/$NUTANIX_E2E_ENDPOINT/g" $SEED_MANIFEST
+fi
+
+if [[ ! -z "${ANEXIA_LOCATION_ID:-}" ]]; then
+  sed -i "s/__ANEXIA_LOCATION_ID__/$ANEXIA_LOCATION_ID/g" $SEED_MANIFEST
+fi
+
+if [[ ! -z "${VCD_URL:-}" ]]; then
+  sed -i "s#__VCD_URL__#$VCD_URL#g" $SEED_MANIFEST
+fi
+
+kubectl apply --filename hack/ci/testdata/metering_s3_creds.yaml
+
+retry 8 kubectl apply --filename $SEED_MANIFEST
+retry 8 check_seed_ready kubermatic "$SEED_NAME"
 echodate "Finished installing Seed"
 
 sleep 5
-echodate "Waiting for Kubermatic Operator to deploy Seed components..."
-retry 8 check_all_deployments_ready kubermatic
-echodate "Kubermatic Seed is ready."
+echodate "Waiting for Deployments to roll out..."
+retry 9 check_all_deployments_ready kubermatic
+echodate "Kubermatic is ready."
 
 echodate "Waiting for VPA to be ready..."
-retry 8 check_all_deployments_ready kube-system
+retry 9 check_all_deployments_ready kube-system
 echodate "VPA is ready."
 
 appendTrap cleanup_kubermatic_clusters_in_kind EXIT
-
-TEST_NAME="Expose Dex and Kubermatic API"
-echodate "Exposing Dex and Kubermatic API to localhost..."
-kubectl port-forward --address 0.0.0.0 -n oauth svc/dex 5556 > /dev/null &
-kubectl port-forward --address 0.0.0.0 -n kubermatic svc/kubermatic-api 8080:80 > /dev/null &
-echodate "Finished exposing components"

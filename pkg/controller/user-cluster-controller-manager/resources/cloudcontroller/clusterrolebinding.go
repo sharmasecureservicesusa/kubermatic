@@ -18,14 +18,15 @@ package cloudcontroller
 
 import (
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// ClusterRoleBindingCreator returns a func to create/update the ClusterRoleBinding for external cloud controllers.
-func ClusterRoleBindingCreator() reconciling.NamedClusterRoleBindingCreatorGetter {
-	return func() (string, reconciling.ClusterRoleBindingCreator) {
+// ClusterRoleBindingReconciler returns a func to create/update the ClusterRoleBinding for external cloud controllers.
+func ClusterRoleBindingReconciler() reconciling.NamedClusterRoleBindingReconcilerFactory {
+	return func() (string, reconciling.ClusterRoleBindingReconciler) {
 		return resources.CloudControllerManagerRoleBindingName, func(crb *rbacv1.ClusterRoleBinding) (*rbacv1.ClusterRoleBinding, error) {
 			crb.Labels = resources.BaseAppLabels(resources.CloudControllerManagerRoleBindingName, nil)
 
@@ -41,6 +42,11 @@ func ClusterRoleBindingCreator() reconciling.NamedClusterRoleBindingCreatorGette
 					Kind:     "User",
 					Name:     resources.CloudControllerManagerCertUsername,
 					APIGroup: rbacv1.GroupName,
+				},
+				{
+					Kind:      rbacv1.ServiceAccountKind,
+					Name:      resources.CloudControllerManagerServiceAccountName,
+					Namespace: metav1.NamespaceSystem,
 				},
 			}
 			return crb, nil

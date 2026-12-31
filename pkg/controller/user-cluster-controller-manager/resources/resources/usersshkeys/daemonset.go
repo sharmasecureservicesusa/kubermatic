@@ -19,8 +19,10 @@ package usersshkeys
 import (
 	"fmt"
 
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -30,7 +32,7 @@ import (
 
 const (
 	daemonSetName = "user-ssh-keys-agent"
-	dockerImage   = "quay.io/kubermatic/user-ssh-keys-agent"
+	dockerImage   = "kubermatic/user-ssh-keys-agent"
 )
 
 var (
@@ -38,8 +40,8 @@ var (
 	hostPathType            = corev1.HostPathDirectoryOrCreate
 )
 
-func DaemonSetCreator(versions kubermatic.Versions) reconciling.NamedDaemonSetCreatorGetter {
-	return func() (string, reconciling.DaemonSetCreator) {
+func DaemonSetReconciler(versions kubermatic.Versions, imageRewriter registry.ImageRewriter) reconciling.NamedDaemonSetReconcilerFactory {
+	return func() (string, reconciling.DaemonSetReconciler) {
 		return daemonSetName, func(ds *appsv1.DaemonSet) (*appsv1.DaemonSet, error) {
 			ds.Spec.UpdateStrategy.Type = appsv1.RollingUpdateDaemonSetStrategyType
 
@@ -52,7 +54,7 @@ func DaemonSetCreator(versions kubermatic.Versions) reconciling.NamedDaemonSetCr
 
 			labels := map[string]string{"app": "user-ssh-keys-agent"}
 			ds.Spec.Selector = &metav1.LabelSelector{MatchLabels: labels}
-			ds.Spec.Template.ObjectMeta.Labels = labels
+			ds.Spec.Template.Labels = labels
 
 			ds.Spec.Template.Spec.ServiceAccountName = serviceAccountName
 
@@ -60,7 +62,7 @@ func DaemonSetCreator(versions kubermatic.Versions) reconciling.NamedDaemonSetCr
 				{
 					Name:            daemonSetName,
 					ImagePullPolicy: corev1.PullAlways,
-					Image:           fmt.Sprintf("%s:%s", dockerImage, versions.Kubermatic),
+					Image:           registry.Must(imageRewriter(fmt.Sprintf("%s/%s:%s", resources.RegistryQuay, dockerImage, versions.KubermaticContainerTag))),
 					Command:         []string{fmt.Sprintf("/usr/local/bin/%v", daemonSetName)},
 					VolumeMounts: []corev1.VolumeMount{
 						{
@@ -104,6 +106,12 @@ func DaemonSetCreator(versions kubermatic.Versions) reconciling.NamedDaemonSetCr
 							Type: &hostPathType,
 						},
 					},
+				},
+			}
+
+			ds.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
+				SeccompProfile: &corev1.SeccompProfile{
+					Type: corev1.SeccompProfileTypeRuntimeDefault,
 				},
 			}
 

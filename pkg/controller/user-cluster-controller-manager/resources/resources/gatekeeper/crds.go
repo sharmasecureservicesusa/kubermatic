@@ -17,256 +17,69 @@ limitations under the License.
 package gatekeeper
 
 import (
-	"k8c.io/kubermatic/v2/pkg/resources"
+	"embed"
+	"fmt"
+
 	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/util/yaml"
 )
 
-const (
-	configAPIGroup                        = "config.gatekeeper.sh"
-	configAPIVersion                      = "v1alpha1"
-	constraintTemplateAPIGroup            = "templates.gatekeeper.sh"
-	constraintTemplateAPIVersion          = "v1beta1"
-	statusAPIGroup                        = "status.gatekeeper.sh"
-	constraintPodStatusAPIVersion         = "v1beta1"
-	constraintTemplatePodStatusAPIVersion = "v1beta1"
-	mutatorPodStatusAPIVersion            = "v1beta1"
-	mutatorPodStatusAPIGroup              = "status.gatekeeper.sh"
-	assignAPIGroup                        = "mutations.gatekeeper.sh"
-	assignAPIVersion                      = "v1alpha1"
-	assignMetadataAPIGroup                = "mutations.gatekeeper.sh"
-	assignMetadataAPIVersion              = "v1alpha1"
-)
+// embeddedFS is an embedded fs that contains Gatekeeper CRD manifests
+//
+//go:embed static/*
+var embeddedFS embed.FS
 
-// ConfigCRDCreator returns the gatekeeper config CRD definition
-func ConfigCRDCreator() reconciling.NamedCustomResourceDefinitionCreatorGetter {
-	return func() (string, reconciling.CustomResourceDefinitionCreator) {
-		return resources.GatekeeperConfigCRDName, func(crd *apiextensionsv1.CustomResourceDefinition) (*apiextensionsv1.CustomResourceDefinition, error) {
-			crd.Annotations = map[string]string{"controller-gen.kubebuilder.io/version": "v0.5.2"}
-			crd.Labels = map[string]string{"gatekeeper.sh/system": "yes"}
-			crd.Spec.Group = configAPIGroup
-			crd.Spec.Versions = []apiextensionsv1.CustomResourceDefinitionVersion{
-				{
-					Name:    configAPIVersion,
-					Served:  true,
-					Storage: true,
-					Schema: &apiextensionsv1.CustomResourceValidation{
-						OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
-							XPreserveUnknownFields: resources.Bool(true),
-							Type:                   "object",
-						},
-					},
-				},
-			}
-			crd.Spec.Scope = apiextensionsv1.NamespaceScoped
-			crd.Spec.Names.Kind = "Config"
-			crd.Spec.Names.ListKind = "ConfigList"
-			crd.Spec.Names.Plural = "configs"
-			crd.Spec.Names.Singular = "config"
-
-			return crd, nil
-		}
+// CRDs returns a list of CRDs.
+func CRDs() ([]apiextensionsv1.CustomResourceDefinition, error) {
+	files, err := embeddedFS.ReadDir("static")
+	if err != nil {
+		return nil, err
 	}
+
+	result := []apiextensionsv1.CustomResourceDefinition{}
+
+	for _, info := range files {
+		crd, err := loadCRD(info.Name())
+		if err != nil {
+			return nil, fmt.Errorf("failed to open CRD: %w", err)
+		}
+
+		result = append(result, *crd)
+	}
+
+	return result, nil
 }
 
-// ConstraintTemplateCRDCreator returns the gatekeeper constraintTemplate CRD definition
-func ConstraintTemplateCRDCreator() reconciling.NamedCustomResourceDefinitionCreatorGetter {
-	return func() (string, reconciling.CustomResourceDefinitionCreator) {
-		return resources.GatekeeperConstraintTemplateCRDName, func(crd *apiextensionsv1.CustomResourceDefinition) (*apiextensionsv1.CustomResourceDefinition, error) {
-			crd.Annotations = map[string]string{"controller-gen.kubebuilder.io/version": "v0.5.2"}
-			crd.Labels = map[string]string{"gatekeeper.sh/system": "yes", "controller-tools.k8s.io": "1.0"}
-			crd.Spec.Group = constraintTemplateAPIGroup
-			crd.Spec.Versions = []apiextensionsv1.CustomResourceDefinitionVersion{
-				{
-					Name:    constraintTemplateAPIVersion,
-					Served:  true,
-					Storage: true,
-					Schema: &apiextensionsv1.CustomResourceValidation{
-						OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
-							XPreserveUnknownFields: resources.Bool(true),
-							Type:                   "object",
-						},
-					},
-					Subresources: &apiextensionsv1.CustomResourceSubresources{
-						Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
-					},
-				},
-				{
-					Name:    "v1alpha1",
-					Served:  true,
-					Storage: false,
-					Schema: &apiextensionsv1.CustomResourceValidation{
-						OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
-							XPreserveUnknownFields: resources.Bool(true),
-							Type:                   "object",
-						},
-					},
-					Subresources: &apiextensionsv1.CustomResourceSubresources{
-						Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
-					},
-				},
-			}
-			crd.Spec.Scope = apiextensionsv1.ClusterScoped
-			crd.Spec.Names.Kind = "ConstraintTemplate"
-			crd.Spec.Names.Plural = "constrainttemplates"
-
-			return crd, nil
-		}
+func loadCRD(filename string) (*apiextensionsv1.CustomResourceDefinition, error) {
+	f, err := embeddedFS.Open("static/" + filename)
+	if err != nil {
+		return nil, err
 	}
+	defer f.Close()
+
+	crd := &apiextensionsv1.CustomResourceDefinition{}
+	dec := yaml.NewYAMLOrJSONDecoder(f, 1024)
+	if err := dec.Decode(crd); err != nil {
+		return nil, err
+	}
+
+	return crd, nil
 }
 
-// ConstraintPodStatusCRDCreator returns the gatekeeper ConstraintPodStatus CRD definition
-func ConstraintPodStatusCRDCreator() reconciling.NamedCustomResourceDefinitionCreatorGetter {
-	return func() (string, reconciling.CustomResourceDefinitionCreator) {
-		return resources.GatekeeperConstraintPodStatusCRDName, func(crd *apiextensionsv1.CustomResourceDefinition) (*apiextensionsv1.CustomResourceDefinition, error) {
-			crd.Labels = map[string]string{"gatekeeper.sh/system": "yes"}
-			crd.Spec.Group = statusAPIGroup
-			crd.Spec.Versions = []apiextensionsv1.CustomResourceDefinitionVersion{
-				{
-					Name:    constraintPodStatusAPIVersion,
-					Served:  true,
-					Storage: true,
-					Schema: &apiextensionsv1.CustomResourceValidation{
-						OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
-							XPreserveUnknownFields: resources.Bool(true),
-							Type:                   "object",
-						},
-					},
-					Subresources: &apiextensionsv1.CustomResourceSubresources{
-						Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
-					},
-				},
-			}
-			crd.Spec.Scope = apiextensionsv1.NamespaceScoped
-			crd.Spec.Names.Kind = "ConstraintPodStatus"
-			crd.Spec.Names.Plural = "constraintpodstatuses"
+// CRDReconciler returns a reconciler for a CRD.
+func CRDReconciler(crd apiextensionsv1.CustomResourceDefinition) reconciling.NamedCustomResourceDefinitionReconcilerFactory {
+	return func() (string, reconciling.CustomResourceDefinitionReconciler) {
+		return crd.Name, func(target *apiextensionsv1.CustomResourceDefinition) (*apiextensionsv1.CustomResourceDefinition, error) {
+			target.Labels = crd.Labels
+			target.Annotations = crd.Annotations
+			target.Spec = crd.Spec
 
-			return crd, nil
-		}
-	}
-}
+			// reconcile fails if conversion is not set as it's set by default to None
+			target.Spec.Conversion = &apiextensionsv1.CustomResourceConversion{Strategy: apiextensionsv1.NoneConverter}
 
-// ConstraintTemplatePodStatusCRDCreator returns the gatekeeper ConstraintTemplatePodStatus CRD definition
-func ConstraintTemplatePodStatusCRDCreator() reconciling.NamedCustomResourceDefinitionCreatorGetter {
-	return func() (string, reconciling.CustomResourceDefinitionCreator) {
-		return resources.GatekeeperConstraintTemplatePodStatusCRDName, func(crd *apiextensionsv1.CustomResourceDefinition) (*apiextensionsv1.CustomResourceDefinition, error) {
-			crd.Labels = map[string]string{"gatekeeper.sh/system": "yes"}
-			crd.Spec.Group = statusAPIGroup
-			crd.Spec.Versions = []apiextensionsv1.CustomResourceDefinitionVersion{
-				{
-					Name:    constraintTemplatePodStatusAPIVersion,
-					Served:  true,
-					Storage: true,
-					Schema: &apiextensionsv1.CustomResourceValidation{
-						OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
-							XPreserveUnknownFields: resources.Bool(true),
-							Type:                   "object",
-						},
-					},
-					Subresources: &apiextensionsv1.CustomResourceSubresources{
-						Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
-					},
-				},
-			}
-			crd.Spec.Scope = apiextensionsv1.NamespaceScoped
-			crd.Spec.Names.Kind = "ConstraintTemplatePodStatus"
-			crd.Spec.Names.Plural = "constrainttemplatepodstatuses"
-
-			return crd, nil
-		}
-	}
-}
-
-func MutatorPodStatusCRDCreator() reconciling.NamedCustomResourceDefinitionCreatorGetter {
-	return func() (string, reconciling.CustomResourceDefinitionCreator) {
-		return resources.GatekeeperMutatorPodStatusCRDName, func(crd *apiextensionsv1.CustomResourceDefinition) (*apiextensionsv1.CustomResourceDefinition, error) {
-			crd.Annotations = map[string]string{"controller-gen.kubebuilder.io/version": "v0.5.2"}
-			crd.Labels = map[string]string{"gatekeeper.sh/system": "yes"}
-			crd.Spec.Group = mutatorPodStatusAPIGroup
-			crd.Spec.Versions = []apiextensionsv1.CustomResourceDefinitionVersion{
-				{
-					Name:    mutatorPodStatusAPIVersion,
-					Served:  true,
-					Storage: true,
-					Schema: &apiextensionsv1.CustomResourceValidation{
-						OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
-							XPreserveUnknownFields: resources.Bool(true),
-							Type:                   "object",
-						},
-					},
-					Subresources: &apiextensionsv1.CustomResourceSubresources{
-						Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
-					},
-				},
-			}
-			crd.Spec.Scope = apiextensionsv1.NamespaceScoped
-			crd.Spec.Names.Kind = "MutatorPodStatus"
-			crd.Spec.Names.Plural = "mutatorpodstatuses"
-
-			return crd, nil
-		}
-	}
-}
-
-func AssignCRDCreator() reconciling.NamedCustomResourceDefinitionCreatorGetter {
-	return func() (string, reconciling.CustomResourceDefinitionCreator) {
-		return resources.GatekeeperAssignCRDName, func(crd *apiextensionsv1.CustomResourceDefinition) (*apiextensionsv1.CustomResourceDefinition, error) {
-			crd.Annotations = map[string]string{"controller-gen.kubebuilder.io/version": "v0.5.2"}
-			crd.Labels = map[string]string{"gatekeeper.sh/system": "yes"}
-			crd.Spec.Group = assignAPIGroup
-			crd.Spec.Versions = []apiextensionsv1.CustomResourceDefinitionVersion{
-				{
-					Name:    assignAPIVersion,
-					Served:  true,
-					Storage: true,
-					Schema: &apiextensionsv1.CustomResourceValidation{
-						OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
-							XPreserveUnknownFields: resources.Bool(true),
-							Type:                   "object",
-						},
-					},
-					Subresources: &apiextensionsv1.CustomResourceSubresources{
-						Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
-					},
-				},
-			}
-			crd.Spec.Scope = apiextensionsv1.ClusterScoped
-			crd.Spec.Names.Kind = "Assign"
-			crd.Spec.Names.Plural = "assign"
-
-			return crd, nil
-		}
-	}
-}
-
-func AssignMetadataCRDCreator() reconciling.NamedCustomResourceDefinitionCreatorGetter {
-	return func() (string, reconciling.CustomResourceDefinitionCreator) {
-		return resources.GatekeeperAssignMetadataCRDName, func(crd *apiextensionsv1.CustomResourceDefinition) (*apiextensionsv1.CustomResourceDefinition, error) {
-			crd.Annotations = map[string]string{"controller-gen.kubebuilder.io/version": "v0.5.2"}
-			crd.Labels = map[string]string{"gatekeeper.sh/system": "yes"}
-			crd.Spec.Group = assignMetadataAPIGroup
-			crd.Spec.Versions = []apiextensionsv1.CustomResourceDefinitionVersion{
-				{
-					Name:    assignMetadataAPIVersion,
-					Served:  true,
-					Storage: true,
-					Schema: &apiextensionsv1.CustomResourceValidation{
-						OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
-							XPreserveUnknownFields: resources.Bool(true),
-							Type:                   "object",
-						},
-					},
-					Subresources: &apiextensionsv1.CustomResourceSubresources{
-						Status: &apiextensionsv1.CustomResourceSubresourceStatus{},
-					},
-				},
-			}
-			crd.Spec.Scope = apiextensionsv1.ClusterScoped
-			crd.Spec.Names.Kind = "AssignMetadata"
-			crd.Spec.Names.Plural = "assignmetadata"
-
-			return crd, nil
+			return target, nil
 		}
 	}
 }

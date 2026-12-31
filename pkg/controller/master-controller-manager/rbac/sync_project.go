@@ -19,163 +19,89 @@ package rbac
 import (
 	"context"
 	"fmt"
-	"strings"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	"go.uber.org/zap"
+
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kuberneteshelper "k8c.io/kubermatic/v2/pkg/kubernetes"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/klog"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
-	CleanupFinalizerName = "kubermatic.io/controller-manager-rbac-cleanup"
+	CleanupFinalizerName = "kubermatic.k8c.io/controller-manager-rbac-cleanup"
 )
 
 func (c *projectController) sync(ctx context.Context, key ctrlruntimeclient.ObjectKey) error {
-	var originalProject kubermaticv1.Project
-	if err := c.client.Get(ctx, key, &originalProject); err != nil {
-		if kerrors.IsNotFound(err) {
+	project := &kubermaticv1.Project{}
+	if err := c.client.Get(ctx, key, project); err != nil {
+		if apierrors.IsNotFound(err) {
 			return nil
 		}
 
-		return err
+		return fmt.Errorf("failed to get project: %w", err)
 	}
 
-	project := originalProject.DeepCopy()
-
-	if c.shouldDeleteProject(project) {
+	if project.DeletionTimestamp != nil {
 		if err := c.ensureProjectCleanup(ctx, project); err != nil {
-			return fmt.Errorf("failed to cleanup project: %v", err)
+			return fmt.Errorf("failed to cleanup project: %w", err)
 		}
 		return nil
 	}
 
+	// set the initial phase for new projects
+	if project.Status.Phase == "" {
+		if err := c.ensureProjectPhase(ctx, project, kubermaticv1.ProjectInactive); err != nil {
+			return fmt.Errorf("failed to set initial project phase: %w", err)
+		}
+	}
+
 	if err := c.ensureCleanupFinalizerExists(ctx, project); err != nil {
-		return fmt.Errorf("failed to ensure that the cleanup finalizer exists on the project: %v", err)
+		return fmt.Errorf("failed to ensure that the cleanup finalizer exists on project: %w", err)
 	}
-	if err := c.ensureProjectOwner(ctx, project); err != nil {
-		return fmt.Errorf("failed to ensure that the project owner exists in the owners group: %v", err)
+	if err := ensureClusterRBACRoleForNamedResource(ctx, c.log, c.client, project.Name, kubermaticv1.ProjectResourceName, kubermaticv1.ProjectKindName, project.GetObjectMeta()); err != nil {
+		return fmt.Errorf("failed to ensure that the RBAC Role for project exists: %w", err)
 	}
-	if err := ensureClusterRBACRoleForNamedResource(ctx, c.client, project.Name, kubermaticv1.ProjectResourceName, kubermaticv1.ProjectKindName, project.GetObjectMeta()); err != nil {
-		return fmt.Errorf("failed to ensure that the RBAC Role for the project exists: %v", err)
-	}
-	if err := ensureClusterRBACRoleBindingForNamedResource(ctx, c.client, project.Name, kubermaticv1.ProjectResourceName, kubermaticv1.ProjectKindName, project.GetObjectMeta()); err != nil {
-		return fmt.Errorf("failed to ensure that the RBAC RoleBinding for the project exists: %v", err)
+	if err := ensureClusterRBACRoleBindingForNamedResource(ctx, c.log, c.client, project.Name, kubermaticv1.ProjectResourceName, kubermaticv1.ProjectKindName, project.GetObjectMeta()); err != nil {
+		return fmt.Errorf("failed to ensure that the RBAC RoleBinding for the project exist: %w", err)
 	}
 	if err := c.ensureClusterRBACRoleForResources(ctx); err != nil {
-		return fmt.Errorf("failed to ensure that the RBAC ClusterRoles for the project's resources exists: %v", err)
+		return fmt.Errorf("failed to ensure that the RBAC ClusterRoles for project resources exist: %w", err)
 	}
 	if err := c.ensureClusterRBACRoleBindingForResources(ctx, project.Name); err != nil {
-		return fmt.Errorf("failed to ensure that the RBAC ClusterRoleBindings for the project's resources exists: %v", err)
+		return fmt.Errorf("failed to ensure that the RBAC ClusterRoleBindings for project resources exist: %w", err)
 	}
 	if err := c.ensureRBACRoleForResources(ctx); err != nil {
-		return fmt.Errorf("failed to ensure that the RBAC Roles for the project's resources exists: %v", err)
+		return fmt.Errorf("failed to ensure that the RBAC Roles for project resources exist: %w", err)
 	}
 	if err := c.ensureRBACRoleBindingForResources(ctx, project.Name); err != nil {
-		return fmt.Errorf("failed to ensure that the RBAC RolesBindings for the project's resources exists: %v", err)
+		return fmt.Errorf("failed to ensure that the RBAC RolesBindings for project resources exist: %w", err)
 	}
-	if err := c.ensureProjectIsInActivePhase(ctx, project); err != nil {
-		return fmt.Errorf("failed to ensure that the project is set to active: %v", err)
+	if err := c.ensureProjectPhase(ctx, project, kubermaticv1.ProjectActive); err != nil {
+		return fmt.Errorf("failed to set project phase to active: %w", err)
 	}
 
 	return nil
 }
 
 func (c *projectController) ensureCleanupFinalizerExists(ctx context.Context, project *kubermaticv1.Project) error {
-	if !kuberneteshelper.HasFinalizer(project, CleanupFinalizerName) {
-		kuberneteshelper.AddFinalizer(project, CleanupFinalizerName)
-		return c.client.Update(ctx, project)
-	}
-	return nil
+	return kuberneteshelper.TryAddFinalizer(ctx, c.client, project, CleanupFinalizerName)
 }
 
-func (c *projectController) ensureProjectIsInActivePhase(ctx context.Context, project *kubermaticv1.Project) error {
-	if project.Status.Phase == kubermaticv1.ProjectInactive {
-		project.Status.Phase = kubermaticv1.ProjectActive
-		return c.client.Update(ctx, project)
-	}
-	return nil
-}
-
-// ensureProjectOwner makes sure that the owner of the project is assign to "owners" group
-func (c *projectController) ensureProjectOwner(ctx context.Context, project *kubermaticv1.Project) error {
-	var sharedOwnerPtrList []*kubermaticv1.User
-	for _, ref := range project.OwnerReferences {
-		if ref.Kind == kubermaticv1.UserKindName {
-			var sharedOwner kubermaticv1.User
-			key := types.NamespacedName{Name: ref.Name}
-			if err := c.client.Get(ctx, key, &sharedOwner); err != nil {
-				if !kerrors.IsNotFound(err) {
-					return err
-				}
-				continue
-			}
-			sharedOwnerPtrList = append(sharedOwnerPtrList, sharedOwner.DeepCopy())
-		}
-	}
-	if len(sharedOwnerPtrList) == 0 {
-		return fmt.Errorf("the given project %s doesn't have associated owner/user", project.Name)
-	}
-
-	var bindings kubermaticv1.UserProjectBindingList
-	if err := c.client.List(ctx, &bindings); err != nil {
-		return err
-	}
-
-	projectOwnerMap := sets.NewString()
-
-	for _, owner := range sharedOwnerPtrList {
-		for _, binding := range bindings.Items {
-			if binding.Spec.ProjectID == project.Name && strings.EqualFold(binding.Spec.UserEmail, owner.Spec.Email) &&
-				binding.Spec.Group == GenerateActualGroupNameFor(project.Name, OwnerGroupNamePrefix) {
-				projectOwnerMap.Insert(owner.Spec.Email)
-			}
-
-		}
-	}
-
-	for _, owner := range sharedOwnerPtrList {
-		// create a new binding for the owner when doesn't exist
-		if !projectOwnerMap.Has(owner.Spec.Email) {
-			ownerBinding := genOwnerBinding(owner.Spec.Email, project)
-			if err := c.client.Create(ctx, ownerBinding); err != nil {
-				return err
-			}
-		}
+func (c *projectController) ensureProjectPhase(ctx context.Context, project *kubermaticv1.Project, phase kubermaticv1.ProjectPhase) error {
+	if project.Status.Phase != phase {
+		oldProject := project.DeepCopy()
+		project.Status.Phase = phase
+		return c.client.Status().Patch(ctx, project, ctrlruntimeclient.MergeFrom(oldProject))
 	}
 
 	return nil
-}
-
-func genOwnerBinding(ownerEmail string, project *kubermaticv1.Project) *kubermaticv1.UserProjectBinding {
-	return &kubermaticv1.UserProjectBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			OwnerReferences: []metav1.OwnerReference{
-				{
-					APIVersion: kubermaticv1.SchemeGroupVersion.String(),
-					Kind:       kubermaticv1.ProjectKindName,
-					UID:        project.GetUID(),
-					Name:       project.Name,
-				},
-			},
-			Name:       rand.String(10),
-			Finalizers: []string{CleanupFinalizerName},
-		},
-		Spec: kubermaticv1.UserProjectBindingSpec{
-			UserEmail: ownerEmail,
-			ProjectID: project.Name,
-			Group:     GenerateActualGroupNameFor(project.Name, OwnerGroupNamePrefix),
-		},
-	}
 }
 
 func (c *projectController) ensureClusterRBACRoleForResources(ctx context.Context) error {
@@ -185,24 +111,29 @@ func (c *projectController) ensureClusterRBACRoleForResources(ctx context.Contex
 		}
 
 		gvk := projectResource.object.GetObjectKind().GroupVersionKind()
-		rmapping, err := c.restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		resource, err := getPluralResourceName(c.restMapper, projectResource.object)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to get resource for GroupVersionKind: %w", err)
 		}
 
 		for _, groupPrefix := range AllGroupsPrefixes {
-
 			if projectResource.destination == destinationSeed {
 				for _, seedClusterRESTClient := range c.seedClientMap {
-					err := ensureClusterRBACRoleForResource(ctx, seedClusterRESTClient, groupPrefix, rmapping.Resource.Resource, gvk.Kind)
+					if err := removeStaleClusterRBACForResource(ctx, c.log, seedClusterRESTClient, groupPrefix, resource); err != nil {
+						return fmt.Errorf("failed to remove stale RBAC for resource on seed: %w", err)
+					}
+					err := ensureClusterRBACRoleForResource(ctx, c.log, seedClusterRESTClient, groupPrefix, resource, gvk.Kind)
 					if err != nil {
-						return err
+						return fmt.Errorf("failed to ensure ClusterRole for resource on seed: %w", err)
 					}
 				}
 			} else {
-				err := ensureClusterRBACRoleForResource(ctx, c.client, groupPrefix, rmapping.Resource.Resource, gvk.Kind)
+				if err := removeStaleClusterRBACForResource(ctx, c.log, c.client, groupPrefix, resource); err != nil {
+					return fmt.Errorf("failed to remove stale RBAC for resource on master: %w", err)
+				}
+				err := ensureClusterRBACRoleForResource(ctx, c.log, c.client, groupPrefix, resource, gvk.Kind)
 				if err != nil {
-					return err
+					return fmt.Errorf("failed to ensure ClusterRole for resource on master: %w", err)
 				}
 			}
 		}
@@ -217,18 +148,18 @@ func (c *projectController) ensureClusterRBACRoleBindingForResources(ctx context
 		}
 
 		gvk := projectResource.object.GetObjectKind().GroupVersionKind()
-		rmapping, err := c.restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		resource, err := getPluralResourceName(c.restMapper, projectResource.object)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to get resource for GroupVersionKind: %w", err)
 		}
 
 		for _, groupPrefix := range AllGroupsPrefixes {
 			groupName := GenerateActualGroupNameFor(projectName, groupPrefix)
 
-			if skip, err := shouldSkipClusterRBACRoleBindingFor(groupName, rmapping.Resource.Resource, kubermaticv1.SchemeGroupVersion.Group, projectName, gvk.Kind); skip {
+			if skip, err := shouldSkipClusterRBACRoleBindingFor(c.log, groupName, resource, kubermaticv1.SchemeGroupVersion.Group, projectName, gvk.Kind); skip {
 				continue
 			} else if err != nil {
-				return err
+				return fmt.Errorf("failed to determine if ClusterRoleBinding should be skipped: %w", err)
 			}
 
 			if projectResource.destination == destinationSeed {
@@ -237,9 +168,9 @@ func (c *projectController) ensureClusterRBACRoleBindingForResources(ctx context
 						ctx,
 						seedClusterRESTClient,
 						groupName,
-						rmapping.Resource.Resource)
+						resource)
 					if err != nil {
-						return err
+						return fmt.Errorf("failed to ensure ClusterRoleBinding for resource on seed: %w", err)
 					}
 				}
 			} else {
@@ -247,9 +178,9 @@ func (c *projectController) ensureClusterRBACRoleBindingForResources(ctx context
 					ctx,
 					c.client,
 					groupName,
-					rmapping.Resource.Resource)
+					resource)
 				if err != nil {
-					return err
+					return fmt.Errorf("failed to ensure ClusterRoleBinding for resource on master: %w", err)
 				}
 			}
 		}
@@ -257,34 +188,44 @@ func (c *projectController) ensureClusterRBACRoleBindingForResources(ctx context
 	return nil
 }
 
-func ensureClusterRBACRoleForResource(ctx context.Context, c ctrlruntimeclient.Client, groupName, resource, kind string) error {
+func ensureClusterRBACRoleForResource(ctx context.Context, log *zap.SugaredLogger, c ctrlruntimeclient.Client, groupName, resource, kind string) error {
 	generatedClusterRole, err := generateClusterRBACRoleForResource(groupName, resource, kubermaticv1.SchemeGroupVersion.Group, kind)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to generate ClusterRole for '%s': %w", resource, err)
 	}
 	if generatedClusterRole == nil {
-		klog.V(4).Infof("skipping ClusterRole generation because the resource for group %q and resource %q will not be created", groupName, resource)
+		log.Debugw("skipping ClusterRole generation", "group", groupName, "resource", resource)
 		return nil
 	}
 
 	var sharedExistingClusterRole rbacv1.ClusterRole
 	key := types.NamespacedName{Name: generatedClusterRole.Name}
 	if err := c.Get(ctx, key, &sharedExistingClusterRole); err != nil {
-		if kerrors.IsNotFound(err) {
-			return c.Create(ctx, generatedClusterRole)
+		if apierrors.IsNotFound(err) {
+			if err := c.Create(ctx, generatedClusterRole); err != nil {
+				return fmt.Errorf("failed to create shared ClusterRole: %w", err)
+			}
 
+			return nil
 		}
 
-		return err
+		return fmt.Errorf("failed to get shared existing ClusterRole: %w", err)
 	}
 
-	if equality.Semantic.DeepEqual(sharedExistingClusterRole.Rules, generatedClusterRole.Rules) {
+	if equality.Semantic.DeepEqual(sharedExistingClusterRole.Rules, generatedClusterRole.Rules) &&
+		equality.Semantic.DeepEqual(sharedExistingClusterRole.Labels, generatedClusterRole.Labels) {
 		return nil
 	}
 
 	existingClusterRole := sharedExistingClusterRole.DeepCopy()
 	existingClusterRole.Rules = generatedClusterRole.Rules
-	return c.Update(ctx, existingClusterRole)
+	existingClusterRole.Labels = generatedClusterRole.Labels
+
+	if err := c.Update(ctx, existingClusterRole); err != nil {
+		return fmt.Errorf("failed to update existing ClusterRole: %w", err)
+	}
+
+	return nil
 }
 
 func ensureClusterRBACRoleBindingForResource(ctx context.Context, c ctrlruntimeclient.Client, groupName, resource string) error {
@@ -293,12 +234,15 @@ func ensureClusterRBACRoleBindingForResource(ctx context.Context, c ctrlruntimec
 	var sharedExistingClusterRoleBinding rbacv1.ClusterRoleBinding
 	key := types.NamespacedName{Name: generatedClusterRoleBinding.Name}
 	if err := c.Get(ctx, key, &sharedExistingClusterRoleBinding); err != nil {
-		if kerrors.IsNotFound(err) {
-			return c.Create(ctx, generatedClusterRoleBinding)
+		if apierrors.IsNotFound(err) {
+			if err := c.Create(ctx, generatedClusterRoleBinding); err != nil {
+				return fmt.Errorf("failed to create shared ClusterRoleBinding: %w", err)
+			}
 
+			return nil
 		}
 
-		return err
+		return fmt.Errorf("failed to get shared existing ClusterRoleBinding: %w", err)
 	}
 
 	subjectsToAdd := []rbacv1.Subject{}
@@ -322,7 +266,12 @@ func ensureClusterRBACRoleBindingForResource(ctx context.Context, c ctrlruntimec
 
 	existingClusterRoleBinding := sharedExistingClusterRoleBinding.DeepCopy()
 	existingClusterRoleBinding.Subjects = append(existingClusterRoleBinding.Subjects, subjectsToAdd...)
-	return c.Update(ctx, existingClusterRoleBinding)
+
+	if err := c.Update(ctx, existingClusterRoleBinding); err != nil {
+		return fmt.Errorf("failed to update existing ClusterRoleBinding: %w", err)
+	}
+
+	return nil
 }
 
 func (c *projectController) ensureRBACRoleForResources(ctx context.Context) error {
@@ -332,36 +281,37 @@ func (c *projectController) ensureRBACRoleForResources(ctx context.Context) erro
 		}
 
 		gvk := projectResource.object.GetObjectKind().GroupVersionKind()
-		rmapping, err := c.restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		resource, err := getPluralResourceName(c.restMapper, projectResource.object)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to get resource for GroupVersionKind: %w", err)
 		}
 
 		for _, groupPrefix := range AllGroupsPrefixes {
-
 			if projectResource.destination == destinationSeed {
 				for _, seedClusterRESTClient := range c.seedClientMap {
 					err := ensureRBACRoleForResource(
 						ctx,
+						c.log,
 						seedClusterRESTClient,
 						groupPrefix,
-						rmapping.Resource,
-						gvk.Kind,
+						gvk,
+						resource,
 						projectResource.namespace)
 					if err != nil {
-						return err
+						return fmt.Errorf("failed to ensure Role for resource on seed: %w", err)
 					}
 				}
 			} else {
 				err := ensureRBACRoleForResource(
 					ctx,
+					c.log,
 					c.client,
 					groupPrefix,
-					rmapping.Resource,
-					gvk.Kind,
+					gvk,
+					resource,
 					projectResource.namespace)
 				if err != nil {
-					return err
+					return fmt.Errorf("failed to ensure Role for resource on master: %w", err)
 				}
 			}
 		}
@@ -369,30 +319,37 @@ func (c *projectController) ensureRBACRoleForResources(ctx context.Context) erro
 	return nil
 }
 
-func ensureRBACRoleForResource(ctx context.Context, c ctrlruntimeclient.Client, groupName string, gvr schema.GroupVersionResource, kind string, namespace string) error {
-	generatedRole, err := generateRBACRoleForResource(groupName, gvr.Resource, gvr.Group, kind, namespace)
+func ensureRBACRoleForResource(ctx context.Context, log *zap.SugaredLogger, c ctrlruntimeclient.Client, groupName string, gvk schema.GroupVersionKind, resource, namespace string) error {
+	generatedRole, err := generateRBACRoleForResource(groupName, resource, gvk.Group, gvk.Kind, namespace)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to generate Role for resource: %w", err)
 	}
 	if generatedRole == nil {
-		klog.V(4).Infof("skipping Role generation because the resource for group %q and resource %q in namespace %q will not be created", groupName, gvr.Resource, namespace)
+		log.Debugw("skipping Role generation", "group", groupName, "resource", resource, "namespace", namespace)
 		return nil
 	}
 	var sharedExistingRole rbacv1.Role
 	key := types.NamespacedName{Name: generatedRole.Name, Namespace: generatedRole.Namespace}
 	if err := c.Get(ctx, key, &sharedExistingRole); err != nil {
-		if kerrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return c.Create(ctx, generatedRole)
 		}
-		return err
+		return fmt.Errorf("failed to get shared existing Role: %w", err)
 	}
 
-	if equality.Semantic.DeepEqual(sharedExistingRole.Rules, generatedRole.Rules) {
+	if equality.Semantic.DeepEqual(sharedExistingRole.Rules, generatedRole.Rules) &&
+		equality.Semantic.DeepEqual(sharedExistingRole.Labels, generatedRole.Labels) {
 		return nil
 	}
 	existingRole := sharedExistingRole.DeepCopy()
 	existingRole.Rules = generatedRole.Rules
-	return c.Update(ctx, existingRole)
+	existingRole.Labels = generatedRole.Labels
+
+	if err := c.Update(ctx, existingRole); err != nil {
+		return fmt.Errorf("failed to update shared existing Role: %w", err)
+	}
+
+	return nil
 }
 
 func (c *projectController) ensureRBACRoleBindingForResources(ctx context.Context, projectName string) error {
@@ -402,18 +359,18 @@ func (c *projectController) ensureRBACRoleBindingForResources(ctx context.Contex
 		}
 
 		gvk := projectResource.object.GetObjectKind().GroupVersionKind()
-		rmapping, err := c.restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		resource, err := getPluralResourceName(c.restMapper, projectResource.object)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to get resource for GroupVersionKind: %w", err)
 		}
 
 		for _, groupPrefix := range AllGroupsPrefixes {
 			groupName := GenerateActualGroupNameFor(projectName, groupPrefix)
 
-			if skip, err := shouldSkipRBACRoleBindingFor(groupName, rmapping.Resource.Resource, kubermaticv1.SchemeGroupVersion.Group, projectName, gvk.Kind, projectResource.namespace); skip {
+			if skip, err := shouldSkipRBACRoleBindingFor(c.log, groupName, resource, kubermaticv1.SchemeGroupVersion.Group, projectName, gvk.Kind, projectResource.namespace); skip {
 				continue
 			} else if err != nil {
-				return err
+				return fmt.Errorf("failed to determine if RoleBinding should be skipped: %w", err)
 			}
 
 			if projectResource.destination == destinationSeed {
@@ -422,10 +379,10 @@ func (c *projectController) ensureRBACRoleBindingForResources(ctx context.Contex
 						ctx,
 						seedClusterRESTClient,
 						groupName,
-						rmapping.Resource.Resource,
+						resource,
 						projectResource.namespace)
 					if err != nil {
-						return err
+						return fmt.Errorf("failed to ensure RoleBinding for resource on seed: %w", err)
 					}
 				}
 			} else {
@@ -433,10 +390,10 @@ func (c *projectController) ensureRBACRoleBindingForResources(ctx context.Contex
 					ctx,
 					c.client,
 					groupName,
-					rmapping.Resource.Resource,
+					resource,
 					projectResource.namespace)
 				if err != nil {
-					return err
+					return fmt.Errorf("failed to ensure RoleBinding for resource on master: %w", err)
 				}
 			}
 		}
@@ -450,10 +407,13 @@ func ensureRBACRoleBindingForResource(ctx context.Context, c ctrlruntimeclient.C
 	var sharedExistingRoleBinding rbacv1.RoleBinding
 	key := types.NamespacedName{Name: generatedRoleBinding.Name, Namespace: generatedRoleBinding.Namespace}
 	if err := c.Get(ctx, key, &sharedExistingRoleBinding); err != nil {
-		if kerrors.IsNotFound(err) {
-			return c.Create(ctx, generatedRoleBinding)
+		if apierrors.IsNotFound(err) {
+			if err := c.Create(ctx, generatedRoleBinding); err != nil {
+				return fmt.Errorf("failed to create shared RoleBinding: %w", err)
+			}
+			return nil
 		}
-		return err
+		return fmt.Errorf("failed to get existing shared RoleBinding: %w", err)
 	}
 
 	subjectsToAdd := []rbacv1.Subject{}
@@ -477,30 +437,28 @@ func ensureRBACRoleBindingForResource(ctx context.Context, c ctrlruntimeclient.C
 
 	existingRoleBinding := sharedExistingRoleBinding.DeepCopy()
 	existingRoleBinding.Subjects = append(existingRoleBinding.Subjects, subjectsToAdd...)
-	return c.Update(ctx, existingRoleBinding)
+
+	if err := c.Update(ctx, existingRoleBinding); err != nil {
+		return fmt.Errorf("failed to update existing RoleBinding: %w", err)
+	}
+
+	return nil
 }
 
 // ensureProjectCleanup ensures proper clean up of dependent resources upon deletion
 //
 // In particular:
 // - removes no longer needed Subject from RBAC Binding for project's resources
-// - removes cluster resources on master and seed because for them we use Labels not OwnerReferences
-// - removes cleanupFinalizer
+// - removes cleanupFinalizer.
 func (c *projectController) ensureProjectCleanup(ctx context.Context, project *kubermaticv1.Project) error {
-	// cluster resources don't have OwnerReferences set thus we need to manually remove them
-	for _, seedClient := range c.seedClientMap {
-		var listObj kubermaticv1.ClusterList
-		if err := seedClient.List(ctx, &listObj); err != nil {
-			return err
-		}
+	if err := c.ensureProjectPhase(ctx, project, kubermaticv1.ProjectTerminating); err != nil {
+		return fmt.Errorf("failed to set project phase: %w", err)
+	}
 
-		for _, cluster := range listObj.Items {
-			if clusterProject := cluster.Labels[kubermaticv1.ProjectIDLabelKey]; clusterProject == project.Name {
-				if err := seedClient.Delete(ctx, &cluster); err != nil {
-					return err
-				}
-			}
-		}
+	// Project PolicyTemplates have no ownerRef to the Project, so delete them explicitly.
+	// Their ClusterRoles/Bindings are owned by the template and are removed with it.
+	if err := deleteProjectPolicyTemplates(ctx, c.client, project.Name); err != nil {
+		return fmt.Errorf("failed to delete policy templates of project: %w", err)
 	}
 
 	// remove subjects from Cluster RBAC Bindings for project's resources
@@ -510,30 +468,30 @@ func (c *projectController) ensureProjectCleanup(ctx context.Context, project *k
 		}
 
 		gvk := projectResource.object.GetObjectKind().GroupVersionKind()
-		rmapping, err := c.restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		resource, err := getPluralResourceName(c.restMapper, projectResource.object)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to get resource for GroupVersionKind: %w", err)
 		}
 
 		for _, groupPrefix := range AllGroupsPrefixes {
 			groupName := GenerateActualGroupNameFor(project.Name, groupPrefix)
-			if skip, err := shouldSkipClusterRBACRoleBindingFor(groupName, rmapping.Resource.Resource, kubermaticv1.SchemeGroupVersion.Group, project.Name, gvk.Kind); skip {
+			if skip, err := shouldSkipClusterRBACRoleBindingFor(c.log, groupName, resource, kubermaticv1.SchemeGroupVersion.Group, project.Name, gvk.Kind); skip {
 				continue
 			} else if err != nil {
-				return err
+				return fmt.Errorf("failed to determine if ClusterRoleBinding should be skipped: %w", err)
 			}
 
 			if projectResource.destination == destinationSeed {
 				for _, seedClient := range c.seedClientMap {
-					err := cleanUpClusterRBACRoleBindingFor(ctx, seedClient, groupName, rmapping.Resource.Resource)
+					err := cleanUpClusterRBACRoleBindingFor(ctx, seedClient, groupName, resource)
 					if err != nil {
-						return err
+						return fmt.Errorf("failed to clean up ClusterRoleBinding for resource on seed: %w", err)
 					}
 				}
 			} else {
-				err := cleanUpClusterRBACRoleBindingFor(ctx, c.client, groupName, rmapping.Resource.Resource)
+				err := cleanUpClusterRBACRoleBindingFor(ctx, c.client, groupName, resource)
 				if err != nil {
-					return err
+					return fmt.Errorf("failed to clean up ClusterRoleBinding for resource on master: %w", err)
 				}
 			}
 		}
@@ -548,35 +506,59 @@ func (c *projectController) ensureProjectCleanup(ctx context.Context, project *k
 		gvk := projectResource.object.GetObjectKind().GroupVersionKind()
 		rmapping, err := c.restMapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to get REST mapping for '%s': %w", gvk.GroupKind().String(), err)
 		}
 
 		for _, groupPrefix := range AllGroupsPrefixes {
 			groupName := GenerateActualGroupNameFor(project.Name, groupPrefix)
-			if skip, err := shouldSkipRBACRoleBindingFor(groupName, rmapping.Resource.Resource, kubermaticv1.SchemeGroupVersion.Group, project.Name, gvk.Kind, projectResource.namespace); skip {
+			if skip, err := shouldSkipRBACRoleBindingFor(c.log, groupName, rmapping.Resource.Resource, kubermaticv1.SchemeGroupVersion.Group, project.Name, gvk.Kind, projectResource.namespace); skip {
 				continue
 			} else if err != nil {
-				return err
+				return fmt.Errorf("failed to determine if RoleBinding should be skipped: %w", err)
 			}
 
 			if projectResource.destination == destinationSeed {
 				for _, seedClient := range c.seedClientMap {
 					err := cleanUpRBACRoleBindingFor(ctx, seedClient, groupName, rmapping.Resource.Resource, projectResource.namespace)
 					if err != nil {
-						return err
+						return fmt.Errorf("failed to clean up RoleBinding for resource on seed: %w", err)
 					}
 				}
 			} else {
 				err := cleanUpRBACRoleBindingFor(ctx, c.client, groupName, rmapping.Resource.Resource, projectResource.namespace)
 				if err != nil {
-					return err
+					return fmt.Errorf("failed to clean up RoleBinding for resource on master: %w", err)
 				}
 			}
 		}
 	}
 
-	kuberneteshelper.RemoveFinalizer(project, CleanupFinalizerName)
-	return c.client.Update(ctx, project)
+	if err := kuberneteshelper.TryRemoveFinalizer(ctx, c.client, project, CleanupFinalizerName); err != nil {
+		return fmt.Errorf("failed to remove finalizer from project: %w", err)
+	}
+
+	return nil
+}
+
+// deleteProjectPolicyTemplates deletes the Project-visibility PolicyTemplates of the given project.
+func deleteProjectPolicyTemplates(ctx context.Context, client ctrlruntimeclient.Client, projectName string) error {
+	var templates kubermaticv1.PolicyTemplateList
+	if err := client.List(ctx, &templates); err != nil {
+		return fmt.Errorf("failed to list policy templates: %w", err)
+	}
+
+	for i := range templates.Items {
+		template := &templates.Items[i]
+		if !isProjectPolicyTemplate(template) || template.Spec.ProjectID != projectName || template.DeletionTimestamp != nil {
+			continue
+		}
+
+		if err := client.Delete(ctx, template); ctrlruntimeclient.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("failed to delete policy template %q: %w", template.Name, err)
+		}
+	}
+
+	return nil
 }
 
 func cleanUpClusterRBACRoleBindingFor(ctx context.Context, c ctrlruntimeclient.Client, groupName, resource string) error {
@@ -584,7 +566,7 @@ func cleanUpClusterRBACRoleBindingFor(ctx context.Context, c ctrlruntimeclient.C
 	var sharedExistingClusterRoleBinding rbacv1.ClusterRoleBinding
 	key := types.NamespacedName{Name: generatedClusterRoleBinding.Name}
 	if err := c.Get(ctx, key, &sharedExistingClusterRoleBinding); err != nil {
-		return err
+		return fmt.Errorf("failed to get shared existing ClusterRoleBinding: %w", err)
 	}
 
 	updatedListOfSubjectes := []rbacv1.Subject{}
@@ -604,7 +586,11 @@ func cleanUpClusterRBACRoleBindingFor(ctx context.Context, c ctrlruntimeclient.C
 	existingClusterRoleBinding := sharedExistingClusterRoleBinding.DeepCopy()
 	existingClusterRoleBinding.Subjects = updatedListOfSubjectes
 
-	return c.Update(ctx, existingClusterRoleBinding)
+	if err := c.Update(ctx, existingClusterRoleBinding); err != nil {
+		return fmt.Errorf("failed to update shared existing ClusterRoleBinding: %w", err)
+	}
+
+	return nil
 }
 
 func cleanUpRBACRoleBindingFor(ctx context.Context, c ctrlruntimeclient.Client, groupName, resource, namespace string) error {
@@ -612,7 +598,7 @@ func cleanUpRBACRoleBindingFor(ctx context.Context, c ctrlruntimeclient.Client, 
 	var sharedExistingRoleBinding rbacv1.RoleBinding
 	key := types.NamespacedName{Name: generatedRoleBinding.Name, Namespace: namespace}
 	if err := c.Get(ctx, key, &sharedExistingRoleBinding); err != nil {
-		return err
+		return fmt.Errorf("failed to get shared existing RoleBinding: %w", err)
 	}
 
 	updatedListOfSubjectes := []rbacv1.Subject{}
@@ -631,24 +617,25 @@ func cleanUpRBACRoleBindingFor(ctx context.Context, c ctrlruntimeclient.Client, 
 
 	existingRoleBinding := sharedExistingRoleBinding.DeepCopy()
 	existingRoleBinding.Subjects = updatedListOfSubjectes
-	return c.Update(ctx, existingRoleBinding)
-}
 
-func (c *projectController) shouldDeleteProject(project *kubermaticv1.Project) bool {
-	return project.DeletionTimestamp != nil && sets.NewString(project.Finalizers...).Has(CleanupFinalizerName)
+	if err := c.Update(ctx, existingRoleBinding); err != nil {
+		return fmt.Errorf("failed to update shared existing RoleBinding: %w", err)
+	}
+
+	return nil
 }
 
 // for some groups we actually don't create ClusterRole
 // thus before doing something with ClusterRoleBinding check if the role was generated for the given resource and the group
 //
 // note: this method will add status to the log file
-func shouldSkipClusterRBACRoleBindingFor(groupName, policyResource, policyAPIGroups, projectName, kind string) (bool, error) {
+func shouldSkipClusterRBACRoleBindingFor(log *zap.SugaredLogger, groupName, policyResource, policyAPIGroups, projectName, kind string) (bool, error) {
 	generatedClusterRole, err := generateClusterRBACRoleForResource(groupName, policyResource, policyAPIGroups, kind)
 	if err != nil {
 		return false, err
 	}
 	if generatedClusterRole == nil {
-		klog.V(4).Infof("skipping operation on ClusterRoleBinding because corresponding ClusterRole was not(will not be) created for group %q and %q resource for project %q", groupName, policyResource, projectName)
+		log.Debugw("skipping operation on ClusterRoleBinding because corresponding ClusterRole was not (will not be) created", "group", groupName, "resource", policyResource, "project", projectName)
 		return true, nil
 	}
 	return false, nil
@@ -658,14 +645,68 @@ func shouldSkipClusterRBACRoleBindingFor(groupName, policyResource, policyAPIGro
 // thus before doing something with RoleBinding check if the role was generated for the given resource and the group
 //
 // note: this method will add status to the log file
-func shouldSkipRBACRoleBindingFor(groupName, policyResource, policyAPIGroups, projectName, kind, namespace string) (bool, error) {
+func shouldSkipRBACRoleBindingFor(log *zap.SugaredLogger, groupName, policyResource, policyAPIGroups, projectName, kind, namespace string) (bool, error) {
 	generatedRole, err := generateRBACRoleForResource(groupName, policyResource, policyAPIGroups, kind, namespace)
 	if err != nil {
 		return false, err
 	}
 	if generatedRole == nil {
-		klog.V(4).Infof("skipping operation on RoleBinding because corresponding Role was not(will not be) created for group %q and %q resource for project %q in namespace %q", groupName, policyResource, projectName, namespace)
+		log.Debugw("skipping operation on RoleBinding because corresponding Role was not (will not be) created", "group", groupName, "resource", policyResource, "project", projectName, "namespace", namespace)
 		return true, nil
 	}
 	return false, nil
+}
+
+// staleResourceClusterRoles names the shared ClusterRoles, keyed by resource and group
+// prefix, that older KKP versions created and the mapper no longer generates. Removing a
+// verb from the mapper is not enough, because ensureClusterRBACRoleForResource only skips
+// roles it does not generate and never deletes them.
+var staleResourceClusterRoles = map[string]sets.Set[string]{
+	// only owners create GroupProjectBindings
+	kubermaticv1.GroupProjectBindingResourceName: sets.New(EditorGroupNamePrefix),
+}
+
+// removeStaleClusterRBACForResource deletes a stale shared ClusterRole, the shared
+// ClusterRoleBinding of the same name and the per-GroupProjectBinding ClusterRoleBindings
+// that point to it. It is a no-op once the ClusterRole is gone.
+func removeStaleClusterRBACForResource(ctx context.Context, log *zap.SugaredLogger, c ctrlruntimeclient.Client, groupPrefix, resource string) error {
+	if !staleResourceClusterRoles[resource].Has(groupPrefix) {
+		return nil
+	}
+
+	name := generateRBACRoleNameForResources(resource, groupPrefix)
+
+	role := &rbacv1.ClusterRole{}
+	if err := c.Get(ctx, types.NamespacedName{Name: name}, role); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get ClusterRole %s: %w", name, err)
+	}
+
+	// delete the bindings first, so a failure part way never leaves a binding whose
+	// ClusterRole could be recreated under the same name
+	bindings := &rbacv1.ClusterRoleBindingList{}
+	if err := c.List(ctx, bindings); err != nil {
+		return fmt.Errorf("failed to list ClusterRoleBindings: %w", err)
+	}
+
+	for i := range bindings.Items {
+		binding := &bindings.Items[i]
+		if binding.RoleRef.Kind != "ClusterRole" || binding.RoleRef.Name != name {
+			continue
+		}
+
+		if err := c.Delete(ctx, binding); ctrlruntimeclient.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("failed to delete ClusterRoleBinding %s: %w", binding.Name, err)
+		}
+		log.Infow("deleted stale ClusterRoleBinding", "name", binding.Name, "clusterrole", name)
+	}
+
+	if err := c.Delete(ctx, role); ctrlruntimeclient.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("failed to delete ClusterRole %s: %w", name, err)
+	}
+	log.Infow("deleted stale ClusterRole", "name", name)
+
+	return nil
 }

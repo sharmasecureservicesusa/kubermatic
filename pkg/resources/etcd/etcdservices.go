@@ -19,30 +19,27 @@ package etcd
 import (
 	"fmt"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
-type serviceCreatorData interface {
+type serviceReconcilerData interface {
 	Cluster() *kubermaticv1.Cluster
 	GetClusterRef() metav1.OwnerReference
 }
 
-// ServiceCreator returns the function to reconcile the etcd service
-func ServiceCreator(data serviceCreatorData) reconciling.NamedServiceCreatorGetter {
-	return func() (string, reconciling.ServiceCreator) {
+// ServiceReconciler returns the function to reconcile the etcd service.
+func ServiceReconciler(data serviceReconcilerData) reconciling.NamedServiceReconcilerFactory {
+	return func() (string, reconciling.ServiceReconciler) {
 		return resources.EtcdServiceName, func(se *corev1.Service) (*corev1.Service, error) {
 			se.Name = resources.EtcdServiceName
-			se.OwnerReferences = []metav1.OwnerReference{data.GetClusterRef()}
-			se.Annotations = map[string]string{
-				"service.alpha.kubernetes.io/tolerate-unready-endpoints": "true",
-			}
 			se.Spec.ClusterIP = "None"
+			se.Spec.PublishNotReadyAddresses = true
 			se.Spec.Selector = map[string]string{
 				resources.AppLabelKey: name,
 				"cluster":             data.Cluster().Name,
@@ -60,6 +57,12 @@ func ServiceCreator(data serviceCreatorData) reconciling.NamedServiceCreatorGett
 					TargetPort: intstr.FromInt(2380),
 					Protocol:   corev1.ProtocolTCP,
 				},
+				{
+					Name:       "peer-tls",
+					Port:       2381,
+					TargetPort: intstr.FromInt(2381),
+					Protocol:   corev1.ProtocolTCP,
+				},
 			}
 
 			return se, nil
@@ -67,10 +70,10 @@ func ServiceCreator(data serviceCreatorData) reconciling.NamedServiceCreatorGett
 	}
 }
 
-// GetClientEndpoints returns the slice with the etcd endpoints for client communication
+// GetClientEndpoints returns the slice with the etcd endpoints for client communication.
 func GetClientEndpoints(namespace string) []string {
 	var endpoints []string
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		// Pod DNS name
 		serviceDNSName := resources.GetAbsoluteServiceDNSName(resources.EtcdServiceName, namespace)
 		absolutePodDNSName := fmt.Sprintf("https://etcd-%d.%s:2379", i, serviceDNSName)

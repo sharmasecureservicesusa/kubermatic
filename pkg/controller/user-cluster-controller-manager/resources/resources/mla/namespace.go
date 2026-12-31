@@ -17,14 +17,22 @@ limitations under the License.
 package mla
 
 import (
+	"maps"
+
+	"k8c.io/kubermatic/v2/pkg/controller/operator/common"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 )
 
-func NamespaceCreator() (string, reconciling.NamespaceCreator) {
+func NamespaceReconciler() (string, reconciling.NamespaceReconciler) {
 	return resources.UserClusterMLANamespace, func(ns *corev1.Namespace) (*corev1.Namespace, error) {
+		if ns.Labels == nil {
+			ns.Labels = make(map[string]string)
+		}
+		ns.Labels[common.ComponentLabel] = resources.MLAComponentName
+		maps.Copy(ns.Labels, resources.PSALabelsPrivileged())
 		return ns, nil
 	}
 }

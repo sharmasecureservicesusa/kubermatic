@@ -21,11 +21,12 @@ import (
 
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates/triple"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	certutil "k8s.io/client-go/util/cert"
+	"k8s.io/client-go/util/keyutil"
 )
 
 var webhookConfig = fmt.Sprintf(`
@@ -35,8 +36,8 @@ cert-file = "/etc/webhook/cert.pem"
 key-file = "/etc/webhook/key.pem"
 `, resources.CSIMigrationWebhookPort)
 
-func TLSServingCertificateCreator(ca *triple.KeyPair) reconciling.NamedSecretCreatorGetter {
-	return func() (string, reconciling.SecretCreator) {
+func TLSServingCertificateReconciler(ca *triple.KeyPair, getKeyConfig triple.KeyConfigGetter) reconciling.NamedSecretReconcilerFactory {
+	return func() (string, reconciling.SecretReconciler) {
 		return resources.CSIMigrationWebhookSecretName, func(se *corev1.Secret) (*corev1.Secret, error) {
 			if se.Data == nil {
 				se.Data = map[string][]byte{}
@@ -52,29 +53,40 @@ func TLSServingCertificateCreator(ca *triple.KeyPair) reconciling.NamedSecretCre
 					fmt.Sprintf("%s.%s.svc.", resources.CSIMigrationWebhookName, metav1.NamespaceSystem),
 				},
 			}
-			if b, exists := se.Data[resources.CSIMigrationWebhookServingCertCertKeyName]; exists {
+			if b, exists := se.Data[resources.CSIWebhookServingCertCertKeyName]; exists {
 				certs, err := certutil.ParseCertsPEM(b)
 				if err != nil {
-					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %v", resources.CSIMigrationWebhookSecretName, err)
+					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %w", resources.CSIMigrationWebhookSecretName, err)
 				}
 				if resources.IsServerCertificateValidForAllOf(certs[0], commonName, altNames, ca.Cert) {
 					return se, nil
 				}
 			}
 
-			newKP, err := triple.NewServerKeyPair(ca,
+			keyConfig, err := getKeyConfig()
+			if err != nil {
+				return nil, err
+			}
+
+			newKP, err := triple.NewServerKeyPairWithConfig(ca,
 				commonName,
 				resources.CSIMigrationWebhookName,
 				metav1.NamespaceSystem,
 				"",
 				nil,
 				// For some reason the name the APIServer validates against must be in the SANs, having it as CN is not enough
-				[]string{commonName})
+				[]string{commonName},
+				keyConfig)
 			if err != nil {
-				return nil, fmt.Errorf("failed to generate serving cert: %v", err)
+				return nil, fmt.Errorf("failed to generate serving cert: %w", err)
 			}
-			se.Data[resources.CSIMigrationWebhookServingCertCertKeyName] = triple.EncodeCertPEM(newKP.Cert)
-			se.Data[resources.CSIMigrationWebhookServingCertKeyKeyName] = triple.EncodePrivateKeyPEM(newKP.Key)
+			se.Data[resources.CSIWebhookServingCertCertKeyName] = triple.EncodeCertPEM(newKP.Cert)
+			keyPEM, err := keyutil.MarshalPrivateKeyToPEM(newKP.Key)
+			if err != nil {
+				return nil, fmt.Errorf("failed to encode the serving cert key: %w", err)
+			}
+
+			se.Data[resources.CSIWebhookServingCertKeyKeyName] = keyPEM
 			// Include the CA for simplicity
 			se.Data[resources.CACertSecretKey] = triple.EncodeCertPEM(ca.Cert)
 			se.Data[resources.CSIMigrationWebhookConfig] = []byte(webhookConfig)

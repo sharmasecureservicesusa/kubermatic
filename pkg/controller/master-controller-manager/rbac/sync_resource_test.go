@@ -18,22 +18,26 @@ package rbac
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
 	"github.com/go-test/deep"
 	"github.com/stretchr/testify/assert"
+	"go.uber.org/zap"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/controller/master-controller-manager/rbac/test"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 
-	k8scorev1 "k8s.io/api/core/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -54,6 +58,10 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 			expectedActions: []string{"create", "create", "create", "create", "create", "create", "get", "create", "get", "create", "get", "create", "get", "create", "get", "create", "get", "create", "create", "get", "create", "get", "create", "get", "create", "get", "create"},
 
 			dependantToSync: &kubermaticv1.Cluster{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Cluster",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "abcd",
 					UID:  types.UID("abcdID"),
@@ -61,8 +69,7 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 						kubermaticv1.ProjectIDLabelKey: "thunderball",
 					},
 				},
-				Spec:    kubermaticv1.ClusterSpec{},
-				Address: kubermaticv1.ClusterAddress{},
+				Spec: kubermaticv1.ClusterSpec{},
 				Status: kubermaticv1.ClusterStatus{
 					NamespaceName: "cluster-abcd",
 				},
@@ -81,6 +88,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -104,6 +114,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "editors-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -126,6 +139,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "viewers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -149,6 +165,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "viewers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -261,6 +280,11 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							Kind:      "ServiceAccount",
 							Name:      "etcd-launcher",
 						},
+						{
+							Namespace: "kube-system",
+							Kind:      "ServiceAccount",
+							Name:      "etcd-launcher-abcd",
+						},
 					},
 					RoleRef: rbacv1.RoleRef{
 						APIGroup: rbacv1.GroupName,
@@ -288,6 +312,11 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							Kind:      "ServiceAccount",
 							Name:      "etcd-launcher",
 						},
+						{
+							Namespace: "kube-system",
+							Kind:      "ServiceAccount",
+							Name:      "etcd-launcher-abcd",
+						},
 					},
 					RoleRef: rbacv1.RoleRef{
 						APIGroup: rbacv1.GroupName,
@@ -304,6 +333,10 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 			expectedActions: []string{"create", "create", "create", "create", "create", "create"},
 
 			dependantToSync: &kubermaticv1.UserSSHKey{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "UserSSHKey",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "abcd",
 					UID:  types.UID("abcdID"),
@@ -332,6 +365,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "projectmanagers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -355,6 +391,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -378,6 +417,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "editors-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -400,6 +442,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "viewers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -528,6 +573,10 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 			expectedActions: []string{"create", "create"},
 
 			dependantToSync: &kubermaticv1.UserProjectBinding{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "UserProjectBinding",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "abcd",
 					UID:  types.UID("abcdID"),
@@ -561,6 +610,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "projectmanagers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -583,6 +635,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -656,12 +711,15 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 			name:        "scenario 4 an error is returned when syncing a cluster that doesn't belong to a project",
 			expectError: true,
 			dependantToSync: &kubermaticv1.Cluster{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Cluster",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "abcd",
 					UID:  types.UID("abcdID"),
 				},
-				Spec:    kubermaticv1.ClusterSpec{},
-				Address: kubermaticv1.ClusterAddress{},
+				Spec: kubermaticv1.ClusterSpec{},
 				Status: kubermaticv1.ClusterStatus{
 					NamespaceName: "cluster-abcd",
 				},
@@ -674,6 +732,10 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 			expectedActions: []string{"create", "create", "create", "create", "create", "create"},
 
 			dependantToSync: &kubermaticv1.ExternalCluster{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "ExternalCluster",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "abcd",
 					UID:  types.UID("abcdID"),
@@ -702,6 +764,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -725,6 +790,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "editors-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -747,6 +815,9 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "viewers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -842,6 +913,392 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 				},
 			},
 		},
+
+		// scenario 6
+		{
+			name:            "scenario 6: a proper set of RBAC Role/Binding is generated for a groupprojectbinding resource",
+			expectedActions: []string{"create", "create"},
+
+			dependantToSync: &kubermaticv1.GroupProjectBinding{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "GroupProjectBinding",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "abcd",
+					UID:  types.UID("abcdID"),
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+							Kind:       kubermaticv1.ProjectKindName,
+							Name:       "thunderball",
+							UID:        "thunderballID",
+						},
+					},
+					ResourceVersion: "1",
+				},
+				Spec: kubermaticv1.GroupProjectBindingSpec{
+					Role:      "owners",
+					ProjectID: "thunderball",
+					Group:     "owners-thunderball",
+				},
+			},
+
+			expectedClusterRoles: []*rbacv1.ClusterRole{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:groupprojectbinding-abcd:projectmanagers-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.GroupProjectBindingKind,
+								Name:       "abcd",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "projectmanagers-thunderball",
+						},
+					},
+					Rules: []rbacv1.PolicyRule{
+						{
+							APIGroups:     []string{kubermaticv1.SchemeGroupVersion.Group},
+							Resources:     []string{kubermaticv1.GroupProjectBindingResourceName},
+							ResourceNames: []string{"abcd"},
+							Verbs:         []string{"get", "update", "patch", "delete"},
+						},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:groupprojectbinding-abcd:owners-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.GroupProjectBindingKind,
+								Name:       "abcd",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
+						},
+					},
+					Rules: []rbacv1.PolicyRule{
+						{
+							APIGroups:     []string{kubermaticv1.SchemeGroupVersion.Group},
+							Resources:     []string{kubermaticv1.GroupProjectBindingResourceName},
+							ResourceNames: []string{"abcd"},
+							Verbs:         []string{"get", "update", "patch", "delete"},
+						},
+					},
+				},
+			},
+
+			expectedClusterRoleBindings: []*rbacv1.ClusterRoleBinding{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:groupprojectbinding-abcd:projectmanagers-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.GroupProjectBindingKind,
+								Name:       "abcd",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+					},
+					Subjects: []rbacv1.Subject{
+						{
+							APIGroup: rbacv1.GroupName,
+							Kind:     "Group",
+							Name:     "projectmanagers-thunderball",
+						},
+					},
+					RoleRef: rbacv1.RoleRef{
+						APIGroup: rbacv1.GroupName,
+						Kind:     "ClusterRole",
+						Name:     "kubermatic:groupprojectbinding-abcd:projectmanagers-thunderball",
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:groupprojectbinding-abcd:owners-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.GroupProjectBindingKind,
+								Name:       "abcd",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+					},
+					Subjects: []rbacv1.Subject{
+						{
+							APIGroup: rbacv1.GroupName,
+							Kind:     "Group",
+							Name:     "owners-thunderball",
+						},
+					},
+					RoleRef: rbacv1.RoleRef{
+						APIGroup: rbacv1.GroupName,
+						Kind:     "ClusterRole",
+						Name:     "kubermatic:groupprojectbinding-abcd:owners-thunderball",
+					},
+				},
+			},
+		},
+
+		// scenario 7
+		{
+			name:            "scenario 7: a proper set of RBAC ClusterRole/Binding is generated for a resource quota",
+			expectedActions: []string{"get"},
+
+			dependantToSync: &kubermaticv1.ResourceQuota{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "ResourceQuota",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "project-thunderball",
+					UID:  types.UID("abcdID"),
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+							Kind:       kubermaticv1.ProjectKindName,
+							Name:       "thunderball",
+							UID:        "thunderballID",
+						},
+					},
+				},
+				Spec: kubermaticv1.ResourceQuotaSpec{
+					Subject: kubermaticv1.Subject{
+						Name: "thunderball",
+						Kind: "project",
+					},
+				},
+			},
+
+			expectedClusterRoles: []*rbacv1.ClusterRole{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:resourcequota-project-thunderball:owners-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.ResourceQuotaKindName,
+								Name:       "project-thunderball",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
+						},
+					},
+					Rules: []rbacv1.PolicyRule{
+						{
+							APIGroups:     []string{kubermaticv1.SchemeGroupVersion.Group},
+							Resources:     []string{"resourcequotas"},
+							ResourceNames: []string{"project-thunderball"},
+							Verbs:         []string{"get"},
+						},
+					},
+				},
+
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:resourcequota-project-thunderball:editors-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.ResourceQuotaKindName,
+								Name:       "project-thunderball",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "editors-thunderball",
+						},
+					},
+					Rules: []rbacv1.PolicyRule{
+						{
+							APIGroups:     []string{kubermaticv1.SchemeGroupVersion.Group},
+							Resources:     []string{"resourcequotas"},
+							ResourceNames: []string{"project-thunderball"},
+							Verbs:         []string{"get"},
+						},
+					},
+				},
+
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:resourcequota-project-thunderball:viewers-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.ResourceQuotaKindName,
+								Name:       "project-thunderball",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "viewers-thunderball",
+						},
+					},
+					Rules: []rbacv1.PolicyRule{
+						{
+							APIGroups:     []string{kubermaticv1.SchemeGroupVersion.Group},
+							Resources:     []string{"resourcequotas"},
+							ResourceNames: []string{"project-thunderball"},
+							Verbs:         []string{"get"},
+						},
+					},
+				},
+
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:resourcequota-project-thunderball:projectmanagers-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.ResourceQuotaKindName,
+								Name:       "project-thunderball",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "projectmanagers-thunderball",
+						},
+					},
+					Rules: []rbacv1.PolicyRule{
+						{
+							APIGroups:     []string{kubermaticv1.SchemeGroupVersion.Group},
+							Resources:     []string{"resourcequotas"},
+							ResourceNames: []string{"project-thunderball"},
+							Verbs:         []string{"get"},
+						},
+					},
+				},
+			},
+
+			expectedClusterRoleBindings: []*rbacv1.ClusterRoleBinding{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:resourcequota-project-thunderball:owners-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.ResourceQuotaKindName,
+								Name:       "project-thunderball",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+					},
+					Subjects: []rbacv1.Subject{
+						{
+							APIGroup: rbacv1.GroupName,
+							Kind:     "Group",
+							Name:     "owners-thunderball",
+						},
+					},
+					RoleRef: rbacv1.RoleRef{
+						APIGroup: rbacv1.GroupName,
+						Kind:     "ClusterRole",
+						Name:     "kubermatic:resourcequota-project-thunderball:owners-thunderball",
+					},
+				},
+
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:resourcequota-project-thunderball:editors-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.ResourceQuotaKindName,
+								Name:       "project-thunderball",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+					},
+					Subjects: []rbacv1.Subject{
+						{
+							APIGroup: rbacv1.GroupName,
+							Kind:     "Group",
+							Name:     "editors-thunderball",
+						},
+					},
+					RoleRef: rbacv1.RoleRef{
+						APIGroup: rbacv1.GroupName,
+						Kind:     "ClusterRole",
+						Name:     "kubermatic:resourcequota-project-thunderball:editors-thunderball",
+					},
+				},
+
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:resourcequota-project-thunderball:viewers-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.ResourceQuotaKindName,
+								Name:       "project-thunderball",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+					},
+					Subjects: []rbacv1.Subject{
+						{
+							APIGroup: rbacv1.GroupName,
+							Kind:     "Group",
+							Name:     "viewers-thunderball",
+						},
+					},
+					RoleRef: rbacv1.RoleRef{
+						APIGroup: rbacv1.GroupName,
+						Kind:     "ClusterRole",
+						Name:     "kubermatic:resourcequota-project-thunderball:viewers-thunderball",
+					},
+				},
+
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "kubermatic:resourcequota-project-thunderball:projectmanagers-thunderball",
+						OwnerReferences: []metav1.OwnerReference{
+							{
+								APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+								Kind:       kubermaticv1.ResourceQuotaKindName,
+								Name:       "project-thunderball",
+								UID:        "abcdID", // set manually
+							},
+						},
+						ResourceVersion: "1",
+					},
+					Subjects: []rbacv1.Subject{
+						{
+							APIGroup: rbacv1.GroupName,
+							Kind:     "Group",
+							Name:     "projectmanagers-thunderball",
+						},
+					},
+					RoleRef: rbacv1.RoleRef{
+						APIGroup: rbacv1.GroupName,
+						Kind:     "ClusterRole",
+						Name:     "kubermatic:resourcequota-project-thunderball:projectmanagers-thunderball",
+					},
+				},
+			},
+		},
 	}
 
 	for _, test := range tests {
@@ -858,13 +1315,14 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 				objs = append(objs, existingClusterRoleBinding)
 			}
 
-			fakeMasterClusterClient := fakectrlruntimeclient.NewClientBuilder().WithObjects(objs...).Build()
+			fakeMasterClusterClient := fake.NewClientBuilder().WithObjects(objs...).Build()
 
 			// act
 			target := resourcesController{
 				client:     fakeMasterClusterClient,
 				restMapper: getFakeRestMapper(t),
 				objectType: test.dependantToSync.DeepCopyObject().(ctrlruntimeclient.Object),
+				log:        zap.NewNop().Sugar(),
 			}
 			objmeta, err := meta.Accessor(test.dependantToSync)
 			assert.NoError(t, err)
@@ -896,11 +1354,15 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 				for _, expectedClusterRoleBinding := range test.expectedClusterRoleBindings {
 					// double-iterating over both slices might not be the most efficient way
 					// but it spares the trouble of converting pointers to values
-					// and then sorting everything for the comparison.
+					// and then sorting everything for the comparison
 					for _, existingClusterRoleBinding := range clusterRoleBindings.Items {
-						if reflect.DeepEqual(*expectedClusterRoleBinding, existingClusterRoleBinding) {
-							continue expectedClusterRoleBindingsLoop
+						if existingClusterRoleBinding.Name != expectedClusterRoleBinding.Name {
+							continue
 						}
+						if d := diff.ObjectDiff(*expectedClusterRoleBinding, existingClusterRoleBinding); d != "" {
+							t.Errorf("Got unexpected result for %s clusterrolebinding:\n%v", expectedClusterRoleBinding.Name, d)
+						}
+						continue expectedClusterRoleBindingsLoop
 					}
 					t.Fatalf("expected ClusterRoleBinding %q not found in cluster", expectedClusterRoleBinding.Name)
 				}
@@ -919,11 +1381,14 @@ func TestSyncProjectResourcesClusterWide(t *testing.T) {
 					// double-iterating over both slices might not be the most efficient way
 					// but it spares the trouble of converting pointers to values
 					// and then sorting everything for the comparison.
-
 					for _, existingClusterRole := range clusterRoles.Items {
-						if reflect.DeepEqual(*expectedClusterRole, existingClusterRole) {
-							continue expectedClusterRolesLoop
+						if existingClusterRole.Name != expectedClusterRole.Name {
+							continue
 						}
+						if d := diff.ObjectDiff(*expectedClusterRole, existingClusterRole); d != "" {
+							t.Errorf("Got unexpected result for %s clusterrolebinding:\n%v", expectedClusterRole.Name, d)
+						}
+						continue expectedClusterRolesLoop
 					}
 					t.Fatalf("expected ClusterRole %q not found in cluster", expectedClusterRole.Name)
 				}
@@ -948,7 +1413,11 @@ func TestSyncProjectResourcesNamespaced(t *testing.T) {
 			name:            "scenario 1: a proper set of RBAC Role/Binding is generated for secrets in kubermatic namespace",
 			expectedActions: []string{"create", "create"},
 
-			dependantToSync: &k8scorev1.Secret{
+			dependantToSync: &corev1.Secret{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Secret",
+					APIVersion: "v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "abcd",
 					Namespace: "kubermatic",
@@ -970,17 +1439,20 @@ func TestSyncProjectResourcesNamespaced(t *testing.T) {
 						Namespace: "kubermatic",
 						OwnerReferences: []metav1.OwnerReference{
 							{
-								APIVersion: k8scorev1.SchemeGroupVersion.String(),
+								APIVersion: corev1.SchemeGroupVersion.String(),
 								Kind:       "Secret",
 								Name:       "abcd",
 								UID:        "abcdID", // set manually
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
-							APIGroups:     []string{k8scorev1.SchemeGroupVersion.Group},
+							APIGroups:     []string{corev1.SchemeGroupVersion.Group},
 							Resources:     []string{"secrets"},
 							ResourceNames: []string{"abcd"},
 							Verbs:         []string{"get", "update", "delete"},
@@ -993,17 +1465,20 @@ func TestSyncProjectResourcesNamespaced(t *testing.T) {
 						Namespace: "kubermatic",
 						OwnerReferences: []metav1.OwnerReference{
 							{
-								APIVersion: k8scorev1.SchemeGroupVersion.String(),
+								APIVersion: corev1.SchemeGroupVersion.String(),
 								Kind:       "Secret",
 								Name:       "abcd",
 								UID:        "abcdID", // set manually
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "projectmanagers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
-							APIGroups:     []string{k8scorev1.SchemeGroupVersion.Group},
+							APIGroups:     []string{corev1.SchemeGroupVersion.Group},
 							Resources:     []string{"secrets"},
 							ResourceNames: []string{"abcd"},
 							Verbs:         []string{"get", "update", "delete"},
@@ -1019,7 +1494,7 @@ func TestSyncProjectResourcesNamespaced(t *testing.T) {
 						Namespace: "kubermatic",
 						OwnerReferences: []metav1.OwnerReference{
 							{
-								APIVersion: k8scorev1.SchemeGroupVersion.String(),
+								APIVersion: corev1.SchemeGroupVersion.String(),
 								Kind:       "Secret",
 								Name:       "abcd",
 								UID:        "abcdID", // set manually
@@ -1046,7 +1521,7 @@ func TestSyncProjectResourcesNamespaced(t *testing.T) {
 						Namespace: "kubermatic",
 						OwnerReferences: []metav1.OwnerReference{
 							{
-								APIVersion: k8scorev1.SchemeGroupVersion.String(),
+								APIVersion: corev1.SchemeGroupVersion.String(),
 								Kind:       "Secret",
 								Name:       "abcd",
 								UID:        "abcdID", // set manually
@@ -1085,12 +1560,13 @@ func TestSyncProjectResourcesNamespaced(t *testing.T) {
 				objs = append(objs, existingRoleBinding)
 			}
 
-			fakeMasterClusterClient := fakectrlruntimeclient.NewClientBuilder().WithObjects(objs...).Build()
+			fakeMasterClusterClient := fake.NewClientBuilder().WithObjects(objs...).Build()
 			// act
 			target := resourcesController{
 				client:     fakeMasterClusterClient,
 				restMapper: getFakeRestMapper(t),
 				objectType: test.dependantToSync.DeepCopyObject().(ctrlruntimeclient.Object),
+				log:        zap.NewNop().Sugar(),
 			}
 			objmeta, err := meta.Accessor(test.dependantToSync)
 			assert.NoError(t, err)
@@ -1123,11 +1599,15 @@ func TestSyncProjectResourcesNamespaced(t *testing.T) {
 					// and then sorting everything for the comparison.
 
 					for _, existingRole := range roles.Items {
-						if reflect.DeepEqual(*expectedRole, existingRole) {
-							continue expectedRolesLoop
+						if existingRole.Name != expectedRole.Name {
+							continue
 						}
+						if d := diff.ObjectDiff(*expectedRole, existingRole); d != "" {
+							t.Errorf("Got unexpected result for %s role:\n%v", expectedRole.Name, d)
+						}
+						continue expectedRolesLoop
 					}
-					t.Fatalf("expected RoleBinding %q not found in cluster", expectedRole.Name)
+					t.Fatalf("expected Role %q not found in cluster", expectedRole.Name)
 				}
 			}
 
@@ -1146,14 +1626,63 @@ func TestSyncProjectResourcesNamespaced(t *testing.T) {
 					// and then sorting everything for the comparison.
 
 					for _, existingRoleBinding := range roleBindings.Items {
-						if reflect.DeepEqual(*expectedRoleBinding, existingRoleBinding) {
-							continue expectedRoleBindingsLoop
+						if existingRoleBinding.Name != expectedRoleBinding.Name {
+							continue
 						}
+						if d := diff.ObjectDiff(*expectedRoleBinding, existingRoleBinding); d != "" {
+							t.Errorf("Got unexpected result for %s rolebinding:\n%v", expectedRoleBinding.Name, d)
+						}
+						continue expectedRoleBindingsLoop
 					}
 					t.Fatalf("expected RoleBinding %q not found in cluster", expectedRoleBinding.Name)
 				}
 			}
 		})
+	}
+}
+
+func TestSyncProjectResourcesNamespacedRoleGetError(t *testing.T) {
+	getErr := errors.New("transient get error")
+	secret := &corev1.Secret{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Secret",
+			APIVersion: "v1",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sa-token-abcd",
+			Namespace: "kubermatic",
+			UID:       types.UID("abcdID"),
+			Labels: map[string]string{
+				kubermaticv1.ProjectIDLabelKey: "thunderball",
+			},
+		},
+	}
+
+	client := fake.NewClientBuilder().
+		WithObjects(secret).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c ctrlruntimeclient.WithWatch, key ctrlruntimeclient.ObjectKey, obj ctrlruntimeclient.Object, opts ...ctrlruntimeclient.GetOption) error {
+				if _, ok := obj.(*rbacv1.Role); ok {
+					return getErr
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	target := resourcesController{
+		client:     client,
+		restMapper: getFakeRestMapper(t),
+		objectType: &corev1.Secret{},
+		log:        zap.NewNop().Sugar(),
+	}
+
+	_, err := target.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{
+		Namespace: secret.Namespace,
+		Name:      secret.Name,
+	}})
+	if !errors.Is(err, getErr) {
+		t.Fatalf("expected reconcile to return the Role get error, got %v", err)
 	}
 }
 
@@ -1168,7 +1697,7 @@ func TestEnsureProjectClusterRBACRoleBindingForNamedResource(t *testing.T) {
 		// scenario 1
 		{
 			name:            "scenario 1: desired RBAC Role Bindings for a project resource are created",
-			projectToSync:   test.CreateProject("thunderball", test.CreateUser("James Bond")),
+			projectToSync:   test.CreateProject("thunderball"),
 			expectedActions: []string{"create", "create", "create"},
 			expectedClusterRoleBindings: []*rbacv1.ClusterRoleBinding{
 				{
@@ -1281,7 +1810,7 @@ func TestEnsureProjectClusterRBACRoleBindingForNamedResource(t *testing.T) {
 		// scenario 2
 		{
 			name:          "scenario 2: no op when desicred RBAC Role Bindings exist",
-			projectToSync: test.CreateProject("thunderball", test.CreateUser("James Bond")),
+			projectToSync: test.CreateProject("thunderball"),
 			existingClusterRoleBindings: []*rbacv1.ClusterRoleBinding{
 				{
 					ObjectMeta: metav1.ObjectMeta{
@@ -1473,7 +2002,7 @@ func TestEnsureProjectClusterRBACRoleBindingForNamedResource(t *testing.T) {
 		// scenario 3
 		{
 			name:            "scenario 3: update when existing binding doesn't match desired ones",
-			projectToSync:   test.CreateProject("thunderball", test.CreateUser("James Bond")),
+			projectToSync:   test.CreateProject("thunderball"),
 			expectedActions: []string{"update", "update", "update"},
 			existingClusterRoleBindings: []*rbacv1.ClusterRoleBinding{
 				{
@@ -1611,10 +2140,6 @@ func TestEnsureProjectClusterRBACRoleBindingForNamedResource(t *testing.T) {
 						},
 						ResourceVersion: "1",
 					},
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "ClusterRoleBinding",
-						APIVersion: "rbac.authorization.k8s.io/v1",
-					},
 					Subjects: []rbacv1.Subject{
 						{
 							APIGroup: rbacv1.GroupName,
@@ -1640,10 +2165,6 @@ func TestEnsureProjectClusterRBACRoleBindingForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
-					},
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "ClusterRoleBinding",
-						APIVersion: "rbac.authorization.k8s.io/v1",
 					},
 					Subjects: []rbacv1.Subject{
 						{
@@ -1671,10 +2192,6 @@ func TestEnsureProjectClusterRBACRoleBindingForNamedResource(t *testing.T) {
 						},
 						ResourceVersion: "2",
 					},
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "ClusterRoleBinding",
-						APIVersion: "rbac.authorization.k8s.io/v1",
-					},
 					Subjects: []rbacv1.Subject{
 						{
 							APIGroup: rbacv1.GroupName,
@@ -1701,10 +2218,6 @@ func TestEnsureProjectClusterRBACRoleBindingForNamedResource(t *testing.T) {
 						},
 						ResourceVersion: "2",
 					},
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "ClusterRoleBinding",
-						APIVersion: "rbac.authorization.k8s.io/v1",
-					},
 					Subjects: []rbacv1.Subject{
 						{
 							APIGroup: rbacv1.GroupName,
@@ -1728,10 +2241,10 @@ func TestEnsureProjectClusterRBACRoleBindingForNamedResource(t *testing.T) {
 			for _, existingClusterRoleBinding := range test.existingClusterRoleBindings {
 				objs = append(objs, existingClusterRoleBinding)
 			}
-			fakeMasterClusterClient := fakectrlruntimeclient.NewClientBuilder().WithObjects(objs...).Build()
+			fakeMasterClusterClient := fake.NewClientBuilder().WithObjects(objs...).Build()
 
 			// act
-			err := ensureClusterRBACRoleBindingForNamedResource(context.Background(), fakeMasterClusterClient, test.projectToSync.Name, kubermaticv1.ProjectResourceName, kubermaticv1.ProjectKindName, test.projectToSync.GetObjectMeta())
+			err := ensureClusterRBACRoleBindingForNamedResource(context.Background(), zap.NewNop().Sugar(), fakeMasterClusterClient, test.projectToSync.Name, kubermaticv1.ProjectResourceName, kubermaticv1.ProjectKindName, test.projectToSync.GetObjectMeta())
 			assert.NoError(t, err)
 
 			{
@@ -1771,7 +2284,7 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 		// scenario 1
 		{
 			name:            "scenario 1: desired RBAC Roles for a project resource are created",
-			projectToSync:   test.CreateProject("thunderball", test.CreateUser("James Bond")),
+			projectToSync:   test.CreateProject("thunderball"),
 			expectedActions: []string{"create", "create", "create"},
 			expectedClusterRoles: []*rbacv1.ClusterRole{
 				{
@@ -1786,6 +2299,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "projectmanagers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -1809,6 +2325,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -1832,6 +2351,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "editors-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -1854,6 +2376,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "viewers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -1870,7 +2395,7 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 		// scenario 2
 		{
 			name:          "scenario 2: no op when desicred RBAC Roles exist",
-			projectToSync: test.CreateProject("thunderball", test.CreateUser("James Bond")),
+			projectToSync: test.CreateProject("thunderball"),
 			existingClusterRoles: []*rbacv1.ClusterRole{
 				{
 					ObjectMeta: metav1.ObjectMeta{
@@ -1882,6 +2407,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 								Name:       "thunderball",
 								UID:        "thunderballID", // set manually
 							},
+						},
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
 						},
 					},
 					Rules: []rbacv1.PolicyRule{
@@ -1905,6 +2433,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 								UID:        "thunderballID", // set manually
 							},
 						},
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "editors-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -1925,6 +2456,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 								Name:       "thunderball",
 								UID:        "thunderballID", // set manually
 							},
+						},
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "viewers-thunderball",
 						},
 					},
 					Rules: []rbacv1.PolicyRule{
@@ -1949,6 +2483,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 								UID:        "thunderballID", // set manually
 							},
 						},
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "projectmanagers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -1970,6 +2507,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 								Name:       "thunderball",
 								UID:        "thunderballID", // set manually
 							},
+						},
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
 						},
 					},
 					Rules: []rbacv1.PolicyRule{
@@ -1993,6 +2533,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 								UID:        "thunderballID", // set manually
 							},
 						},
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "editors-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2013,6 +2556,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 								Name:       "thunderball",
 								UID:        "thunderballID", // set manually
 							},
+						},
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "viewers-thunderball",
 						},
 					},
 					Rules: []rbacv1.PolicyRule{
@@ -2030,7 +2576,7 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 		// scenario 3
 		{
 			name:            "scenario 3: update when desired are not the same as expected RBAC Roles",
-			projectToSync:   test.CreateProject("thunderball", test.CreateUser("James Bond")),
+			projectToSync:   test.CreateProject("thunderball"),
 			expectedActions: []string{"update", "update"},
 			existingClusterRoles: []*rbacv1.ClusterRole{
 				{
@@ -2045,6 +2591,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "projectmanagers-thunderball",
+						},
 					},
 					TypeMeta: metav1.TypeMeta{
 						Kind:       "ClusterRole",
@@ -2072,6 +2621,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
+						},
 					},
 					TypeMeta: metav1.TypeMeta{
 						Kind:       "ClusterRole",
@@ -2099,6 +2651,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "editors-thunderball",
+						},
 					},
 					TypeMeta: metav1.TypeMeta{
 						Kind:       "ClusterRole",
@@ -2126,6 +2681,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "viewers-thunderball",
+						},
 					},
 					TypeMeta: metav1.TypeMeta{
 						Kind:       "ClusterRole",
@@ -2154,10 +2712,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
-					},
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "ClusterRole",
-						APIVersion: "rbac.authorization.k8s.io/v1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "projectmanagers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2181,10 +2738,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
-					},
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "ClusterRole",
-						APIVersion: "rbac.authorization.k8s.io/v1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "owners-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2207,10 +2763,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "2",
-					},
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "ClusterRole",
-						APIVersion: "rbac.authorization.k8s.io/v1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "editors-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2233,10 +2788,9 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 							},
 						},
 						ResourceVersion: "1",
-					},
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "ClusterRole",
-						APIVersion: "rbac.authorization.k8s.io/v1",
+						Labels: map[string]string{
+							kubermaticv1.AuthZRoleLabel: "viewers-thunderball",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2257,10 +2811,10 @@ func TestEnsureProjectClusterRBACRoleForNamedResource(t *testing.T) {
 			for _, existingClusterRole := range test.existingClusterRoles {
 				objs = append(objs, existingClusterRole)
 			}
-			fakeMasterClusterClient := fakectrlruntimeclient.NewClientBuilder().WithObjects(objs...).Build()
+			fakeMasterClusterClient := fake.NewClientBuilder().WithObjects(objs...).Build()
 
 			// act
-			err := ensureClusterRBACRoleForNamedResource(context.Background(), fakeMasterClusterClient, test.projectToSync.Name, kubermaticv1.ProjectResourceName, kubermaticv1.ProjectKindName, test.projectToSync.GetObjectMeta())
+			err := ensureClusterRBACRoleForNamedResource(context.Background(), zap.NewNop().Sugar(), fakeMasterClusterClient, test.projectToSync.Name, kubermaticv1.ProjectResourceName, kubermaticv1.ProjectKindName, test.projectToSync.GetObjectMeta())
 			assert.NoError(t, err)
 
 			{
@@ -2306,6 +2860,10 @@ func TestSyncClusterConstraintsRBAC(t *testing.T) {
 			name: "scenario 1: a proper set of RBAC Role/Binding is generated for constraints",
 
 			dependantToSync: &kubermaticv1.Cluster{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Cluster",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   "clusterid",
 					Labels: map[string]string{"project-id": "my-first-project"},
@@ -2325,12 +2883,15 @@ func TestSyncClusterConstraintsRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:constraint:owners",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "owners-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
 							APIGroups: []string{kubermaticv1.SchemeGroupVersion.Group},
 							Resources: []string{kubermaticv1.ConstraintResourceName},
-							Verbs:     []string{"get", "list", "create", "update", "delete"},
+							Verbs:     []string{"get", "list", "create", "update", "patch", "delete"},
 						},
 					},
 				},
@@ -2338,12 +2899,15 @@ func TestSyncClusterConstraintsRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:constraint:editors",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "editors-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
 							APIGroups: []string{kubermaticv1.SchemeGroupVersion.Group},
 							Resources: []string{kubermaticv1.ConstraintResourceName},
-							Verbs:     []string{"get", "list", "create", "update", "delete"},
+							Verbs:     []string{"get", "list", "create", "update", "patch", "delete"},
 						},
 					},
 				},
@@ -2351,6 +2915,9 @@ func TestSyncClusterConstraintsRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:constraint:viewers",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "viewers-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2421,9 +2988,13 @@ func TestSyncClusterConstraintsRBAC(t *testing.T) {
 		},
 		// scenario 2
 		{
-			name: "scenario 2: a mis-configured set of RBAC Role/Binding is updated for constraints",
+			name: "scenario 2: a misconfigured set of RBAC Role/Binding is updated for constraints",
 
 			dependantToSync: &kubermaticv1.Cluster{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Cluster",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   "clusterid",
 					Labels: map[string]string{"project-id": "my-first-project"},
@@ -2440,19 +3011,18 @@ func TestSyncClusterConstraintsRBAC(t *testing.T) {
 
 			expectedRoles: []*rbacv1.Role{
 				{
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "Role",
-						APIVersion: "rbac.authorization.k8s.io/v1",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:constraint:owners",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "owners-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
 							APIGroups: []string{kubermaticv1.SchemeGroupVersion.Group},
 							Resources: []string{kubermaticv1.ConstraintResourceName},
-							Verbs:     []string{"get", "list", "create", "update", "delete"},
+							Verbs:     []string{"get", "list", "create", "update", "patch", "delete"},
 						},
 					},
 				},
@@ -2476,10 +3046,6 @@ func TestSyncClusterConstraintsRBAC(t *testing.T) {
 
 			expectedRoleBindings: []*rbacv1.RoleBinding{
 				{
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "RoleBinding",
-						APIVersion: "rbac.authorization.k8s.io/v1",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:constraint:owners",
 						Namespace: "cluster-clusterid",
@@ -2535,12 +3101,13 @@ func TestSyncClusterConstraintsRBAC(t *testing.T) {
 				objs = append(objs, existingRoleBinding)
 			}
 
-			fakeMasterClusterClient := fakectrlruntimeclient.NewClientBuilder().WithObjects(objs...).Build()
+			fakeMasterClusterClient := fake.NewClientBuilder().WithObjects(objs...).Build()
 			// act
 			target := resourcesController{
 				client:     fakeMasterClusterClient,
 				restMapper: getFakeRestMapper(t),
 				objectType: test.dependantToSync.DeepCopyObject().(ctrlruntimeclient.Object),
+				log:        zap.NewNop().Sugar(),
 			}
 			objmeta, err := meta.Accessor(test.dependantToSync)
 			assert.NoError(t, err)
@@ -2574,7 +3141,7 @@ func TestSyncClusterConstraintsRBAC(t *testing.T) {
 					t.Errorf("expected role %s not in resulting roles", expectedRole.Name)
 				}
 				if diff := deep.Equal(resultRole, *expectedRole); diff != nil {
-					t.Errorf("Got unexpected role. Diff to expected: %v", diff)
+					t.Errorf("Got unexpected role %s. Diff to expected: %v", expectedRole.Name, diff)
 				}
 			}
 
@@ -2593,11 +3160,438 @@ func TestSyncClusterConstraintsRBAC(t *testing.T) {
 				if !ok {
 					t.Errorf("expected rolebinding %s not in resulting roles", expectedRoleBinding.Name)
 				}
-				if diff := deep.Equal(resultRoleBinding, *expectedRoleBinding); diff != nil {
-					t.Errorf("Got unexpected rolebinding. Diff to expected: %v", diff)
+				if d := diff.ObjectDiff(*expectedRoleBinding, resultRoleBinding); d != "" {
+					t.Errorf("Got unexpected rolebinding %s:\n%v", expectedRoleBinding.Name, d)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncClusterPolicyBindingsRBAC(t *testing.T) {
+	const (
+		projectName = "my-first-project"
+		namespace   = "cluster-clusterid"
+	)
+
+	cluster := &kubermaticv1.Cluster{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Cluster",
+			APIVersion: "kubermatic.k8c.io/v1",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "clusterid",
+			Labels: map[string]string{"project-id": projectName},
+		},
+		Status: kubermaticv1.ClusterStatus{
+			NamespaceName: namespace,
+		},
+	}
+
+	role := func(groupPrefix string, verbs ...string) *rbacv1.Role {
+		return &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kubermatic:policybinding:" + groupPrefix,
+				Namespace: namespace,
+				Labels: map[string]string{
+					"authz.k8c.io/role": groupPrefix + "-" + projectName,
+				},
+			},
+			Rules: []rbacv1.PolicyRule{
+				{
+					APIGroups: []string{kubermaticv1.SchemeGroupVersion.Group},
+					Resources: []string{kubermaticv1.PolicyBindingResourceName},
+					Verbs:     verbs,
+				},
+			},
+		}
+	}
+
+	roleBinding := func(groupPrefix, subjectGroupPrefix string) *rbacv1.RoleBinding {
+		return &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kubermatic:policybinding:" + groupPrefix,
+				Namespace: namespace,
+			},
+			Subjects: []rbacv1.Subject{
+				{
+					APIGroup: rbacv1.GroupName,
+					Kind:     "Group",
+					Name:     subjectGroupPrefix + "-" + projectName,
+				},
+			},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "Role",
+				Name:     "kubermatic:policybinding:" + groupPrefix,
+			},
+		}
+	}
+
+	writeVerbs := []string{"get", "list", "create", "update", "patch", "delete"}
+	readVerbs := []string{"get", "list"}
+
+	tests := []struct {
+		name                 string
+		existingRoles        []*rbacv1.Role
+		existingRoleBindings []*rbacv1.RoleBinding
+		expectedRoles        []*rbacv1.Role
+		expectedRoleBindings []*rbacv1.RoleBinding
+	}{
+		{
+			name: "scenario 1: owners and editors can manage policy bindings, viewers can read them",
+			expectedRoles: []*rbacv1.Role{
+				role(OwnerGroupNamePrefix, writeVerbs...),
+				role(EditorGroupNamePrefix, writeVerbs...),
+				role(ViewerGroupNamePrefix, readVerbs...),
+			},
+			expectedRoleBindings: []*rbacv1.RoleBinding{
+				roleBinding(OwnerGroupNamePrefix, OwnerGroupNamePrefix),
+				roleBinding(EditorGroupNamePrefix, EditorGroupNamePrefix),
+				roleBinding(ViewerGroupNamePrefix, ViewerGroupNamePrefix),
+			},
+		},
+		{
+			name: "scenario 2: a misconfigured RBAC Role/Binding for policy bindings is updated",
+			existingRoles: []*rbacv1.Role{
+				role(EditorGroupNamePrefix, readVerbs...),
+			},
+			existingRoleBindings: []*rbacv1.RoleBinding{
+				roleBinding(EditorGroupNamePrefix, ViewerGroupNamePrefix),
+			},
+			expectedRoles: []*rbacv1.Role{
+				role(EditorGroupNamePrefix, writeVerbs...),
+			},
+			expectedRoleBindings: []*rbacv1.RoleBinding{
+				roleBinding(EditorGroupNamePrefix, EditorGroupNamePrefix),
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			objs := []ctrlruntimeclient.Object{cluster.DeepCopy()}
+			for _, existingRole := range test.existingRoles {
+				objs = append(objs, existingRole)
+			}
+			for _, existingRoleBinding := range test.existingRoleBindings {
+				objs = append(objs, existingRoleBinding)
+			}
+
+			fakeClient := fake.NewClientBuilder().WithObjects(objs...).Build()
+			target := resourcesController{
+				client:     fakeClient,
+				restMapper: getFakeRestMapper(t),
+				objectType: cluster.DeepCopy(),
+				log:        zap.NewNop().Sugar(),
+			}
+
+			_, err := target.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: cluster.Name}})
+			assert.NoError(t, err)
+
+			var roles rbacv1.RoleList
+			assert.NoError(t, fakeClient.List(ctx, &roles, ctrlruntimeclient.InNamespace(namespace)))
+
+			roleMap := make(map[string]rbacv1.Role)
+			for _, r := range roles.Items {
+				r.ResourceVersion = ""
+				roleMap[r.Name] = r
+			}
+
+			for _, expectedRole := range test.expectedRoles {
+				resultRole, ok := roleMap[expectedRole.Name]
+				if !ok {
+					t.Errorf("expected role %s not in resulting roles", expectedRole.Name)
+					continue
+				}
+				if diff := deep.Equal(resultRole, *expectedRole); diff != nil {
+					t.Errorf("Got unexpected role %s. Diff to expected: %v", expectedRole.Name, diff)
 				}
 			}
 
+			// project managers must not get any access to policy bindings
+			if _, ok := roleMap["kubermatic:policybinding:"+ProjectManagerGroupNamePrefix]; ok {
+				t.Errorf("unexpected policy binding role for group %q", ProjectManagerGroupNamePrefix)
+			}
+
+			var roleBindings rbacv1.RoleBindingList
+			assert.NoError(t, fakeClient.List(ctx, &roleBindings, ctrlruntimeclient.InNamespace(namespace)))
+
+			roleBindingMap := make(map[string]rbacv1.RoleBinding)
+			for _, rb := range roleBindings.Items {
+				rb.ResourceVersion = ""
+				roleBindingMap[rb.Name] = rb
+			}
+
+			for _, expectedRoleBinding := range test.expectedRoleBindings {
+				resultRoleBinding, ok := roleBindingMap[expectedRoleBinding.Name]
+				if !ok {
+					t.Errorf("expected rolebinding %s not in resulting rolebindings", expectedRoleBinding.Name)
+					continue
+				}
+				if d := diff.ObjectDiff(*expectedRoleBinding, resultRoleBinding); d != "" {
+					t.Errorf("Got unexpected rolebinding %s:\n%v", expectedRoleBinding.Name, d)
+				}
+			}
+
+			if _, ok := roleBindingMap["kubermatic:policybinding:"+ProjectManagerGroupNamePrefix]; ok {
+				t.Errorf("unexpected policy binding rolebinding for group %q", ProjectManagerGroupNamePrefix)
+			}
+		})
+	}
+}
+
+func TestSyncClusterWithoutNamespaceRBAC(t *testing.T) {
+	ctx := context.Background()
+
+	// a new cluster whose namespace has not been set yet
+	cluster := &kubermaticv1.Cluster{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Cluster",
+			APIVersion: "kubermatic.k8c.io/v1",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "clusterid",
+			Labels: map[string]string{"project-id": "my-first-project"},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithObjects(cluster.DeepCopy()).Build()
+	target := resourcesController{
+		client:     fakeClient,
+		restMapper: getFakeRestMapper(t),
+		objectType: cluster.DeepCopy(),
+		log:        zap.NewNop().Sugar(),
+	}
+
+	_, err := target.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: cluster.Name}})
+	assert.NoError(t, err)
+
+	// the helper skips such a cluster on its own as well
+	assert.NoError(t, target.ensureRBACRoleForClusterNamespaceResource(ctx, target.log, "my-first-project", cluster, kubermaticv1.PolicyBindingResourceName, kubermaticv1.PolicyBindingKindName))
+	assert.NoError(t, target.ensureRBACRoleBindingForClusterNamespaceResource(ctx, target.log, "my-first-project", cluster, kubermaticv1.PolicyBindingResourceName, kubermaticv1.PolicyBindingKindName))
+
+	var roles rbacv1.RoleList
+	assert.NoError(t, fakeClient.List(ctx, &roles))
+	assert.Empty(t, roles.Items, "no Role must be created before the cluster namespace is set")
+
+	var roleBindings rbacv1.RoleBindingList
+	assert.NoError(t, fakeClient.List(ctx, &roleBindings))
+	assert.Empty(t, roleBindings.Items, "no RoleBinding must be created before the cluster namespace is set")
+}
+
+func TestSyncProjectPolicyTemplatesRBAC(t *testing.T) {
+	const (
+		projectName  = "thunderball"
+		templateName = "my-template"
+	)
+
+	template := func(labels map[string]string) *kubermaticv1.PolicyTemplate {
+		return &kubermaticv1.PolicyTemplate{
+			TypeMeta: metav1.TypeMeta{
+				Kind:       kubermaticv1.PolicyTemplateKind,
+				APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   templateName,
+				UID:    types.UID("my-template-id"),
+				Labels: labels,
+			},
+			Spec: kubermaticv1.PolicyTemplateSpec{
+				Visibility: kubermaticv1.PolicyTemplateVisibilityProject,
+				ProjectID:  projectName,
+			},
+		}
+	}
+
+	ownerRef := metav1.OwnerReference{
+		APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+		Kind:       kubermaticv1.PolicyTemplateKind,
+		Name:       templateName,
+		UID:        types.UID("my-template-id"),
+	}
+
+	roleName := func(groupPrefix string) string {
+		return "kubermatic:policytemplate-" + templateName + ":" + groupPrefix + "-" + projectName
+	}
+
+	clusterRole := func(groupPrefix string, verbs ...string) *rbacv1.ClusterRole {
+		return &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            roleName(groupPrefix),
+				OwnerReferences: []metav1.OwnerReference{ownerRef},
+				Labels: map[string]string{
+					kubermaticv1.AuthZRoleLabel: groupPrefix + "-" + projectName,
+				},
+			},
+			Rules: []rbacv1.PolicyRule{
+				{
+					APIGroups:     []string{kubermaticv1.SchemeGroupVersion.Group},
+					Resources:     []string{kubermaticv1.PolicyTemplateResourceName},
+					ResourceNames: []string{templateName},
+					Verbs:         verbs,
+				},
+			},
+		}
+	}
+
+	clusterRoleBinding := func(groupPrefix string) *rbacv1.ClusterRoleBinding {
+		return &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            roleName(groupPrefix),
+				OwnerReferences: []metav1.OwnerReference{ownerRef},
+			},
+			Subjects: []rbacv1.Subject{
+				{
+					APIGroup: rbacv1.GroupName,
+					Kind:     "Group",
+					Name:     groupPrefix + "-" + projectName,
+				},
+			},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "ClusterRole",
+				Name:     roleName(groupPrefix),
+			},
+		}
+	}
+
+	writeVerbs := []string{"get", "update", "patch", "delete"}
+
+	expectedClusterRoles := []*rbacv1.ClusterRole{
+		clusterRole(OwnerGroupNamePrefix, writeVerbs...),
+		clusterRole(EditorGroupNamePrefix, writeVerbs...),
+		clusterRole(ViewerGroupNamePrefix, "get"),
+	}
+	expectedClusterRoleBindings := []*rbacv1.ClusterRoleBinding{
+		clusterRoleBinding(OwnerGroupNamePrefix),
+		clusterRoleBinding(EditorGroupNamePrefix),
+		clusterRoleBinding(ViewerGroupNamePrefix),
+	}
+
+	tests := []struct {
+		name     string
+		template *kubermaticv1.PolicyTemplate
+	}{
+		{
+			name:     "scenario 1: owners and editors can manage a project policy template, viewers can read it, projectmanagers get nothing",
+			template: template(nil),
+		},
+		{
+			name: "scenario 2: the project is taken from spec.projectID, not from a project-id label",
+			template: template(map[string]string{
+				kubermaticv1.ProjectIDLabelKey: "another-project",
+			}),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			fakeClient := fake.NewClientBuilder().WithObjects(test.template).Build()
+			target := resourcesController{
+				client:     fakeClient,
+				restMapper: getFakeRestMapper(t),
+				objectType: test.template.DeepCopy(),
+				log:        zap.NewNop().Sugar(),
+			}
+
+			_, err := target.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: templateName}})
+			assert.NoError(t, err)
+
+			// the exact count also proves that projectmanagers get no ClusterRole/Binding
+			var clusterRoles rbacv1.ClusterRoleList
+			assert.NoError(t, fakeClient.List(ctx, &clusterRoles))
+			assert.Len(t, clusterRoles.Items, len(expectedClusterRoles))
+
+			clusterRoleMap := make(map[string]rbacv1.ClusterRole)
+			for _, r := range clusterRoles.Items {
+				r.ResourceVersion = ""
+				clusterRoleMap[r.Name] = r
+			}
+			for _, expected := range expectedClusterRoles {
+				result, ok := clusterRoleMap[expected.Name]
+				if !ok {
+					t.Errorf("expected ClusterRole %s not found", expected.Name)
+					continue
+				}
+				if d := diff.ObjectDiff(*expected, result); d != "" {
+					t.Errorf("Got unexpected ClusterRole %s:\n%v", expected.Name, d)
+				}
+			}
+
+			var clusterRoleBindings rbacv1.ClusterRoleBindingList
+			assert.NoError(t, fakeClient.List(ctx, &clusterRoleBindings))
+			assert.Len(t, clusterRoleBindings.Items, len(expectedClusterRoleBindings))
+
+			clusterRoleBindingMap := make(map[string]rbacv1.ClusterRoleBinding)
+			for _, rb := range clusterRoleBindings.Items {
+				rb.ResourceVersion = ""
+				clusterRoleBindingMap[rb.Name] = rb
+			}
+			for _, expected := range expectedClusterRoleBindings {
+				result, ok := clusterRoleBindingMap[expected.Name]
+				if !ok {
+					t.Errorf("expected ClusterRoleBinding %s not found", expected.Name)
+					continue
+				}
+				if d := diff.ObjectDiff(*expected, result); d != "" {
+					t.Errorf("Got unexpected ClusterRoleBinding %s:\n%v", expected.Name, d)
+				}
+			}
+		})
+	}
+}
+
+func TestIsProjectPolicyTemplate(t *testing.T) {
+	tests := []struct {
+		name     string
+		obj      ctrlruntimeclient.Object
+		expected bool
+	}{
+		{
+			name: "Project template with a projectID belongs to a project",
+			obj: &kubermaticv1.PolicyTemplate{Spec: kubermaticv1.PolicyTemplateSpec{
+				Visibility: kubermaticv1.PolicyTemplateVisibilityProject,
+				ProjectID:  "thunderball",
+			}},
+			expected: true,
+		},
+		{
+			name: "Project template without a projectID is ignored",
+			obj: &kubermaticv1.PolicyTemplate{Spec: kubermaticv1.PolicyTemplateSpec{
+				Visibility: kubermaticv1.PolicyTemplateVisibilityProject,
+			}},
+			expected: false,
+		},
+		{
+			name: "Global template is admin-only",
+			obj: &kubermaticv1.PolicyTemplate{Spec: kubermaticv1.PolicyTemplateSpec{
+				Visibility: kubermaticv1.PolicyTemplateVisibilityGlobal,
+			}},
+			expected: false,
+		},
+		{
+			name: "Cluster template is admin-only",
+			obj: &kubermaticv1.PolicyTemplate{Spec: kubermaticv1.PolicyTemplateSpec{
+				Visibility: kubermaticv1.PolicyTemplateVisibilityCluster,
+				ProjectID:  "thunderball",
+			}},
+			expected: false,
+		},
+		{
+			name:     "other kinds are not policy templates",
+			obj:      &kubermaticv1.ExternalCluster{},
+			expected: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, isProjectPolicyTemplate(test.obj))
 		})
 	}
 }
@@ -2615,6 +3609,10 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 		{
 			name: "a proper set of RBAC Role/Binding is generated for alertmanager",
 			dependantToSync: &kubermaticv1.Cluster{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Cluster",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   "clusterid",
 					Labels: map[string]string{"project-id": "my-first-project"},
@@ -2634,6 +3632,9 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:alertmanager-alertmanager:owners",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "owners-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2648,6 +3649,9 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:alertmanager-alertmanager:editors",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "editors-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2662,6 +3666,9 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:alertmanager-alertmanager:viewers",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "viewers-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2676,6 +3683,9 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:secret-alertmanager:owners",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "owners-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2690,6 +3700,9 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:secret-alertmanager:editors",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "editors-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2704,6 +3717,9 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:secret-alertmanager:viewers",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "viewers-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2828,8 +3844,12 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 			},
 		},
 		{
-			name: "a mis-configured set of RBAC Role/Binding is updated for alertmanager",
+			name: "a misconfigured set of RBAC Role/Binding is updated for alertmanager",
 			dependantToSync: &kubermaticv1.Cluster{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Cluster",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   "clusterid",
 					Labels: map[string]string{"project-id": "my-first-project"},
@@ -2849,10 +3869,9 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:alertmanager-alertmanager:owners",
 						Namespace: "cluster-clusterid",
-					},
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "Role",
-						APIVersion: "rbac.authorization.k8s.io/v1",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "owners-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -2887,10 +3906,6 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:alertmanager-alertmanager:owners",
 						Namespace: "cluster-clusterid",
-					},
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "RoleBinding",
-						APIVersion: "rbac.authorization.k8s.io/v1",
 					},
 					Subjects: []rbacv1.Subject{
 						{
@@ -2944,12 +3959,13 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 				objs = append(objs, existingRoleBinding)
 			}
 
-			fakeSeedClusterClient := fakectrlruntimeclient.NewClientBuilder().WithObjects(objs...).Build()
+			fakeSeedClusterClient := fake.NewClientBuilder().WithObjects(objs...).Build()
 			// act
 			target := resourcesController{
 				client:     fakeSeedClusterClient,
 				restMapper: getFakeRestMapper(t),
 				objectType: test.dependantToSync.DeepCopyObject().(ctrlruntimeclient.Object),
+				log:        zap.NewNop().Sugar(),
 			}
 			objmeta, err := meta.Accessor(test.dependantToSync)
 			assert.NoError(t, err)
@@ -3002,11 +4018,10 @@ func TestSyncClusterAlertmanagerRBAC(t *testing.T) {
 				if !ok {
 					t.Errorf("expected rolebinding %s not in resulting roles", expectedRoleBinding.Name)
 				}
-				if diff := deep.Equal(resultRoleBinding, *expectedRoleBinding); diff != nil {
-					t.Errorf("Got unexpected rolebinding. Diff to expected: %v", diff)
+				if d := diff.ObjectDiff(*expectedRoleBinding, resultRoleBinding); d != "" {
+					t.Errorf("Got unexpected rolebinding:\n%v", d)
 				}
 			}
-
 		})
 	}
 }
@@ -3024,6 +4039,10 @@ func TestSyncClusterRuleGroupsRBAC(t *testing.T) {
 		{
 			name: "a proper set of RBAC Role/Binding is generated for rule groups",
 			dependantToSync: &kubermaticv1.Cluster{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Cluster",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   "clusterid",
 					Labels: map[string]string{"project-id": "my-first-project"},
@@ -3043,12 +4062,15 @@ func TestSyncClusterRuleGroupsRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:rulegroup:owners",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "owners-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
 							APIGroups: []string{kubermaticv1.SchemeGroupVersion.Group},
 							Resources: []string{kubermaticv1.RuleGroupResourceName},
-							Verbs:     []string{"get", "list", "create", "update", "delete"},
+							Verbs:     []string{"get", "list", "create", "update", "patch", "delete"},
 						},
 					},
 				},
@@ -3056,12 +4078,15 @@ func TestSyncClusterRuleGroupsRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:rulegroup:editors",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "editors-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
 							APIGroups: []string{kubermaticv1.SchemeGroupVersion.Group},
 							Resources: []string{kubermaticv1.RuleGroupResourceName},
-							Verbs:     []string{"get", "list", "create", "update", "delete"},
+							Verbs:     []string{"get", "list", "create", "update", "patch", "delete"},
 						},
 					},
 				},
@@ -3069,6 +4094,9 @@ func TestSyncClusterRuleGroupsRBAC(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:rulegroup:viewers",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "viewers-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
@@ -3138,9 +4166,13 @@ func TestSyncClusterRuleGroupsRBAC(t *testing.T) {
 			},
 		},
 		{
-			name: "a mis-configured set of RBAC Role/Binding is updated for rulegroups",
+			name: "a misconfigured set of RBAC Role/Binding is updated for rulegroups",
 
 			dependantToSync: &kubermaticv1.Cluster{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Cluster",
+					APIVersion: "kubermatic.k8c.io/v1",
+				},
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   "clusterid",
 					Labels: map[string]string{"project-id": "my-first-project"},
@@ -3157,19 +4189,18 @@ func TestSyncClusterRuleGroupsRBAC(t *testing.T) {
 
 			expectedRoles: []*rbacv1.Role{
 				{
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "Role",
-						APIVersion: "rbac.authorization.k8s.io/v1",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:rulegroup:owners",
 						Namespace: "cluster-clusterid",
+						Labels: map[string]string{
+							"authz.k8c.io/role": "owners-my-first-project",
+						},
 					},
 					Rules: []rbacv1.PolicyRule{
 						{
 							APIGroups: []string{kubermaticv1.SchemeGroupVersion.Group},
 							Resources: []string{kubermaticv1.RuleGroupResourceName},
-							Verbs:     []string{"get", "list", "create", "update", "delete"},
+							Verbs:     []string{"get", "list", "create", "update", "patch", "delete"},
 						},
 					},
 				},
@@ -3193,10 +4224,6 @@ func TestSyncClusterRuleGroupsRBAC(t *testing.T) {
 
 			expectedRoleBindings: []*rbacv1.RoleBinding{
 				{
-					TypeMeta: metav1.TypeMeta{
-						Kind:       "RoleBinding",
-						APIVersion: "rbac.authorization.k8s.io/v1",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "kubermatic:rulegroup:owners",
 						Namespace: "cluster-clusterid",
@@ -3252,12 +4279,13 @@ func TestSyncClusterRuleGroupsRBAC(t *testing.T) {
 				objs = append(objs, existingRoleBinding)
 			}
 
-			fakeSeedClusterClient := fakectrlruntimeclient.NewClientBuilder().WithObjects(objs...).Build()
+			fakeSeedClusterClient := fake.NewClientBuilder().WithObjects(objs...).Build()
 			// act
 			target := resourcesController{
 				client:     fakeSeedClusterClient,
 				restMapper: getFakeRestMapper(t),
 				objectType: test.dependantToSync.DeepCopyObject().(ctrlruntimeclient.Object),
+				log:        zap.NewNop().Sugar(),
 			}
 			objmeta, err := meta.Accessor(test.dependantToSync)
 			assert.NoError(t, err)
@@ -3310,11 +4338,10 @@ func TestSyncClusterRuleGroupsRBAC(t *testing.T) {
 				if !ok {
 					t.Errorf("expected rolebinding %s not in resulting roles", expectedRoleBinding.Name)
 				}
-				if diff := deep.Equal(resultRoleBinding, *expectedRoleBinding); diff != nil {
-					t.Errorf("Got unexpected rolebinding. Diff to expected: %v", diff)
+				if d := diff.ObjectDiff(*expectedRoleBinding, resultRoleBinding); d != "" {
+					t.Errorf("Got unexpected rolebinding:\n%v", d)
 				}
 			}
-
 		})
 	}
 }

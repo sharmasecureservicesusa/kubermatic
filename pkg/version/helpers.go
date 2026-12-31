@@ -18,30 +18,32 @@ package version
 
 import (
 	"fmt"
+	"sort"
 
-	"github.com/Masterminds/semver/v3"
+	semverlib "github.com/Masterminds/semver/v3"
 
-	v1 "k8c.io/kubermatic/v2/pkg/api/v1"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	kubermativsemver "k8c.io/kubermatic/sdk/v2/semver"
 )
 
-func IsSupported(version *semver.Version, provider kubermaticv1.ProviderType, incompatibilities []*ProviderIncompatibility, conditions ...ConditionType) (bool, error) {
-	return checkProviderCompatibility(version, provider, v1.KubernetesClusterType, SupportOperation, incompatibilities, conditions...)
+func IsSupported(version *semverlib.Version, provider kubermaticv1.ProviderType, incompatibilities []*ProviderIncompatibility, conditions ...kubermaticv1.ConditionType) (bool, error) {
+	return checkProviderCompatibility(version, provider, kubermaticv1.SupportOperation, incompatibilities, conditions...)
 }
 
-func checkProviderCompatibility(version *semver.Version, provider kubermaticv1.ProviderType, clusterType string, operation OperationType, incompatibilities []*ProviderIncompatibility, conditions ...ConditionType) (bool, error) {
+func checkProviderCompatibility(version *semverlib.Version, provider kubermaticv1.ProviderType, operation kubermaticv1.OperationType, incompatibilities []*ProviderIncompatibility, conditions ...kubermaticv1.ConditionType) (bool, error) {
 	var compatible = true
 	var err error
 	for _, pi := range incompatibilities {
-		if pi.Provider == provider && pi.Type == clusterType && operation == pi.Operation {
-			if pi.Condition == AlwaysCondition {
+		// NB: pi.Provider == "" allows applying incompatibilities to all providers.
+		if (pi.Provider == provider || pi.Provider == "") && operation == pi.Operation {
+			if pi.Condition == kubermaticv1.AlwaysCondition {
 				compatible, err = CheckUnconstrained(version, pi.Version)
 				if err != nil {
 					return false, fmt.Errorf("check incompatibility failed")
 				}
 			} else {
 				for _, ic := range conditions {
-					if pi.Condition == ic || ic == AlwaysCondition || pi.Condition == AlwaysCondition {
+					if pi.Condition == ic || ic == kubermaticv1.AlwaysCondition || pi.Condition == kubermaticv1.AlwaysCondition {
 						compatible, err = CheckUnconstrained(version, pi.Version)
 						if err != nil {
 							return false, fmt.Errorf("check incompatibility failed")
@@ -60,11 +62,32 @@ func checkProviderCompatibility(version *semver.Version, provider kubermaticv1.P
 	return compatible, nil
 }
 
-func CheckUnconstrained(baseVersion *semver.Version, version string) (bool, error) {
-	c, err := semver.NewConstraint(version)
+func CheckUnconstrained(baseVersion *semverlib.Version, version string) (bool, error) {
+	c, err := semverlib.NewConstraint(version)
 	if err != nil {
-		return false, fmt.Errorf("failed to parse to constraint %s: %v", c, err)
+		return false, fmt.Errorf("failed to parse to constraint %s: %w", c, err)
 	}
 
 	return !c.Check(baseVersion), nil
+}
+
+func GetLatestMinorVersions(versions []kubermativsemver.Semver) []string {
+	minorMap := map[uint64]*semverlib.Version{}
+
+	for _, version := range versions {
+		sversion := version.Semver()
+		minor := sversion.Minor()
+
+		if existing := minorMap[minor]; existing == nil || existing.LessThan(sversion) {
+			minorMap[minor] = sversion
+		}
+	}
+
+	list := []string{}
+	for _, v := range minorMap {
+		list = append(list, "v"+v.String())
+	}
+	sort.Strings(list)
+
+	return list
 }

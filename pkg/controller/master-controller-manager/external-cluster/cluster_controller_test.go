@@ -20,39 +20,37 @@ import (
 	"context"
 	"testing"
 
-	providerconfig "github.com/kubermatic/machine-controller/pkg/providerconfig/types"
-	kubermaticapiv1 "k8c.io/kubermatic/v2/pkg/api/v1"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kuberneteshelper "k8c.io/kubermatic/v2/pkg/kubernetes"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
 	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
+	"k8c.io/machine-controller/sdk/providerconfig"
 
 	corev1 "k8s.io/api/core/v1"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes/scheme"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 func TestReconcile(t *testing.T) {
-	testCluster := genExternalCluster("test", metav1.Now())
-
 	tests := []struct {
 		name                      string
 		clusterName               string
+		isDelete                  bool
 		existingKubermaticObjects []ctrlruntimeclient.Object
 	}{
 		{
 			name:        "scenario 1: cleanup finalizer and kubeconfig secret",
 			clusterName: "test",
+			isDelete:    true,
 			existingKubermaticObjects: []ctrlruntimeclient.Object{
-				testCluster,
+				genExternalCluster("test", true),
 				&corev1.Secret{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      testCluster.GetKubeconfigSecretName(),
+						Name:      genExternalCluster("test", true).GetKubeconfigSecretName(),
 						Namespace: resources.KubermaticNamespace,
 					},
 				},
@@ -65,7 +63,6 @@ func TestReconcile(t *testing.T) {
 			// setup the test scenario
 			kubermaticFakeClient := fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				WithObjects(test.existingKubermaticObjects...).
 				Build()
 
@@ -76,21 +73,23 @@ func TestReconcile(t *testing.T) {
 				log:    kubermaticlog.Logger,
 			}
 
-			_, err := target.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: test.clusterName}})
+			// finalizers are removed step by step and this takes multiple reconciliations
+			if _, err := target.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: test.clusterName}}); err != nil {
+				t.Fatal(err)
+			}
 
-			// validate
-			if err != nil {
+			if _, err := target.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: test.clusterName}}); err != nil {
 				t.Fatal(err)
 			}
 
 			// ensure the ExternalCluster is gone (the controller removed the finalizer, and since a
 			// DeletionTimestamp was set, it should now be gone)
 			cluster := &kubermaticv1.ExternalCluster{}
-			err = kubermaticFakeClient.Get(ctx, ctrlruntimeclient.ObjectKey{Name: test.clusterName}, cluster)
+			err := kubermaticFakeClient.Get(ctx, ctrlruntimeclient.ObjectKey{Name: test.clusterName}, cluster)
 			if err == nil {
 				t.Fatal("expected ExternalCluster to be gone, but found it anyway")
 			}
-			if !kerrors.IsNotFound(err) {
+			if !apierrors.IsNotFound(err) {
 				t.Fatalf("expected not-found error, but got %v", err)
 			}
 
@@ -100,26 +99,30 @@ func TestReconcile(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected secret to be gone, but found it anyway")
 			}
-			if !kerrors.IsNotFound(err) {
+			if !apierrors.IsNotFound(err) {
 				t.Fatalf("expected not-found error, but got %v", err)
 			}
 		})
 	}
 }
 
-func genExternalCluster(name string, deletionTimestamp metav1.Time) *kubermaticv1.ExternalCluster {
+func genExternalCluster(name string, isDelete bool) *kubermaticv1.ExternalCluster {
 	cluster := &kubermaticv1.ExternalCluster{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:              name,
-			DeletionTimestamp: &deletionTimestamp,
+			Name: name,
 		},
 		Spec: kubermaticv1.ExternalClusterSpec{
 			HumanReadableName: name,
+			CloudSpec:         kubermaticv1.ExternalClusterCloudSpec{},
 		},
 	}
+	kuberneteshelper.AddFinalizer(cluster, kubermaticv1.ExternalClusterKubeconfigCleanupFinalizer)
+	kuberneteshelper.AddFinalizer(cluster, kubermaticv1.CredentialsSecretsCleanupFinalizer)
 
-	kuberneteshelper.AddFinalizer(cluster, kubermaticapiv1.ExternalClusterKubeconfigCleanupFinalizer)
-
+	if isDelete {
+		deletionTimestamp := metav1.Now()
+		cluster.DeletionTimestamp = &deletionTimestamp
+	}
 	cluster.Spec.KubeconfigReference = &providerconfig.GlobalSecretKeySelector{
 		ObjectReference: corev1.ObjectReference{
 			Namespace: resources.KubermaticNamespace,

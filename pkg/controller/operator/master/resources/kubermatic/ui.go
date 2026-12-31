@@ -17,50 +17,70 @@ limitations under the License.
 package kubermatic
 
 import (
+	"fmt"
+
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/controller/operator/common"
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	policyv1beta1 "k8s.io/api/policy/v1beta1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 func uiPodLabels() map[string]string {
 	return map[string]string{
-		common.NameLabel: uiDeploymentName,
+		common.NameLabel: UIDeploymentName,
 	}
 }
 
-func UIDeploymentCreator(cfg *operatorv1alpha1.KubermaticConfiguration, versions kubermatic.Versions) reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
-		return uiDeploymentName, func(d *appsv1.Deployment) (*appsv1.Deployment, error) {
+func UIDeploymentReconciler(cfg *kubermaticv1.KubermaticConfiguration, versions kubermatic.Versions) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (string, reconciling.DeploymentReconciler) {
+		return UIDeploymentName, func(d *appsv1.Deployment) (*appsv1.Deployment, error) {
 			d.Spec.Replicas = cfg.Spec.UI.Replicas
 			d.Spec.Selector = &metav1.LabelSelector{
 				MatchLabels: uiPodLabels(),
 			}
 
-			d.Spec.Template.Labels = d.Spec.Selector.MatchLabels
+			kubernetes.EnsureLabels(&d.Spec.Template, d.Spec.Selector.MatchLabels)
 
 			d.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
-				RunAsNonRoot: pointer.BoolPtr(true),
-				RunAsUser:    pointer.Int64Ptr(65534),
+				RunAsNonRoot: ptr.To(true),
+				RunAsUser:    ptr.To[int64](65534),
 			}
 
-			tag := versions.UI
+			tag := versions.UIContainerTag
 			if cfg.Spec.UI.DockerTag != "" {
 				tag = cfg.Spec.UI.DockerTag
+			} else if cfg.Spec.UI.DockerTagSuffix != "" {
+				tag = fmt.Sprintf("%s-%s", tag, cfg.Spec.UI.DockerTagSuffix)
 			}
+
+			volumeMounts := []corev1.VolumeMount{
+				{
+					MountPath: "/dist/config/",
+					Name:      "config",
+					ReadOnly:  true,
+				},
+			}
+
+			if cfg.Spec.UI.ExtraVolumeMounts != nil {
+				volumeMounts = append(volumeMounts, cfg.Spec.UI.ExtraVolumeMounts...)
+			}
+
+			d.Spec.Template.Spec.SecurityContext = &common.PodSecurityContext
 
 			d.Spec.Template.Spec.Containers = []corev1.Container{
 				{
-					Name:  "webserver",
-					Image: cfg.Spec.UI.DockerRepository + ":" + tag,
-					Env:   common.ProxyEnvironmentVars(cfg),
+					Name:    "webserver",
+					Image:   cfg.Spec.UI.DockerRepository + ":" + tag,
+					Command: []string{"dashboard"},
+					Env:     common.KubermaticProxyEnvironmentVars(&cfg.Spec.Proxy),
 					Ports: []corev1.ContainerPort{
 						{
 							Name:          "http",
@@ -68,14 +88,9 @@ func UIDeploymentCreator(cfg *operatorv1alpha1.KubermaticConfiguration, versions
 							Protocol:      corev1.ProtocolTCP,
 						},
 					},
-					VolumeMounts: []corev1.VolumeMount{
-						{
-							MountPath: "/dist/config/",
-							Name:      "config",
-							ReadOnly:  true,
-						},
-					},
-					Resources: cfg.Spec.UI.Resources,
+					VolumeMounts:    volumeMounts,
+					Resources:       cfg.Spec.UI.Resources,
+					SecurityContext: &common.ContainerSecurityContext,
 				},
 			}
 
@@ -90,17 +105,29 @@ func UIDeploymentCreator(cfg *operatorv1alpha1.KubermaticConfiguration, versions
 				},
 			}
 
+			if cfg.Spec.UI.ExtraVolumes != nil {
+				d.Spec.Template.Spec.Volumes = append(d.Spec.Template.Spec.Volumes, cfg.Spec.UI.ExtraVolumes...)
+			}
+
+			common.ApplyPodScheduling(&d.Spec.Template.Spec, cfg.Spec.UI.PodSchedulingConfigurations)
+
 			return d, nil
 		}
 	}
 }
 
-func UIPDBCreator(cfg *operatorv1alpha1.KubermaticConfiguration) reconciling.NamedPodDisruptionBudgetCreatorGetter {
-	return func() (string, reconciling.PodDisruptionBudgetCreator) {
-		return "kubermatic-dashboard", func(pdb *policyv1beta1.PodDisruptionBudget) (*policyv1beta1.PodDisruptionBudget, error) {
-			min := intstr.FromInt(1)
+func UIPDBReconciler(cfg *kubermaticv1.KubermaticConfiguration) reconciling.NamedPodDisruptionBudgetReconcilerFactory {
+	return func() (string, reconciling.PodDisruptionBudgetReconciler) {
+		return "kubermatic-dashboard", func(pdb *policyv1.PodDisruptionBudget) (*policyv1.PodDisruptionBudget, error) {
+			// To prevent the PDB from blocking node rotations, we accept
+			// 0 minAvailable if the replica count is only 1.
+			// NB: The cfg is defaulted, so Replicas==nil cannot happen.
+			minReplicas := intstr.FromInt(1)
+			if cfg.Spec.UI.Replicas != nil && *cfg.Spec.UI.Replicas < 2 {
+				minReplicas = intstr.FromInt(0)
+			}
 
-			pdb.Spec.MinAvailable = &min
+			pdb.Spec.MinAvailable = &minReplicas
 			pdb.Spec.Selector = &metav1.LabelSelector{
 				MatchLabels: uiPodLabels(),
 			}
@@ -110,8 +137,8 @@ func UIPDBCreator(cfg *operatorv1alpha1.KubermaticConfiguration) reconciling.Nam
 	}
 }
 
-func UIServiceCreator(cfg *operatorv1alpha1.KubermaticConfiguration) reconciling.NamedServiceCreatorGetter {
-	return func() (string, reconciling.ServiceCreator) {
+func UIServiceReconciler(cfg *kubermaticv1.KubermaticConfiguration) reconciling.NamedServiceReconcilerFactory {
+	return func() (string, reconciling.ServiceReconciler) {
 		return uiServiceName, func(s *corev1.Service) (*corev1.Service, error) {
 			s.Spec.Type = corev1.ServiceTypeNodePort
 			s.Spec.Selector = uiPodLabels()

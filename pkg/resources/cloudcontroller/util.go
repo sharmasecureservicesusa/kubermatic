@@ -17,117 +17,21 @@ limitations under the License.
 package cloudcontroller
 
 import (
-	"net/url"
-
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/version"
 
 	corev1 "k8s.io/api/core/v1"
 )
 
-// ExternalCloudControllerFeatureSupported checks if the cloud provider supports
-// external CCM.
-func ExternalCloudControllerFeatureSupported(dc *kubermaticv1.Datacenter, cluster *kubermaticv1.Cluster, incompatibilities ...*version.ProviderIncompatibility) bool {
-	switch {
-	case cluster.Spec.Cloud.Openstack != nil:
-		// When using OpenStack external CCM with Open Telekom Cloud the creation
-		// of LBs fail as documented in the issue below:
-		// https://github.com/kubernetes/cloud-provider-openstack/issues/960
-		// Falling back to the in-tree CloudProvider mitigates the problem, even if
-		// not all features are expected to work properly (e.g.
-		// `manage-security-groups` should be set to false in cloud config, see
-		// https://kubernetes.io/docs/concepts/cluster-administration/cloud-providers/#load-balancer
-		// for more details).
-		//
-		// TODO This is a dirty hack to temporarily support OTC using
-		// Openstack provider, remove this when dedicated OTC support is
-		// introduced in Kubermatic.
-		return !isOTC(dc.Spec.Openstack) && OpenStackCloudControllerSupported(cluster.Spec.Version)
+const (
+	v133 = "1.33"
+	v134 = "1.34"
+	v135 = "1.35"
+	v136 = "1.36"
+	v137 = "1.37"
+)
 
-	case cluster.Spec.Cloud.Hetzner != nil:
-		return dc.Spec.Hetzner.Network != ""
-
-	case cluster.Spec.Cloud.VSphere != nil:
-		supported, err := version.IsSupported(cluster.Spec.Version.Version, kubermaticv1.ProviderVSphere, incompatibilities, version.ExternalCloudProviderCondition)
-		if err != nil {
-			return false
-		}
-		return supported
-
-	case cluster.Spec.Cloud.Anexia != nil:
-		return true
-
-	case cluster.Spec.Cloud.Kubevirt != nil:
-		return true
-
-	default:
-		return false
-	}
-}
-
-// MigrationToExternalCloudControllerSupported checks if the cloud provider supports the migration to the
-// external CCM.
-func MigrationToExternalCloudControllerSupported(dc *kubermaticv1.Datacenter, cluster *kubermaticv1.Cluster, incompatibilities ...*version.ProviderIncompatibility) bool {
-	switch {
-	case cluster.Spec.Cloud.Openstack != nil:
-		// When using OpenStack external CCM with Open Telekom Cloud the creation
-		// of LBs fail as documented in the issue below:
-		// https://github.com/kubernetes/cloud-provider-openstack/issues/960
-		// Falling back to the in-tree CloudProvider mitigates the problem, even if
-		// not all features are expected to work properly (e.g.
-		// `manage-security-groups` should be set to false in cloud config, see
-		// https://kubernetes.io/docs/concepts/cluster-administration/cloud-providers/#load-balancer
-		// for more details).
-		//
-		// TODO This is a dirty hack to temporarily support OTC using
-		// Openstack provider, remove this when dedicated OTC support is
-		// introduced in Kubermatic.
-		return !isOTC(dc.Spec.Openstack) && OpenStackCloudControllerSupported(cluster.Spec.Version)
-
-	case cluster.Spec.Cloud.VSphere != nil:
-		supported, err := version.IsSupported(cluster.Spec.Version.Version, kubermaticv1.ProviderVSphere, incompatibilities, version.ExternalCloudProviderCondition)
-		if err != nil {
-			return false
-		}
-		return supported
-
-	default:
-		return false
-	}
-}
-
-// ExternalCloudControllerClusterName checks if the ClusterFeatureCCMClusterName is supported
-// for the cloud provider.
-func ExternalCloudControllerClusterName(cluster *kubermaticv1.Cluster) bool {
-	switch {
-	case cluster.Spec.Cloud.Openstack != nil:
-		return true
-	default:
-		return false
-	}
-}
-
-// isOTC returns `true` if the OpenStack Datacenter uses OTC (i.e.
-// Open Telekom Cloud), `false` otherwise.
-func isOTC(dc *kubermaticv1.DatacenterSpecOpenstack) bool {
-	u, err := url.Parse(dc.AuthURL)
-	if err != nil {
-		return false
-	}
-	return u.Host == "iam.eu-de.otc.t-systems.com"
-}
-
-func getVolumes() []corev1.Volume {
-	return []corev1.Volume{
-		{
-			Name: resources.OpenVPNClientCertificatesSecretName,
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: resources.OpenVPNClientCertificatesSecretName,
-				},
-			},
-		},
+func getVolumes(isKonnectivityEnabled bool, mountCloudConfig bool) []corev1.Volume {
+	vs := []corev1.Volume{
 		{
 			Name: resources.CloudControllerManagerKubeconfigSecretName,
 			VolumeSource: corev1.VolumeSource{
@@ -136,15 +40,70 @@ func getVolumes() []corev1.Volume {
 				},
 			},
 		},
+		{
+			Name: resources.CABundleConfigMapName,
+			VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{
+						Name: resources.CABundleConfigMapName,
+					},
+				},
+			},
+		},
 	}
+	if mountCloudConfig {
+		vs = append(vs, corev1.Volume{
+			Name: resources.CloudConfigSeedSecretName,
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: resources.CloudConfigSeedSecretName,
+				},
+			},
+		})
+	}
+	if !isKonnectivityEnabled {
+		vs = append(vs, corev1.Volume{
+			Name: resources.OpenVPNClientCertificatesSecretName,
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: resources.OpenVPNClientCertificatesSecretName,
+				},
+			},
+		})
+	}
+	return vs
 }
 
-func getVolumeMounts() []corev1.VolumeMount {
-	return []corev1.VolumeMount{
+func getVolumeMounts(mountCloudConfig bool) []corev1.VolumeMount {
+	mounts := []corev1.VolumeMount{
 		{
 			Name:      resources.CloudControllerManagerKubeconfigSecretName,
 			MountPath: "/etc/kubernetes/kubeconfig",
 			ReadOnly:  true,
+		},
+		{
+			Name:      resources.CABundleConfigMapName,
+			MountPath: "/etc/kubermatic/certs",
+			ReadOnly:  true,
+		},
+	}
+
+	if mountCloudConfig {
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      resources.CloudConfigSeedSecretName,
+			MountPath: "/etc/kubernetes/cloud",
+			ReadOnly:  true,
+		})
+	}
+
+	return mounts
+}
+
+func getEnvVars() []corev1.EnvVar {
+	return []corev1.EnvVar{
+		{
+			Name:  "SSL_CERT_FILE",
+			Value: "/etc/kubermatic/certs/ca-bundle.pem",
 		},
 	}
 }

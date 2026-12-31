@@ -18,31 +18,36 @@ package resources
 
 import (
 	"context"
+	"errors"
 
-	providerconfig "github.com/kubermatic/machine-controller/pkg/providerconfig/types"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/provider"
+	"k8c.io/machine-controller/sdk/providerconfig"
 
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type Credentials struct {
-	AWS          AWSCredentials
-	Azure        AzureCredentials
-	Digitalocean DigitaloceanCredentials
-	GCP          GCPCredentials
-	Hetzner      HetznerCredentials
-	Openstack    OpenstackCredentials
-	Packet       PacketCredentials
-	Kubevirt     KubevirtCredentials
-	VSphere      VSphereCredentials
-	Alibaba      AlibabaCredentials
-	Anexia       AnexiaCredentials
+	AWS                 AWSCredentials
+	Azure               AzureCredentials
+	Baremetal           BaremetalCredentials
+	Digitalocean        DigitaloceanCredentials
+	GCP                 GCPCredentials
+	Hetzner             HetznerCredentials
+	Openstack           OpenstackCredentials
+	Kubevirt            KubevirtCredentials
+	VSphere             VSphereCredentials
+	Alibaba             AlibabaCredentials
+	Anexia              AnexiaCredentials
+	Nutanix             NutanixCredentials
+	VMwareCloudDirector VMwareCloudDirectorCredentials
 }
 
 type AWSCredentials struct {
-	AccessKeyID     string
-	SecretAccessKey string
+	AccessKeyID          string
+	SecretAccessKey      string
+	AssumeRoleARN        string
+	AssumeRoleExternalID string
 }
 
 type AzureCredentials struct {
@@ -50,6 +55,40 @@ type AzureCredentials struct {
 	SubscriptionID string
 	ClientID       string
 	ClientSecret   string
+}
+
+type BaremetalCredentials struct {
+	Tinkerbell TinkerbellCredentials
+}
+
+type TinkerbellCredentials struct {
+	// Admin kubeconfig for Tinkerbell cluster
+	Kubeconfig string
+}
+
+type EKSCredentials struct {
+	AccessKeyID          string
+	SecretAccessKey      string
+	AssumeRoleARN        string
+	AssumeRoleExternalID string
+}
+
+type GKECredentials struct {
+	ServiceAccount string
+}
+type AKSCredentials struct {
+	TenantID       string
+	SubscriptionID string
+	ClientID       string
+	ClientSecret   string
+}
+
+type EKSCredential struct {
+	AccessKeyID          string
+	SecretAccessKey      string
+	Region               string
+	AssumeRoleARN        string
+	AssumeRoleExternalID string
 }
 
 type DigitaloceanCredentials struct {
@@ -67,21 +106,25 @@ type HetznerCredentials struct {
 type OpenstackCredentials struct {
 	Username                    string
 	Password                    string
-	Tenant                      string
-	TenantID                    string
+	Project                     string
+	ProjectID                   string
 	Domain                      string
 	ApplicationCredentialID     string
 	ApplicationCredentialSecret string
 	Token                       string
 }
 
-type PacketCredentials struct {
-	APIKey    string
-	ProjectID string
+type KubevirtCredentials struct {
+	// Admin kubeconfig for KubeVirt cluster
+	KubeConfig string
 }
 
-type KubevirtCredentials struct {
-	KubeConfig string
+type VMwareCloudDirectorCredentials struct {
+	Username     string
+	Password     string
+	APIToken     string
+	Organization string
+	VDC          string
 }
 
 type VSphereCredentials struct {
@@ -96,6 +139,14 @@ type AlibabaCredentials struct {
 
 type AnexiaCredentials struct {
 	Token string
+}
+
+type NutanixCredentials struct {
+	Username    string
+	Password    string
+	CSIUsername string
+	CSIPassword string
+	ProxyURL    string
 }
 
 type CredentialsData interface {
@@ -123,6 +174,59 @@ func (cd *credentialsData) GetGlobalSecretKeySelectorValue(configVar *providerco
 	return cd.globalSecretKeySelectorValueFunc(configVar, key)
 }
 
+// GetCredentialsReference returns the CredentialsReference for the cluster's chosen
+// cloud provider (or nil if the provider is BYO). If an unknown provider is used, an
+// error is returned.
+func GetCredentialsReference(cluster *kubermaticv1.Cluster) (*providerconfig.GlobalSecretKeySelector, error) {
+	if cluster.Spec.Cloud.AWS != nil {
+		return cluster.Spec.Cloud.AWS.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.Azure != nil {
+		return cluster.Spec.Cloud.Azure.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.Baremetal != nil {
+		return cluster.Spec.Cloud.Baremetal.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.Digitalocean != nil {
+		return cluster.Spec.Cloud.Digitalocean.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.GCP != nil {
+		return cluster.Spec.Cloud.GCP.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.Hetzner != nil {
+		return cluster.Spec.Cloud.Hetzner.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.Openstack != nil {
+		return cluster.Spec.Cloud.Openstack.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.Kubevirt != nil {
+		return cluster.Spec.Cloud.Kubevirt.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.VSphere != nil {
+		return cluster.Spec.Cloud.VSphere.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.Alibaba != nil {
+		return cluster.Spec.Cloud.Alibaba.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.Anexia != nil {
+		return cluster.Spec.Cloud.Anexia.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.Nutanix != nil {
+		return cluster.Spec.Cloud.Nutanix.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.VMwareCloudDirector != nil {
+		return cluster.Spec.Cloud.VMwareCloudDirector.CredentialsReference, nil
+	}
+	if cluster.Spec.Cloud.BringYourOwn != nil {
+		return nil, nil
+	}
+	if cluster.Spec.Cloud.Edge != nil {
+		return nil, nil
+	}
+
+	return nil, errors.New("cluster has no known cloud provider spec set")
+}
+
 func GetCredentials(data CredentialsData) (Credentials, error) {
 	credentials := Credentials{}
 	var err error
@@ -137,6 +241,13 @@ func GetCredentials(data CredentialsData) (Credentials, error) {
 			return Credentials{}, err
 		}
 	}
+
+	if data.Cluster().Spec.Cloud.Baremetal != nil {
+		if credentials.Baremetal, err = GetBaremetalCredentials(data); err != nil {
+			return Credentials{}, err
+		}
+	}
+
 	if data.Cluster().Spec.Cloud.Digitalocean != nil {
 		if credentials.Digitalocean, err = GetDigitaloceanCredentials(data); err != nil {
 			return Credentials{}, err
@@ -154,11 +265,6 @@ func GetCredentials(data CredentialsData) (Credentials, error) {
 	}
 	if data.Cluster().Spec.Cloud.Openstack != nil {
 		if credentials.Openstack, err = GetOpenstackCredentials(data); err != nil {
-			return Credentials{}, err
-		}
-	}
-	if data.Cluster().Spec.Cloud.Packet != nil {
-		if credentials.Packet, err = GetPacketCredentials(data); err != nil {
 			return Credentials{}, err
 		}
 	}
@@ -183,6 +289,18 @@ func GetCredentials(data CredentialsData) (Credentials, error) {
 		}
 	}
 
+	if data.Cluster().Spec.Cloud.Nutanix != nil {
+		if credentials.Nutanix, err = GetNutanixCredentials(data); err != nil {
+			return Credentials{}, err
+		}
+	}
+
+	if data.Cluster().Spec.Cloud.VMwareCloudDirector != nil {
+		if credentials.VMwareCloudDirector, err = GetVMwareCloudDirectorCredentials(data); err != nil {
+			return Credentials{}, err
+		}
+	}
+
 	return credentials, err
 }
 
@@ -196,6 +314,8 @@ func CopyCredentials(data CredentialsData, cluster *kubermaticv1.Cluster) error 
 		}
 		cluster.Spec.Cloud.AWS.AccessKeyID = credentials.AWS.AccessKeyID
 		cluster.Spec.Cloud.AWS.SecretAccessKey = credentials.AWS.SecretAccessKey
+		cluster.Spec.Cloud.AWS.AssumeRoleARN = credentials.AWS.AssumeRoleARN
+		cluster.Spec.Cloud.AWS.AssumeRoleExternalID = credentials.AWS.AssumeRoleExternalID
 	}
 	if data.Cluster().Spec.Cloud.Azure != nil {
 		if credentials.Azure, err = GetAzureCredentials(data); err != nil {
@@ -206,6 +326,16 @@ func CopyCredentials(data CredentialsData, cluster *kubermaticv1.Cluster) error 
 		cluster.Spec.Cloud.Azure.ClientSecret = credentials.Azure.ClientSecret
 		cluster.Spec.Cloud.Azure.SubscriptionID = credentials.Azure.SubscriptionID
 	}
+
+	if data.Cluster().Spec.Cloud.Baremetal != nil {
+		if credentials.Baremetal, err = GetBaremetalCredentials(data); err != nil {
+			return err
+		}
+		if cluster.Spec.Cloud.Baremetal.Tinkerbell != nil {
+			cluster.Spec.Cloud.Baremetal.Tinkerbell.Kubeconfig = credentials.Baremetal.Tinkerbell.Kubeconfig
+		}
+	}
+
 	if data.Cluster().Spec.Cloud.Digitalocean != nil {
 		if credentials.Digitalocean, err = GetDigitaloceanCredentials(data); err != nil {
 			return err
@@ -229,22 +359,15 @@ func CopyCredentials(data CredentialsData, cluster *kubermaticv1.Cluster) error 
 			return err
 		}
 		cluster.Spec.Cloud.Openstack.Token = credentials.Openstack.Token
-		cluster.Spec.Cloud.Openstack.TenantID = credentials.Openstack.TenantID
-		cluster.Spec.Cloud.Openstack.Tenant = credentials.Openstack.Tenant
+		cluster.Spec.Cloud.Openstack.ProjectID = credentials.Openstack.ProjectID
+		cluster.Spec.Cloud.Openstack.Project = credentials.Openstack.Project
 		cluster.Spec.Cloud.Openstack.Domain = credentials.Openstack.Domain
 		cluster.Spec.Cloud.Openstack.ApplicationCredentialID = credentials.Openstack.ApplicationCredentialID
 		cluster.Spec.Cloud.Openstack.ApplicationCredentialSecret = credentials.Openstack.ApplicationCredentialSecret
 		cluster.Spec.Cloud.Openstack.Password = credentials.Openstack.Password
 		cluster.Spec.Cloud.Openstack.Username = credentials.Openstack.Username
+	}
 
-	}
-	if data.Cluster().Spec.Cloud.Packet != nil {
-		if credentials.Packet, err = GetPacketCredentials(data); err != nil {
-			return err
-		}
-		cluster.Spec.Cloud.Packet.ProjectID = credentials.Packet.ProjectID
-		cluster.Spec.Cloud.Packet.APIKey = credentials.Packet.APIKey
-	}
 	if data.Cluster().Spec.Cloud.Kubevirt != nil {
 		if credentials.Kubevirt, err = GetKubevirtCredentials(data); err != nil {
 			return err
@@ -292,7 +415,80 @@ func GetAWSCredentials(data CredentialsData) (AWSCredentials, error) {
 		return AWSCredentials{}, err
 	}
 
+	// AssumeRole credentials are optional. They are allowed to be empty
+	awsCredentials.AssumeRoleARN = spec.AssumeRoleARN
+	awsCredentials.AssumeRoleExternalID = spec.AssumeRoleExternalID
+
 	return awsCredentials, nil
+}
+
+func GetGKECredentials(ctx context.Context, client ctrlruntimeclient.Client, cluster *kubermaticv1.ExternalCluster) (GKECredentials, error) {
+	spec := cluster.Spec.CloudSpec.GKE
+	gkeCredentials := GKECredentials{}
+	GetGlobalSecretKeySelectorValue := provider.SecretKeySelectorValueFuncFactory(ctx, client)
+	var err error
+
+	if spec.ServiceAccount != "" {
+		gkeCredentials.ServiceAccount = spec.ServiceAccount
+	} else if gkeCredentials.ServiceAccount, err = GetGlobalSecretKeySelectorValue(spec.CredentialsReference, GCPServiceAccount); err != nil {
+		return GKECredentials{}, err
+	}
+
+	return gkeCredentials, nil
+}
+
+func GetEKSCredentials(ctx context.Context, client ctrlruntimeclient.Client, cluster *kubermaticv1.ExternalCluster) (EKSCredentials, error) {
+	spec := cluster.Spec.CloudSpec.EKS
+	eksCredentials := EKSCredentials{}
+	GetGlobalSecretKeySelectorValue := provider.SecretKeySelectorValueFuncFactory(ctx, client)
+	var err error
+
+	if spec.AccessKeyID != "" {
+		eksCredentials.AccessKeyID = spec.AccessKeyID
+	} else if eksCredentials.AccessKeyID, err = GetGlobalSecretKeySelectorValue(spec.CredentialsReference, AWSAccessKeyID); err != nil {
+		return EKSCredentials{}, err
+	}
+
+	if spec.SecretAccessKey != "" {
+		eksCredentials.SecretAccessKey = spec.SecretAccessKey
+	} else if eksCredentials.SecretAccessKey, err = GetGlobalSecretKeySelectorValue(spec.CredentialsReference, AWSSecretAccessKey); err != nil {
+		return EKSCredentials{}, err
+	}
+
+	return eksCredentials, nil
+}
+
+func GetAKSCredentials(ctx context.Context, client ctrlruntimeclient.Client, cluster *kubermaticv1.ExternalCluster) (AKSCredentials, error) {
+	spec := cluster.Spec.CloudSpec.AKS
+	aksCredentials := AKSCredentials{}
+	GetGlobalSecretKeySelectorValue := provider.SecretKeySelectorValueFuncFactory(ctx, client)
+	var err error
+
+	if spec.TenantID != "" {
+		aksCredentials.TenantID = spec.TenantID
+	} else if aksCredentials.TenantID, err = GetGlobalSecretKeySelectorValue(spec.CredentialsReference, AzureTenantID); err != nil {
+		return AKSCredentials{}, err
+	}
+
+	if spec.SubscriptionID != "" {
+		aksCredentials.SubscriptionID = spec.SubscriptionID
+	} else if aksCredentials.SubscriptionID, err = GetGlobalSecretKeySelectorValue(spec.CredentialsReference, AzureSubscriptionID); err != nil {
+		return AKSCredentials{}, err
+	}
+
+	if spec.ClientID != "" {
+		aksCredentials.ClientID = spec.ClientID
+	} else if aksCredentials.ClientID, err = GetGlobalSecretKeySelectorValue(spec.CredentialsReference, AzureClientID); err != nil {
+		return AKSCredentials{}, err
+	}
+
+	if spec.ClientSecret != "" {
+		aksCredentials.ClientSecret = spec.ClientSecret
+	} else if aksCredentials.ClientSecret, err = GetGlobalSecretKeySelectorValue(spec.CredentialsReference, AzureClientSecret); err != nil {
+		return AKSCredentials{}, err
+	}
+
+	return aksCredentials, nil
 }
 
 func GetAzureCredentials(data CredentialsData) (AzureCredentials, error) {
@@ -325,6 +521,20 @@ func GetAzureCredentials(data CredentialsData) (AzureCredentials, error) {
 	}
 
 	return azureCredentials, nil
+}
+
+func GetBaremetalCredentials(data CredentialsData) (BaremetalCredentials, error) {
+	spec := data.Cluster().Spec.Cloud.Baremetal
+	baremetalCredentials := BaremetalCredentials{}
+	var err error
+
+	if spec.Tinkerbell != nil && spec.Tinkerbell.Kubeconfig != "" {
+		baremetalCredentials.Tinkerbell.Kubeconfig = spec.Tinkerbell.Kubeconfig
+	} else if baremetalCredentials.Tinkerbell.Kubeconfig, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, TinkerbellKubeconfig); err != nil {
+		return BaremetalCredentials{}, err
+	}
+
+	return baremetalCredentials, nil
 }
 
 func GetDigitaloceanCredentials(data CredentialsData) (DigitaloceanCredentials, error) {
@@ -405,43 +615,29 @@ func GetOpenstackCredentials(data CredentialsData) (OpenstackCredentials, error)
 		return OpenstackCredentials{}, err
 	}
 
-	if spec.Tenant != "" {
-		openstackCredentials.Tenant = spec.Tenant
+	if spec.Project != "" {
+		openstackCredentials.Project = spec.Project
 	} else if spec.CredentialsReference != nil && spec.CredentialsReference.Name != "" {
-		if openstackCredentials.Tenant, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, OpenstackTenant); err != nil {
-			return OpenstackCredentials{}, err
+		if openstackCredentials.Project, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, OpenstackProject); err != nil {
+			// fallback to tenant
+			if openstackCredentials.Project, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, OpenstackTenant); err != nil {
+				return OpenstackCredentials{}, err
+			}
 		}
 	}
 
-	if spec.TenantID != "" {
-		openstackCredentials.TenantID = spec.TenantID
+	if spec.ProjectID != "" {
+		openstackCredentials.ProjectID = spec.ProjectID
 	} else if spec.CredentialsReference != nil && spec.CredentialsReference.Name != "" {
-		if openstackCredentials.TenantID, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, OpenstackTenantID); err != nil {
-			return OpenstackCredentials{}, err
+		if openstackCredentials.ProjectID, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, OpenstackProjectID); err != nil {
+			// fallback to tenantID
+			if openstackCredentials.ProjectID, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, OpenstackTenantID); err != nil {
+				return OpenstackCredentials{}, err
+			}
 		}
 	}
 
 	return openstackCredentials, nil
-}
-
-func GetPacketCredentials(data CredentialsData) (PacketCredentials, error) {
-	spec := data.Cluster().Spec.Cloud.Packet
-	packetCredentials := PacketCredentials{}
-	var err error
-
-	if spec.APIKey != "" {
-		packetCredentials.APIKey = spec.APIKey
-	} else if packetCredentials.APIKey, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, PacketAPIKey); err != nil {
-		return PacketCredentials{}, err
-	}
-
-	if spec.ProjectID != "" {
-		packetCredentials.ProjectID = spec.ProjectID
-	} else if packetCredentials.ProjectID, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, PacketProjectID); err != nil {
-		return PacketCredentials{}, err
-	}
-
-	return packetCredentials, nil
 }
 
 func GetKubevirtCredentials(data CredentialsData) (KubevirtCredentials, error) {
@@ -451,7 +647,7 @@ func GetKubevirtCredentials(data CredentialsData) (KubevirtCredentials, error) {
 
 	if spec.Kubeconfig != "" {
 		kubevirtCredentials.KubeConfig = spec.Kubeconfig
-	} else if kubevirtCredentials.KubeConfig, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, KubevirtKubeConfig); err != nil {
+	} else if kubevirtCredentials.KubeConfig, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, KubeVirtKubeconfig); err != nil {
 		return KubevirtCredentials{}, err
 	}
 
@@ -463,25 +659,7 @@ func GetVSphereCredentials(data CredentialsData) (VSphereCredentials, error) {
 	var username, password string
 	var err error
 
-	if spec.InfraManagementUser.Username != "" {
-		username = spec.InfraManagementUser.Username
-	} else if spec.CredentialsReference != nil && spec.CredentialsReference.Name != "" {
-		username, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, VsphereInfraManagementUserUsername)
-		if err != nil {
-			return VSphereCredentials{}, err
-		}
-	}
-
-	if spec.InfraManagementUser.Password != "" {
-		password = spec.InfraManagementUser.Password
-	} else if spec.CredentialsReference != nil && spec.CredentialsReference.Name != "" {
-		password, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, VsphereInfraManagementUserPassword)
-		if err != nil {
-			return VSphereCredentials{}, err
-		}
-	}
-
-	if username == "" && spec.Username != "" {
+	if spec.Username != "" {
 		username = spec.Username
 	} else if spec.CredentialsReference != nil && spec.CredentialsReference.Name != "" {
 		username, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, VsphereUsername)
@@ -490,12 +668,34 @@ func GetVSphereCredentials(data CredentialsData) (VSphereCredentials, error) {
 		}
 	}
 
-	if password == "" && spec.Password != "" {
+	if username == "" {
+		if spec.InfraManagementUser.Username != "" {
+			username = spec.InfraManagementUser.Username
+		} else if spec.CredentialsReference != nil && spec.CredentialsReference.Name != "" {
+			username, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, VsphereInfraManagementUserUsername)
+			if err != nil {
+				return VSphereCredentials{}, err
+			}
+		}
+	}
+
+	if spec.Password != "" {
 		password = spec.Password
 	} else if spec.CredentialsReference != nil && spec.CredentialsReference.Name != "" {
 		password, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, VspherePassword)
 		if err != nil {
 			return VSphereCredentials{}, err
+		}
+	}
+
+	if password == "" {
+		if spec.InfraManagementUser.Password != "" {
+			password = spec.InfraManagementUser.Password
+		} else if spec.CredentialsReference != nil && spec.CredentialsReference.Name != "" {
+			password, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, VsphereInfraManagementUserPassword)
+			if err != nil {
+				return VSphereCredentials{}, err
+			}
 		}
 	}
 
@@ -537,4 +737,88 @@ func GetAnexiaCredentials(data CredentialsData) (AnexiaCredentials, error) {
 	}
 
 	return anexiaCredentials, nil
+}
+
+func GetNutanixCredentials(data CredentialsData) (NutanixCredentials, error) {
+	spec := data.Cluster().Spec.Cloud.Nutanix
+	credentials := NutanixCredentials{}
+	var err error
+
+	if spec.Username != "" {
+		credentials.Username = spec.Username
+	} else if credentials.Username, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, NutanixUsername); err != nil {
+		return NutanixCredentials{}, err
+	}
+
+	if spec.Password != "" {
+		credentials.Password = spec.Password
+	} else if credentials.Password, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, NutanixPassword); err != nil {
+		return NutanixCredentials{}, err
+	}
+
+	if spec.ProxyURL != "" {
+		credentials.ProxyURL = spec.ProxyURL
+	} else {
+		credentials.ProxyURL, _ = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, NutanixProxyURL)
+	}
+
+	if spec.CSI == nil {
+		return credentials, nil
+	}
+
+	if spec.CSI.Username != "" {
+		credentials.CSIUsername = spec.CSI.Username
+	} else if credentials.CSIUsername, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, NutanixCSIUsername); err != nil {
+		return NutanixCredentials{}, err
+	}
+
+	if spec.CSI.Password != "" {
+		credentials.CSIPassword = spec.CSI.Password
+	} else if credentials.CSIPassword, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, NutanixCSIPassword); err != nil {
+		return NutanixCredentials{}, err
+	}
+
+	return credentials, nil
+}
+
+func GetVMwareCloudDirectorCredentials(data CredentialsData) (VMwareCloudDirectorCredentials, error) {
+	spec := data.Cluster().Spec.Cloud.VMwareCloudDirector
+	credentials := VMwareCloudDirectorCredentials{}
+	var err error
+
+	if spec.Organization != "" {
+		credentials.Organization = spec.Organization
+	} else if credentials.Organization, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, VMwareCloudDirectorOrganization); err != nil {
+		return VMwareCloudDirectorCredentials{}, err
+	}
+
+	if spec.VDC != "" {
+		credentials.VDC = spec.VDC
+	} else if credentials.VDC, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, VMwareCloudDirectorVDC); err != nil {
+		return VMwareCloudDirectorCredentials{}, err
+	}
+
+	if spec.APIToken != "" {
+		credentials.APIToken = spec.APIToken
+	} else {
+		credentials.APIToken, _ = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, VMwareCloudDirectorAPIToken)
+	}
+
+	if credentials.APIToken != "" {
+		return credentials, nil
+	}
+
+	if spec.Username != "" {
+		credentials.Username = spec.Username
+	} else if credentials.Username, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, VMwareCloudDirectorUsername); err != nil {
+		return VMwareCloudDirectorCredentials{}, err
+	}
+
+	if spec.Password != "" {
+		credentials.Password = spec.Password
+	} else if credentials.Password, err = data.GetGlobalSecretKeySelectorValue(spec.CredentialsReference, VMwareCloudDirectorPassword); err != nil {
+		return VMwareCloudDirectorCredentials{}, err
+	}
+
+	return credentials, nil
 }

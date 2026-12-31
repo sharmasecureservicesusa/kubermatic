@@ -19,20 +19,26 @@ package nodelocaldns
 import (
 	"fmt"
 
+	"k8c.io/kubermatic/v2/pkg/controller/user-cluster-controller-manager/resources/resources/kubesystem"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
-func DaemonSetCreator() reconciling.NamedDaemonSetCreatorGetter {
-	return func() (string, reconciling.DaemonSetCreator) {
+const (
+	version = "1.25.0"
+)
+
+func DaemonSetReconciler(imageRewriter registry.ImageRewriter) reconciling.NamedDaemonSetReconcilerFactory {
+	return func() (string, reconciling.DaemonSetReconciler) {
 		return resources.NodeLocalDNSDaemonSetName, func(ds *appsv1.DaemonSet) (*appsv1.DaemonSet, error) {
-			maxUnvailable := intstr.FromString("10%")
+			maxUnavailable := intstr.FromString("10%")
 
 			ds.Spec.UpdateStrategy.Type = appsv1.RollingUpdateDaemonSetStrategyType
 
@@ -41,7 +47,7 @@ func DaemonSetCreator() reconciling.NamedDaemonSetCreatorGetter {
 			if ds.Spec.UpdateStrategy.RollingUpdate == nil {
 				ds.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateDaemonSet{}
 			}
-			ds.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable = &maxUnvailable
+			ds.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable = &maxUnavailable
 
 			labels := resources.BaseAppLabels(resources.NodeLocalDNSDaemonSetName,
 				map[string]string{"app.kubernetes.io/name": resources.NodeLocalDNSDaemonSetName})
@@ -54,29 +60,42 @@ func DaemonSetCreator() reconciling.NamedDaemonSetCreatorGetter {
 			if ds.Spec.Selector == nil {
 				ds.Spec.Selector = &metav1.LabelSelector{MatchLabels: labels}
 			}
-			if ds.Spec.Template.ObjectMeta.Labels == nil {
-				ds.Spec.Template.ObjectMeta.Labels = labels
+			if ds.Spec.Template.Labels == nil {
+				ds.Spec.Template.Labels = labels
 			}
 
 			ds.Spec.Template.Spec.ServiceAccountName = resources.NodeLocalDNSServiceAccountName
 			ds.Spec.Template.Spec.PriorityClassName = "system-cluster-critical"
+			ds.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
+				SeccompProfile: &corev1.SeccompProfile{
+					Type: corev1.SeccompProfileTypeRuntimeDefault,
+				},
+			}
 			ds.Spec.Template.Spec.HostNetwork = true
 			ds.Spec.Template.Spec.DNSPolicy = corev1.DNSDefault
-			ds.Spec.Template.Spec.TerminationGracePeriodSeconds = pointer.Int64Ptr(0)
-
-			patchTolerations(&ds.Spec.Template.Spec)
+			ds.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To[int64](0)
+			ds.Spec.Template.Spec.Tolerations = []corev1.Toleration{
+				{
+					Effect:   corev1.TaintEffectNoSchedule,
+					Operator: corev1.TolerationOpExists,
+				},
+				{
+					Effect:   corev1.TaintEffectNoExecute,
+					Operator: corev1.TolerationOpExists,
+				},
+			}
 
 			hostPathType := corev1.HostPathFileOrCreate
 			ds.Spec.Template.Spec.Containers = []corev1.Container{
 				{
 					Name:            "node-cache",
-					ImagePullPolicy: corev1.PullAlways,
-					Image:           fmt.Sprintf("%s/k8s-dns-node-cache:1.15.7", resources.RegistryK8SGCR),
+					Image:           registry.Must(imageRewriter(fmt.Sprintf("%s/dns/k8s-dns-node-cache:%s", resources.RegistryK8S, version))),
+					ImagePullPolicy: corev1.PullIfNotPresent,
 					Args: []string{
 						"-localip",
-						"169.254.20.10",
+						kubesystem.NodeLocalDNSCacheAddress,
 						"-conf",
-						"/etc/coredns/Corefile",
+						"/etc/Corefile",
 					},
 
 					VolumeMounts: []corev1.VolumeMount{
@@ -87,6 +106,10 @@ func DaemonSetCreator() reconciling.NamedDaemonSetCreatorGetter {
 						{
 							Name:      "config-volume",
 							MountPath: "/etc/coredns",
+						},
+						{
+							Name:      "kube-dns-config",
+							MountPath: "/etc/kube-dns",
 						},
 					},
 
@@ -104,17 +127,17 @@ func DaemonSetCreator() reconciling.NamedDaemonSetCreatorGetter {
 							Protocol:      corev1.ProtocolUDP,
 						},
 						{
-							ContainerPort: 9153,
-							HostPort:      9153,
+							ContainerPort: 9253,
+							HostPort:      9253,
 							Name:          "metrics",
 							Protocol:      corev1.ProtocolTCP,
 						},
 					},
 
 					LivenessProbe: &corev1.Probe{
-						Handler: corev1.Handler{
+						ProbeHandler: corev1.ProbeHandler{
 							HTTPGet: &corev1.HTTPGetAction{
-								Host:   "169.254.20.10",
+								Host:   kubesystem.NodeLocalDNSCacheAddress,
 								Scheme: corev1.URISchemeHTTP,
 								Path:   "/health",
 								Port:   intstr.FromInt(8080),
@@ -128,7 +151,7 @@ func DaemonSetCreator() reconciling.NamedDaemonSetCreatorGetter {
 					},
 
 					SecurityContext: &corev1.SecurityContext{
-						Privileged: pointer.BoolPtr(true),
+						Privileged: ptr.To(true),
 					},
 				},
 			}
@@ -153,9 +176,20 @@ func DaemonSetCreator() reconciling.NamedDaemonSetCreatorGetter {
 							Items: []corev1.KeyToPath{
 								{
 									Key:  "Corefile",
-									Path: "Corefile",
+									Path: "Corefile.base",
 								},
 							},
+						},
+					},
+				},
+				{
+					Name: "kube-dns-config",
+					VolumeSource: corev1.VolumeSource{
+						ConfigMap: &corev1.ConfigMapVolumeSource{
+							LocalObjectReference: corev1.LocalObjectReference{
+								Name: "kube-dns",
+							},
+							Optional: ptr.To(true),
 						},
 					},
 				},
@@ -163,27 +197,5 @@ func DaemonSetCreator() reconciling.NamedDaemonSetCreatorGetter {
 
 			return ds, nil
 		}
-	}
-}
-
-// patchTolerations ensures that a toleration for the CriticalAddonsOnly taint
-// exists, but pays attention to not overwrite any potential changes the user
-// has made.
-func patchTolerations(podSpec *corev1.PodSpec) {
-	exists := false
-	defaultTolerationKey := "CriticalAddonsOnly"
-
-	for _, toleration := range podSpec.Tolerations {
-		if toleration.Key == defaultTolerationKey {
-			exists = true
-			break
-		}
-	}
-
-	if !exists {
-		podSpec.Tolerations = append(podSpec.Tolerations, corev1.Toleration{
-			Key:      defaultTolerationKey,
-			Operator: corev1.TolerationOpExists,
-		})
 	}
 }

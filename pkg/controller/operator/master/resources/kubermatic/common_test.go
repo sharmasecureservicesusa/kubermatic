@@ -19,17 +19,17 @@ package kubermatic
 import (
 	"testing"
 
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 
 	networkingv1 "k8s.io/api/networking/v1"
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// TestIngressCreatorKeepsAnnotations ensures that custom annotations
+// TestIngressReconcilerKeepsAnnotations ensures that custom annotations
 // are always kept when reconciling Ingresses.
-func TestIngressCreatorKeepsAnnotations(t *testing.T) {
-	cfg := &operatorv1alpha1.KubermaticConfiguration{}
-	creatorGetter := IngressCreator(cfg)
+func TestIngressReconcilerKeepsAnnotations(t *testing.T) {
+	cfg := &kubermaticv1.KubermaticConfiguration{}
+	creatorGetter := IngressReconciler(cfg)
 	_, creator := creatorGetter()
 
 	testcases := []struct {
@@ -43,7 +43,7 @@ func TestIngressCreatorKeepsAnnotations(t *testing.T) {
 		{
 			name: "keep existing annotations",
 			ingress: &networkingv1.Ingress{
-				ObjectMeta: v1.ObjectMeta{
+				ObjectMeta: metav1.ObjectMeta{
 					Annotations: map[string]string{
 						"test": "value",
 					},
@@ -58,7 +58,7 @@ func TestIngressCreatorKeepsAnnotations(t *testing.T) {
 
 			reconciled, err := creator(test.ingress)
 			if err != nil {
-				t.Fatalf("IngressCreator failed: %v", err)
+				t.Fatalf("IngressReconciler failed: %v", err)
 			}
 
 			for k, v := range existingRules {

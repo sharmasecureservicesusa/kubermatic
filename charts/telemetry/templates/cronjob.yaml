@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-apiVersion: batch/v1beta1
+apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: {{ .Release.Name }}-job
-  namespace:  {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace }}
 spec:
-  schedule:  {{ .Values.telemetry.schedule }}
+  schedule: {{ .Values.telemetry.schedule | quote }}
   jobTemplate:
     spec:
       template:
@@ -30,7 +30,9 @@ spec:
           initContainers:
             - name: kubernetes-agent
               image: "{{ .Values.telemetry.kubernetesAgent.image.repository }}:{{ .Values.telemetry.kubernetesAgent.image.tag | default .Chart.AppVersion }}"
-              imagePullPolicy: {{ .Values.telemetry.kubernetesAgent.image.pullPolicy }}
+              imagePullPolicy: {{ default .Values.telemetry.kubernetesAgent.image.pullPolicy "IfNotPresent" }}
+              command:
+                - kubernetes-agent
               args:
                 - "--record-dir=$(RECORD_DIR)"
               env:
@@ -43,7 +45,9 @@ spec:
                 {{- toYaml .Values.telemetry.resources | nindent 16 }}
             - name: kubermatic-agent
               image: "{{ .Values.telemetry.kubermaticAgent.image.repository }}:{{ .Values.telemetry.kubermaticAgent.image.tag | default .Chart.AppVersion }}"
-              imagePullPolicy: {{ .Values.telemetry.kubermaticAgent.image.pullPolicy }}
+              imagePullPolicy: {{ default .Values.telemetry.kubermaticAgent.image.pullPolicy "IfNotPresent" }}
+              command:
+                - kubermatic-agent
               args:
                 - "--record-dir=$(RECORD_DIR)"
               env:
@@ -57,21 +61,20 @@ spec:
           containers:
             - name: reporter
               image: "{{ .Values.telemetry.reporter.image.repository }}:{{ .Values.telemetry.reporter.image.tag | default .Chart.AppVersion }}"
-              imagePullPolicy: {{ .Values.telemetry.reporter.image.pullPolicy }}
+              imagePullPolicy: {{ default .Values.telemetry.reporter.image.pullPolicy "IfNotPresent" }}
+              command:
+                - reporter
               args:
-                - "http"
-                - "--client-uuid=$(CLIENT_UUID)"
-                - "--url=$(URL)"
-                - "--record-dir=$(RECORD_DIR)"
+                {{- toYaml .Values.telemetry.reporterArgs | nindent 16 }}
               env:
                 - name: RECORD_DIR
                   value: "/records"
                 - name: URL
-                  value: "https://telemetry.k8c.io/api/v1"
+                  value: {{ .Values.telemetry.targetURL | quote }}
                 - name: CLIENT_UUID
                   valueFrom:
                     secretKeyRef:
-                      name: {{ .Release.Name }}-client-uuid
+                      name: {{ .Values.telemetry.existingSecret | default (printf "%s-client-uuid" .Release.Name) }}
                       key: uuid
               volumeMounts:
                 - mountPath: "/records"

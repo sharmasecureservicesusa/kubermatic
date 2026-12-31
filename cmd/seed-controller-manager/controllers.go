@@ -17,58 +17,79 @@ limitations under the License.
 package main
 
 import (
-	"bytes"
 	"fmt"
-	"io/ioutil"
-	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
+	addonutil "k8c.io/kubermatic/v2/pkg/addon"
 	"k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/addon"
 	"k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/addoninstaller"
-	backupcontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/backup"
+	applicationsecretclustercontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/application-secret-cluster-controller"
+	auditloggingenforcement "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/audit-logging-enforcement-controller"
+	autoupdatecontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/auto-update-controller"
 	cloudcontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/cloud"
+	clustercredentialscontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/cluster-credentials-controller"
+	clusterphasecontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/cluster-phase-controller"
+	clusterstuckcontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/cluster-stuck-controller"
 	clustertemplatecontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/cluster-template-controller"
+	cniapplicationinstallationcontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/cni-application-installation-controller"
 	seedconstraintsynchronizer "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/constraint-controller"
 	constrainttemplatecontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/constraint-template-controller"
+	defaultapplicationcontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/default-application-controller"
+	encryptionatrestcontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/encryption-at-rest-controller"
 	etcdbackupcontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/etcdbackup"
 	etcdrestorecontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/etcdrestore"
-	"k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/initialmachinedeployment"
+	eventratelimitenforcement "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/event-rate-limit-enforcement-controller"
+	initialapplicationinstallationcontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/initial-application-installation-controller"
+	initialmachinedeployment "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/initial-machinedeployment-controller"
+	"k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/ipam"
 	kubernetescontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/mla"
 	"k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/monitoring"
+	operatingsystemprofilesynchronizer "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/operating-system-profile-synchronizer"
+	presetcontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/preset-controller"
+	projectcontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/project"
 	"k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/pvwatcher"
-	"k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/rancher"
 	"k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/seedresourcesuptodatecondition"
-	updatecontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/update"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	updatecontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/update-controller"
 	"k8c.io/kubermatic/v2/pkg/features"
-	"k8c.io/kubermatic/v2/pkg/version"
-
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/util/yaml"
-	utilpointer "k8s.io/utils/pointer"
 )
 
 // AllControllers stores the list of all controllers that we want to run,
 // each entry holds the name of the controller and the corresponding
-// start function that will essentially run the controller
+// start function that will essentially run the controller.
 var AllControllers = map[string]controllerCreator{
-	kubernetescontroller.ControllerName:           createKubernetesController,
-	updatecontroller.ControllerName:               createUpdateController,
-	addon.ControllerName:                          createAddonController,
-	addoninstaller.ControllerName:                 createAddonInstallerController,
-	etcdbackupcontroller.ControllerName:           createEtcdBackupController,
-	backupcontroller.ControllerName:               createBackupController,
-	etcdrestorecontroller.ControllerName:          createEtcdRestoreController,
-	monitoring.ControllerName:                     createMonitoringController,
-	cloudcontroller.ControllerName:                createCloudController,
-	seedresourcesuptodatecondition.ControllerName: createSeedConditionUpToDateController,
-	rancher.ControllerName:                        createRancherController,
-	pvwatcher.ControllerName:                      createPvWatcherController,
-	seedconstraintsynchronizer.ControllerName:     createConstraintController,
-	constrainttemplatecontroller.ControllerName:   createConstraintTemplateController,
-	initialmachinedeployment.ControllerName:       createInitialMachineDeploymentController,
-	mla.ControllerName:                            createMLAController,
-	clustertemplatecontroller.ControllerName:      createClusterTemplateController,
+	kubernetescontroller.ControllerName:                     createKubernetesController,
+	autoupdatecontroller.ControllerName:                     createAutoUpdateController,
+	updatecontroller.ControllerName:                         createUpdateController,
+	addon.ControllerName:                                    createAddonController,
+	addoninstaller.ControllerName:                           createAddonInstallerController,
+	etcdbackupcontroller.ControllerName:                     createEtcdBackupController,
+	etcdrestorecontroller.ControllerName:                    createEtcdRestoreController,
+	monitoring.ControllerName:                               createMonitoringController,
+	cloudcontroller.ControllerName:                          createCloudController,
+	seedresourcesuptodatecondition.ControllerName:           createSeedConditionUpToDateController,
+	pvwatcher.ControllerName:                                createPvWatcherController,
+	seedconstraintsynchronizer.ControllerName:               createConstraintController,
+	constrainttemplatecontroller.ControllerName:             createConstraintTemplateController,
+	initialmachinedeployment.ControllerName:                 createInitialMachineDeploymentController,
+	initialapplicationinstallationcontroller.ControllerName: createInitialApplicationInstallationController,
+	cniapplicationinstallationcontroller.ControllerName:     createCNIApplicationInstallationController,
+	mla.ControllerName:                                      createMLAController,
+	mla.UserClusterMonitoringControllerName:                 createUserClusterMonitoringController,
+	clustertemplatecontroller.ControllerName:                createClusterTemplateController,
+	projectcontroller.ControllerName:                        createProjectController,
+	clusterphasecontroller.ControllerName:                   createClusterPhaseController,
+	presetcontroller.ControllerName:                         createPresetController,
+	encryptionatrestcontroller.ControllerName:               createEncryptionAtRestController,
+	ipam.ControllerName:                                     createIPAMController,
+	clusterstuckcontroller.ControllerName:                   createClusterStuckController,
+	operatingsystemprofilesynchronizer.ControllerName:       createOperatingSystemProfileController,
+	defaultapplicationcontroller.ControllerName:             createDefaultApplicationController,
+	clustercredentialscontroller.ControllerName:             createClusterCredentialsController,
+	applicationsecretclustercontroller.ControllerName:       createApplicationSecretClusterController,
+	auditloggingenforcement.ControllerName:                  createAuditLoggingEnforcementController,
+	eventratelimitenforcement.ControllerName:                createEventRateLimitEnforcementController,
 }
 
 type controllerCreator func(*controllerContext) error
@@ -76,8 +97,13 @@ type controllerCreator func(*controllerContext) error
 func createAllControllers(ctrlCtx *controllerContext) error {
 	for name, create := range AllControllers {
 		if err := create(ctrlCtx); err != nil {
-			return fmt.Errorf("failed to create %q controller: %v", name, err)
+			return fmt.Errorf("failed to create %q controller: %w", name, err)
 		}
+	}
+
+	// init CE/EE-only controllers
+	if err := setupControllers(ctrlCtx); err != nil {
+		return err
 	}
 	return nil
 }
@@ -93,66 +119,9 @@ func createSeedConditionUpToDateController(ctrlCtx *controllerContext) error {
 	)
 }
 
-func defaultComponentSettings(runOptions controllerRunOptions, seed *kubermaticv1.Seed) (kubermaticv1.ComponentSettings, error) {
-	// Copy default settings.
-	settings := seed.Spec.DefaultComponentSettings
-
-	if replicas := runOptions.apiServerDefaultReplicas; replicas != 0 {
-		if settings.Apiserver.Replicas != nil && replicas != int(*settings.Apiserver.Replicas) {
-			return settings, fmt.Errorf(
-				"conflicting settings, cli option api-server-default-replicas (%v) and field Seed.spec.defaultComponentSettings.apiserver.replicas (%v) do not match",
-				replicas,
-				*settings.Apiserver.Replicas,
-			)
-		}
-
-		settings.Apiserver.Replicas = utilpointer.Int32Ptr(int32(replicas))
-	}
-
-	if reconcilingDisabled := runOptions.apiServerEndpointReconcilingDisabled; reconcilingDisabled {
-		settings.Apiserver.EndpointReconcilingDisabled = &reconcilingDisabled
-	}
-
-	if nodePortRange := runOptions.nodePortRange; nodePortRange != "" {
-		if settings.Apiserver.NodePortRange != "" && settings.Apiserver.NodePortRange != nodePortRange {
-			return settings, fmt.Errorf(
-				"conflicting settings, cli option nodeport-range (%v) and field Seed.spec.defaultComponentSettings.apiserver.nodePortRange (%v) do not match",
-				nodePortRange,
-				settings.Apiserver.NodePortRange,
-			)
-		}
-
-		settings.Apiserver.NodePortRange = nodePortRange
-	}
-
-	if replicas := runOptions.controllerManagerDefaultReplicas; replicas != 0 {
-		if settings.ControllerManager.Replicas != nil && replicas != int(*settings.ControllerManager.Replicas) {
-			return settings, fmt.Errorf(
-				"conflicting settings, cli option controller-manager-default-replicas (%v) and field Seed.spec.defaultComponentSettings.controllerManager.replicas (%v) do not match",
-				replicas,
-				*settings.ControllerManager.Replicas,
-			)
-		}
-
-		settings.ControllerManager.Replicas = utilpointer.Int32Ptr(int32(replicas))
-	}
-
-	if replicas := runOptions.schedulerDefaultReplicas; replicas != 0 {
-		if settings.Scheduler.Replicas != nil && replicas != int(*settings.Scheduler.Replicas) {
-			return settings, fmt.Errorf(
-				"conflicting settings, cli option schedular-default-replicas (%v) and field Seed.spec.defaultComponentSettings.schedular.replicas (%v) do not match",
-				replicas,
-				*settings.Scheduler.Replicas,
-			)
-		}
-
-		settings.Scheduler.Replicas = utilpointer.Int32Ptr(int32(replicas))
-	}
-
-	return settings, nil
-}
-
 func createCloudController(ctrlCtx *controllerContext) error {
+	cloudcontroller.MustRegisterMetrics(prometheus.DefaultRegisterer)
+
 	if err := cloudcontroller.Add(
 		ctrlCtx.mgr,
 		ctrlCtx.log,
@@ -162,17 +131,12 @@ func createCloudController(ctrlCtx *controllerContext) error {
 		ctrlCtx.versions,
 		ctrlCtx.runOptions.caBundle.CertPool(),
 	); err != nil {
-		return fmt.Errorf("failed to add cloud controller to mgr: %v", err)
+		return fmt.Errorf("failed to add cloud controller to mgr: %w", err)
 	}
 	return nil
 }
 
 func createKubernetesController(ctrlCtx *controllerContext) error {
-	backupInterval, err := time.ParseDuration(ctrlCtx.runOptions.backupInterval)
-	if err != nil {
-		return fmt.Errorf("failed to parse %s as duration: %v", ctrlCtx.runOptions.backupInterval, err)
-	}
-
 	return kubernetescontroller.Add(
 		ctrlCtx.mgr,
 		ctrlCtx.log,
@@ -180,21 +144,16 @@ func createKubernetesController(ctrlCtx *controllerContext) error {
 		ctrlCtx.runOptions.workerName,
 		ctrlCtx.runOptions.externalURL,
 		ctrlCtx.seedGetter,
+		ctrlCtx.configGetter,
 		ctrlCtx.clientProvider,
 		ctrlCtx.runOptions.overwriteRegistry,
-		ctrlCtx.runOptions.nodePortRange,
 		ctrlCtx.runOptions.nodeAccessNetwork,
 		ctrlCtx.runOptions.etcdDiskSize,
-		ctrlCtx.runOptions.monitoringScrapeAnnotationPrefix,
-		ctrlCtx.runOptions.inClusterPrometheusRulesFile,
-		ctrlCtx.runOptions.inClusterPrometheusDisableDefaultRules,
-		ctrlCtx.runOptions.inClusterPrometheusDisableDefaultScrapingConfigs,
-		ctrlCtx.runOptions.inClusterPrometheusScrapingConfigsFile,
 		userClusterMLAEnabled(ctrlCtx),
 		ctrlCtx.dockerPullConfigJSON,
 		ctrlCtx.runOptions.concurrentClusterUpdate,
-		ctrlCtx.runOptions.enableEtcdBackupRestoreController,
-		backupInterval,
+		ctrlCtx.runOptions.backupInterval,
+		ctrlCtx.runOptions.backupCount,
 		ctrlCtx.runOptions.oidcIssuerURL,
 		ctrlCtx.runOptions.oidcIssuerClientID,
 		ctrlCtx.runOptions.kubermaticImage,
@@ -205,97 +164,50 @@ func createKubernetesController(ctrlCtx *controllerContext) error {
 		ctrlCtx.runOptions.tunnelingAgentIP.String(),
 		ctrlCtx.runOptions.caBundle,
 		kubernetescontroller.Features{
-			VPA:                          ctrlCtx.runOptions.featureGates.Enabled(features.VerticalPodAutoscaler),
-			EtcdDataCorruptionChecks:     ctrlCtx.runOptions.featureGates.Enabled(features.EtcdDataCorruptionChecks),
-			KubernetesOIDCAuthentication: ctrlCtx.runOptions.featureGates.Enabled(features.OpenIDAuthPlugin),
-			EtcdLauncher:                 ctrlCtx.runOptions.featureGates.Enabled(features.EtcdLauncher),
-			Konnectivity:                 ctrlCtx.runOptions.featureGates.Enabled(features.KonnectivityService),
+			VPA:                           ctrlCtx.runOptions.featureGates.Enabled(features.VerticalPodAutoscaler),
+			EtcdDataCorruptionChecks:      ctrlCtx.runOptions.featureGates.Enabled(features.EtcdDataCorruptionChecks),
+			KubernetesOIDCAuthentication:  ctrlCtx.runOptions.featureGates.Enabled(features.OpenIDAuthPlugin),
+			EtcdLauncher:                  ctrlCtx.runOptions.featureGates.Enabled(features.EtcdLauncher),
+			DynamicResourceAllocation:     ctrlCtx.runOptions.featureGates.Enabled(features.DynamicResourceAllocation),
+			KubeVirtAcceleratorAccounting: acceleratorAccountingSupported(),
 		},
 		ctrlCtx.versions,
 	)
 }
 
+func createProjectController(ctrlCtx *controllerContext) error {
+	return projectcontroller.Add(
+		ctrlCtx.mgr,
+		ctrlCtx.log,
+		ctrlCtx.runOptions.workerCount,
+	)
+}
+
 func createEtcdBackupController(ctrlCtx *controllerContext) error {
-	if !ctrlCtx.runOptions.enableEtcdBackupRestoreController {
-		return nil
-	}
-	storeContainer, err := getContainerFromFile(ctrlCtx.runOptions.backupContainerFile)
-	if err != nil {
-		return err
-	}
-	var deleteContainer *corev1.Container
-	if ctrlCtx.runOptions.backupDeleteContainerFile != "" {
-		deleteContainer, err = getContainerFromFile(ctrlCtx.runOptions.backupDeleteContainerFile)
-		if err != nil {
-			return err
-		}
-	}
-	var cleanupContainer *corev1.Container
-	if ctrlCtx.runOptions.cleanupContainerFile != "" {
-		cleanupContainer, err = getContainerFromFile(ctrlCtx.runOptions.cleanupContainerFile)
-		if err != nil {
-			return err
-		}
-	}
 	return etcdbackupcontroller.Add(
 		ctrlCtx.mgr,
 		ctrlCtx.log,
 		ctrlCtx.runOptions.workerCount,
 		ctrlCtx.runOptions.workerName,
-		storeContainer,
-		deleteContainer,
-		cleanupContainer,
-		ctrlCtx.runOptions.backupContainerImage,
-		ctrlCtx.versions,
-		ctrlCtx.runOptions.caBundle,
-	)
-}
 
-func createBackupController(ctrlCtx *controllerContext) error {
-	storeContainer, err := getContainerFromFile(ctrlCtx.runOptions.backupContainerFile)
-	if err != nil {
-		return err
-	}
-	var cleanupContainer *corev1.Container
-	if !ctrlCtx.runOptions.enableEtcdBackupRestoreController {
-		cleanupContainer, err = getContainerFromFile(ctrlCtx.runOptions.cleanupContainerFile)
-	} else {
-		// new backup controller is enabled, this one will only be run to delete any existing backup cronjob.
-		// cleanupContainer not needed, just pass an empty dummy
-		cleanupContainer = &corev1.Container{}
-	}
-	if err != nil {
-		return err
-	}
-	backupInterval, err := time.ParseDuration(ctrlCtx.runOptions.backupInterval)
-	if err != nil {
-		return fmt.Errorf("failed to parse %s as duration: %v", ctrlCtx.runOptions.backupInterval, err)
-	}
-	return backupcontroller.Add(
-		ctrlCtx.log,
-		ctrlCtx.mgr,
-		ctrlCtx.runOptions.workerCount,
-		ctrlCtx.runOptions.workerName,
-		*storeContainer,
-		*cleanupContainer,
-		backupInterval,
-		ctrlCtx.runOptions.backupContainerImage,
 		ctrlCtx.versions,
-		ctrlCtx.runOptions.enableEtcdBackupRestoreController,
 		ctrlCtx.runOptions.caBundle,
+		ctrlCtx.seedGetter,
+		ctrlCtx.configGetter,
+
+		ctrlCtx.runOptions.etcdLauncherImage,
+		ctrlCtx.runOptions.overwriteRegistry,
 	)
 }
 
 func createEtcdRestoreController(ctrlCtx *controllerContext) error {
-	if !ctrlCtx.runOptions.enableEtcdBackupRestoreController {
-		return nil
-	}
 	return etcdrestorecontroller.Add(
 		ctrlCtx.mgr,
 		ctrlCtx.log,
 		ctrlCtx.runOptions.workerCount,
 		ctrlCtx.runOptions.workerName,
 		ctrlCtx.versions,
+		ctrlCtx.seedGetter,
 	)
 }
 
@@ -307,14 +219,9 @@ func createMonitoringController(ctrlCtx *controllerContext) error {
 		ctrlCtx.runOptions.workerName,
 		ctrlCtx.clientProvider,
 		ctrlCtx.seedGetter,
+		ctrlCtx.configGetter,
 		ctrlCtx.runOptions.overwriteRegistry,
-		ctrlCtx.runOptions.nodePortRange,
 		ctrlCtx.runOptions.nodeAccessNetwork,
-		ctrlCtx.runOptions.monitoringScrapeAnnotationPrefix,
-		ctrlCtx.runOptions.inClusterPrometheusRulesFile,
-		ctrlCtx.runOptions.inClusterPrometheusDisableDefaultRules,
-		ctrlCtx.runOptions.inClusterPrometheusDisableDefaultScrapingConfigs,
-		ctrlCtx.runOptions.inClusterPrometheusScrapingConfigsFile,
 		ctrlCtx.dockerPullConfigJSON,
 		ctrlCtx.runOptions.concurrentClusterUpdate,
 		monitoring.Features{
@@ -324,48 +231,44 @@ func createMonitoringController(ctrlCtx *controllerContext) error {
 	)
 }
 
-func getContainerFromFile(path string) (*corev1.Container, error) {
-	fileContents, err := ioutil.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	container := &corev1.Container{}
-	manifestReader := bytes.NewReader(fileContents)
-	manifestDecoder := yaml.NewYAMLToJSONDecoder(manifestReader)
-	if err := manifestDecoder.Decode(container); err != nil {
-		return nil, err
-	}
-
-	// Just because its a valid corev1.Container does not mean
-	// the APIServer will accept it, thus we do some additional
-	// checks
-	if container.Name == "" {
-		return nil, fmt.Errorf("container must have a name")
-	}
-	if container.Image == "" {
-		return nil, fmt.Errorf("container must have an image")
-	}
-	return container, nil
-}
-
-func createUpdateController(ctrlCtx *controllerContext) error {
-	updateManager, err := version.NewFromFiles(ctrlCtx.runOptions.versionsFile, ctrlCtx.runOptions.updatesFile, ctrlCtx.runOptions.providerIncompatibilitiesFile)
-	if err != nil {
-		return fmt.Errorf("failed to create update manager: %v", err)
-	}
-
-	return updatecontroller.Add(
+func createAutoUpdateController(ctrlCtx *controllerContext) error {
+	return autoupdatecontroller.Add(
 		ctrlCtx.mgr,
 		ctrlCtx.runOptions.workerCount,
 		ctrlCtx.runOptions.workerName,
-		updateManager,
+		ctrlCtx.configGetter,
 		ctrlCtx.clientProvider,
 		ctrlCtx.log,
 		ctrlCtx.versions,
 	)
 }
 
+func createUpdateController(ctrlCtx *controllerContext) error {
+	return updatecontroller.Add(
+		ctrlCtx.mgr,
+		ctrlCtx.runOptions.workerCount,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.configGetter,
+		ctrlCtx.log,
+		ctrlCtx.versions,
+	)
+}
+
+func createClusterPhaseController(ctrlCtx *controllerContext) error {
+	return clusterphasecontroller.Add(
+		ctrlCtx.mgr,
+		ctrlCtx.runOptions.workerCount,
+		ctrlCtx.log,
+		ctrlCtx.versions,
+	)
+}
+
 func createAddonController(ctrlCtx *controllerContext) error {
+	allAddons, err := addonutil.LoadAddonsFromDirectory(ctrlCtx.runOptions.addonsPath)
+	if err != nil {
+		return fmt.Errorf("failed to load addons: %w", err)
+	}
+
 	return addon.Add(
 		ctrlCtx.mgr,
 		ctrlCtx.log,
@@ -377,10 +280,10 @@ func createAddonController(ctrlCtx *controllerContext) error {
 				"NodeAccessNetwork": ctrlCtx.runOptions.nodeAccessNetwork,
 			},
 		},
-		ctrlCtx.runOptions.kubernetesAddonsPath,
 		ctrlCtx.runOptions.overwriteRegistry,
 		ctrlCtx.clientProvider,
 		ctrlCtx.versions,
+		allAddons,
 	)
 }
 
@@ -390,17 +293,35 @@ func createAddonInstallerController(ctrlCtx *controllerContext) error {
 		ctrlCtx.mgr,
 		ctrlCtx.runOptions.workerCount,
 		ctrlCtx.runOptions.workerName,
-		ctrlCtx.runOptions.kubernetesAddons,
+		ctrlCtx.configGetter,
 		ctrlCtx.versions,
 	)
 }
 
-func createRancherController(ctrlCtx *controllerContext) error {
-	return rancher.Add(
+func createInitialApplicationInstallationController(ctrlCtx *controllerContext) error {
+	return initialapplicationinstallationcontroller.Add(
+		ctrlCtx.ctx,
 		ctrlCtx.mgr,
-		ctrlCtx.log,
+		ctrlCtx.runOptions.workerCount,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.seedGetter,
 		ctrlCtx.clientProvider,
+		ctrlCtx.log,
 		ctrlCtx.versions,
+	)
+}
+
+func createCNIApplicationInstallationController(ctrlCtx *controllerContext) error {
+	return cniapplicationinstallationcontroller.Add(
+		ctrlCtx.ctx,
+		ctrlCtx.mgr,
+		ctrlCtx.runOptions.workerCount,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.runOptions.systemAppEnforceInterval,
+		ctrlCtx.clientProvider,
+		ctrlCtx.log,
+		ctrlCtx.versions,
+		ctrlCtx.runOptions.overwriteRegistry,
 	)
 }
 
@@ -415,7 +336,6 @@ func createPvWatcherController(ctrlCtx *controllerContext) error {
 
 func createConstraintTemplateController(ctrlCtx *controllerContext) error {
 	return constrainttemplatecontroller.Add(
-		ctrlCtx.ctx,
 		ctrlCtx.mgr,
 		ctrlCtx.clientProvider,
 		ctrlCtx.log,
@@ -442,7 +362,6 @@ func createMLAController(ctrlCtx *controllerContext) error {
 		return nil
 	}
 	return mla.Add(
-		ctrlCtx.ctx,
 		ctrlCtx.mgr,
 		ctrlCtx.log,
 		ctrlCtx.runOptions.workerCount,
@@ -460,13 +379,26 @@ func createMLAController(ctrlCtx *controllerContext) error {
 	)
 }
 
+func createUserClusterMonitoringController(ctrlCtx *controllerContext) error {
+	if !userClusterMLAEnabled(ctrlCtx) {
+		return nil
+	}
+	return mla.AddUserClusterMonitoring(
+		ctrlCtx.mgr,
+		ctrlCtx.log,
+		ctrlCtx.runOptions.workerCount,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.versions,
+		ctrlCtx.clientProvider,
+	)
+}
+
 func userClusterMLAEnabled(ctrlCtx *controllerContext) bool {
 	return ctrlCtx.runOptions.featureGates.Enabled(features.UserClusterMLA) && ctrlCtx.runOptions.enableUserClusterMLA
 }
 
 func createConstraintController(ctrlCtx *controllerContext) error {
 	return seedconstraintsynchronizer.Add(
-		ctrlCtx.ctx,
 		ctrlCtx.mgr,
 		ctrlCtx.log,
 		ctrlCtx.runOptions.workerName,
@@ -481,6 +413,119 @@ func createClusterTemplateController(ctrlCtx *controllerContext) error {
 		ctrlCtx.log,
 		ctrlCtx.runOptions.workerName,
 		ctrlCtx.runOptions.namespace,
+		ctrlCtx.runOptions.workerCount,
+	)
+}
+
+func createPresetController(ctrlCtx *controllerContext) error {
+	return presetcontroller.Add(
+		ctrlCtx.mgr,
+		ctrlCtx.log,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.runOptions.workerCount,
+	)
+}
+
+func createEncryptionAtRestController(ctrlCtx *controllerContext) error {
+	return encryptionatrestcontroller.Add(
+		ctrlCtx.mgr,
+		ctrlCtx.log,
+		ctrlCtx.runOptions.workerCount,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.clientProvider,
+		ctrlCtx.seedGetter,
+		ctrlCtx.configGetter,
+		ctrlCtx.versions,
+		ctrlCtx.runOptions.overwriteRegistry,
+	)
+}
+
+func createIPAMController(ctrlCtx *controllerContext) error {
+	return ipam.Add(
+		ctrlCtx.mgr,
+		ctrlCtx.log,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.configGetter,
+		ctrlCtx.versions,
+	)
+}
+
+func createClusterStuckController(ctrlCtx *controllerContext) error {
+	if !ctrlCtx.runOptions.featureGates.Enabled(features.DevelopmentEnvironment) {
+		return nil
+	}
+
+	return clusterstuckcontroller.Add(
+		ctrlCtx.mgr,
+		ctrlCtx.runOptions.workerCount,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.log,
+	)
+}
+
+func createOperatingSystemProfileController(ctrlCtx *controllerContext) error {
+	return operatingsystemprofilesynchronizer.Add(
+		ctrlCtx.mgr,
+		ctrlCtx.clientProvider,
+		ctrlCtx.log,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.runOptions.namespace,
+		ctrlCtx.runOptions.workerCount,
+	)
+}
+
+func createDefaultApplicationController(ctrlCtx *controllerContext) error {
+	return defaultapplicationcontroller.Add(
+		ctrlCtx.ctx,
+		ctrlCtx.mgr,
+		ctrlCtx.runOptions.workerCount,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.seedGetter,
+		ctrlCtx.configGetter,
+		ctrlCtx.clientProvider,
+		ctrlCtx.log,
+		ctrlCtx.versions,
+	)
+}
+
+func createClusterCredentialsController(ctrlCtx *controllerContext) error {
+	return clustercredentialscontroller.Add(
+		ctrlCtx.mgr,
+		ctrlCtx.runOptions.workerCount,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.log,
+		ctrlCtx.versions,
+		ctrlCtx.runOptions.namespace,
+	)
+}
+
+func createApplicationSecretClusterController(ctrlCtx *controllerContext) error {
+	return applicationsecretclustercontroller.Add(
+		ctrlCtx.ctx,
+		ctrlCtx.mgr,
+		ctrlCtx.log,
+		ctrlCtx.runOptions.workerCount,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.runOptions.namespace,
+	)
+}
+
+func createAuditLoggingEnforcementController(ctrlCtx *controllerContext) error {
+	return auditloggingenforcement.Add(
+		ctrlCtx.mgr,
+		ctrlCtx.log,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.seedGetter,
+		ctrlCtx.runOptions.workerCount,
+	)
+}
+
+func createEventRateLimitEnforcementController(ctrlCtx *controllerContext) error {
+	return eventratelimitenforcement.Add(
+		ctrlCtx.mgr,
+		ctrlCtx.log,
+		ctrlCtx.runOptions.workerName,
+		ctrlCtx.configGetter,
 		ctrlCtx.runOptions.workerCount,
 	)
 }

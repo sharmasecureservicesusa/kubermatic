@@ -36,11 +36,11 @@ export GITHUB_AUTH="Authorization: token $GITHUB_TOKEN"
 
 # this stops execution when GIT_TAG is not overridden and
 # we are not on a tagged revision
-export GIT_TAG="${GIT_TAG:-$(git describe --tags --exact-match)}"
+export GIT_TAG="${GIT_TAG:-$(git describe --tags --exact-match --match='v*')}"
 export GIT_BRANCH="${GIT_BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
 export GIT_HEAD="${GIT_HEAD:-$(git rev-parse HEAD)}"
 export GIT_REPO="${GIT_REPO:-kubermatic/kubermatic}"
-export RELEASE_PLATFORMS="${RELEASE_PLATFORMS:-linux-amd64 darwin-amd64 windows-amd64}"
+export RELEASE_PLATFORMS="${RELEASE_PLATFORMS:-linux-amd64 darwin-amd64 darwin-arm64 windows-amd64}"
 
 # By default, this script is used to released tagged revisions,
 # for which a matching tag must exist in the dashboard repository.
@@ -88,12 +88,18 @@ function create_release {
 }
 
 # upload an archive from a file
-function upload_archive {
+function upload_asset {
   local file="$1"
+  local contentType="application/gzip"
+  if [[ "$file" == *.zip ]]; then
+    contentType="application/zip"
+  elif [[ "$file" == *.json ]]; then
+    contentType="application/json"
+  fi
   res=$(github_cli \
     "https://uploads.github.com/repos/$GIT_REPO/releases/$releaseID/assets?name=$(basename "$file")" \
     --header 'Accept: application/json' \
-    --header 'Content-Type: application/gzip' \
+    --header "Content-Type: $contentType" \
     --silent --data-binary "@$file")
 
   if echo "$res" | jq --exit-status '.' > /dev/null; then
@@ -142,16 +148,19 @@ function build_installer() {
   fi
 }
 
-function build_tools() {
-  make clean image-loader
-  if [ "$GOOS" == "windows" ]; then
-    mv _build/image-loader _build/image-loader.exe
-  fi
+function generate_sbom() {
+  local target="$1"
+  local outFile="$2"
+
+  echodate "Generating SBOM for $target..."
+  syft "$target" -o "spdx-json=$outFile"
 }
 
 function ship_archive() {
   local archive="$1"
   local buildTarget="$2"
+  shift 2
+  local sboms=("$@")
 
   if [ "$GOOS" == "windows" ]; then
     echodate "Converting $archive to Zip..."
@@ -159,9 +168,15 @@ function ship_archive() {
   fi
 
   if ! $DRY_RUN; then
-    echodate "Upload $buildTarget archive..."
-    upload_archive "$archive"
+    echodate "Uploading $buildTarget archive..."
+    upload_asset "$archive"
     rm -- "$archive"
+
+    for sbom in "${sboms[@]}"; do
+      echodate "Uploading $(basename "$sbom")..."
+      upload_asset "$sbom"
+      rm -- "$sbom"
+    done
   fi
 }
 
@@ -177,7 +192,8 @@ if [[ "$RELEASE_NAME" =~ "-" ]]; then
 fi
 
 # create a nice-sounding release name
-name=$(echo "$RELEASE_NAME" | sed --regexp-extended 's/-beta\.([0-9]+)/ (Beta \1)/')
+name=$(echo "$RELEASE_NAME" | sed --regexp-extended 's/-alpha\.([0-9]+)/ (Alpha \1)/')
+name=$(echo "$name" | sed --regexp-extended 's/-beta\.([0-9]+)/ (Beta \1)/')
 name=$(echo "$name" | sed --regexp-extended 's/-rc\.([0-9]+)/ (Release Candidate \1)/')
 
 echodate "Release name : $name"
@@ -213,11 +229,31 @@ if ! $DRY_RUN; then
   releaseID=$(echo "$releasedata" | jq -r '.id')
 fi
 
-# prepare source for archiving
-sed --in-place "s/__KUBERMATIC_TAG__/$GIT_TAG/g" charts/*/*.yaml
-sed --in-place "s/__DASHBOARD_TAG__/$DASHBOARD_GIT_TAG/g" charts/*/*.yaml
+# prepare source for archiving (prepend "9.9.9" if GIT_TAG is only
+# a hash, because Helm requires a semver version)
+CHART_TAG="$GIT_TAG"
+if [[ "$CHART_TAG" != v* ]]; then
+  CHART_TAG="9.9.9-$CHART_TAG"
+fi
+
+set_helm_charts_version "$CHART_TAG" "$GIT_TAG"
 
 mkdir -p _dist
+
+helmChartSbom="_dist/kubermatic-helmchart-$RELEASE_NAME.sbom.spdx.json"
+./hack/generate-helmchart-sbom.sh "$RELEASE_NAME" _dist
+
+if ! $DRY_RUN; then
+  echodate "Uploading helm charts SBOM..."
+  upload_asset "$helmChartSbom"
+  rm -- "$helmChartSbom"
+fi
+
+# CRDs since KKP 2.21 are not directly put into the charts/ directory
+# anymore, but into pkg/ so they can be embedded. In our Github archives
+# we still want and need them to be part of the operator chart.
+copy_crds_to_chart
+set_crds_version_annotation "$GIT_TAG"
 
 for buildTarget in $RELEASE_PLATFORMS; do
   rm -rf _build
@@ -228,90 +264,102 @@ for buildTarget in $RELEASE_PLATFORMS; do
   echodate "Compiling CE installer ($buildTarget)..."
   KUBERMATIC_EDITION=ce build_installer
 
+  installerBinary="_build/kubermatic-installer"
+  if [ "$GOOS" == "windows" ]; then
+    installerBinary="_build/kubermatic-installer.exe"
+  fi
+  binarySbom="_dist/kubermatic-installer-ce-$RELEASE_NAME-$buildTarget.sbom.spdx.json"
+  generate_sbom "$installerBinary" "$binarySbom"
+
   echodate "Creating CE archive..."
 
   # switch Docker repository used by the operator to the CE repository
-  yq write --inplace charts/kubermatic-operator/values.yaml 'kubermaticOperator.image.repository' 'quay.io/kubermatic/kubermatic'
+  yq --inplace '.kubermaticOperator.image.repository = "quay.io/kubermatic/kubermatic"' charts/kubermatic-operator/values.yaml
 
   archive="_dist/kubermatic-ce-$RELEASE_NAME-$buildTarget.tar.gz"
   # GNU tar is required
   tar czf "$archive" \
     --transform='flags=r;s|_build/||' \
     --transform='flags=r;s|charts/values.example.ce.yaml|examples/values.example.yaml|' \
+    --transform='flags=r;s|charts/values.example.mla.yaml|examples/values.example.mla.yaml|' \
     --transform='flags=r;s|charts/kubermatic.example.ce.yaml|examples/kubermatic.example.yaml|' \
     --transform='flags=r;s|charts/seed.example.yaml|examples/seed.example.yaml|' \
+    --exclude='*/test' \
     _build/kubermatic-installer* \
     charts/backup \
     charts/cert-manager \
+    charts/dex \
+    charts/gitops \
     charts/iap \
     charts/kubermatic-operator \
+    charts/local-kubevirt \
     charts/logging \
     charts/minio \
+    charts/mla \
     charts/monitoring \
     charts/nginx-ingress-controller \
-    charts/oauth \
     charts/s3-exporter \
     charts/telemetry \
+    charts/envoy-gateway-controller \
     charts/values.example.ce.yaml \
+    charts/values.example.mla.yaml \
     charts/kubermatic.example.ce.yaml \
     charts/seed.example.yaml \
     LICENSE \
     CHANGELOG.md
 
-  ship_archive "$archive" "$buildTarget"
+  ship_archive "$archive" "$buildTarget" "$binarySbom"
 
   echodate "Compiling EE installer ($buildTarget)..."
   KUBERMATIC_EDITION=ee build_installer
 
+  installerBinary="_build/kubermatic-installer"
+  if [ "$GOOS" == "windows" ]; then
+    installerBinary="_build/kubermatic-installer.exe"
+  fi
+  binarySbom="_dist/kubermatic-installer-ee-$RELEASE_NAME-$buildTarget.sbom.spdx.json"
+  generate_sbom "$installerBinary" "$binarySbom"
+
   echodate "Creating EE archive..."
 
   # switch Docker repository used by the operator to the EE repository
-  yq write --inplace charts/kubermatic-operator/values.yaml 'kubermaticOperator.image.repository' 'quay.io/kubermatic/kubermatic-ee'
+  yq --inplace '.kubermaticOperator.image.repository = "quay.io/kubermatic/kubermatic-ee"' charts/kubermatic-operator/values.yaml
 
   archive="_dist/kubermatic-ee-$RELEASE_NAME-$buildTarget.tar.gz"
   # GNU tar is required
   tar czf "$archive" \
     --transform='flags=r;s|_build/||' \
     --transform='flags=r;s|charts/values.example.ee.yaml|examples/values.example.yaml|' \
+    --transform='flags=r;s|charts/values.example.mla.yaml|examples/values.example.mla.yaml|' \
     --transform='flags=r;s|charts/kubermatic.example.ee.yaml|examples/kubermatic.example.yaml|' \
     --transform='flags=r;s|charts/seed.example.yaml|examples/seed.example.yaml|' \
     --transform='flags=r;s|pkg/ee/LICENSE|LICENSE.ee|' \
+    --exclude='*/test' \
     _build/kubermatic-installer* \
     charts/backup \
     charts/cert-manager \
+    charts/dex \
+    charts/gitops \
     charts/iap \
     charts/kubermatic-operator \
+    charts/local-kubevirt \
     charts/logging \
     charts/minio \
+    charts/mla \
     charts/monitoring \
     charts/nginx-ingress-controller \
-    charts/oauth \
     charts/s3-exporter \
     charts/telemetry \
+    charts/envoy-gateway-controller \
     charts/values.example.ee.yaml \
+    charts/values.example.mla.yaml \
     charts/kubermatic.example.ee.yaml \
     charts/seed.example.yaml \
     LICENSE \
     pkg/ee/LICENSE \
     CHANGELOG.md
 
-  ship_archive "$archive" "$buildTarget"
-
-  # tools do not have CE/EE dependencies, so it's enough to build
-  # one archive per build target
-  echodate "Compiling Tools ($buildTarget)..."
-  KUBERMATIC_EDITION=ce build_tools
-
-  echodate "Creating Tools archive..."
-
-  archive="_dist/tools-$RELEASE_NAME-$buildTarget.tar.gz"
-  # GNU tar is required
-  tar czf "$archive" \
-    --transform='flags=r;s|_build/||' \
-    _build/image-loader* \
-    LICENSE
-
-  ship_archive "$archive" "$buildTarget"
+  ship_archive "$archive" "$buildTarget" "$binarySbom"
 done
 
 echodate "Done."

@@ -21,18 +21,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path"
 	"strings"
 	"testing"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/sdk/v2/semver"
+	"k8c.io/kubermatic/v2/pkg/addon"
 	clusterclient "k8c.io/kubermatic/v2/pkg/cluster/client"
-	"k8c.io/kubermatic/v2/pkg/controller/operator/common"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/cni"
+	"k8c.io/kubermatic/v2/pkg/defaulting"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/semver"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 	"k8c.io/kubermatic/v2/pkg/util/kubectl"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -97,7 +99,7 @@ spec:
     spec:
       containers:
       - name: nginx
-        image: {{ Registry "foo.io" }}/test:1.2.3
+        image: {{ Image "foo.io/test:1.2.3" }}
 `
 
 	testManifestKubeDNS = `apiVersion: v1
@@ -119,7 +121,7 @@ spec:
 )
 
 var (
-	// testManifest1 & testManifest3 have a linebreak at the end, testManifest2 not
+	// testManifest1 & testManifest3 have a linebreak at the end, testManifest2 not.
 	combinedTestManifest = fmt.Sprintf("%s---\n%s\n---\n%s", testManifests[0], testManifests[1], testManifests[2])
 )
 
@@ -149,18 +151,21 @@ func TestController_combineManifests(t *testing.T) {
 }
 
 func setupTestCluster(cidrBlock string) *kubermaticv1.Cluster {
+	version := *semver.NewSemverOrDie("v1.11.1")
+
 	return &kubermaticv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "test-cluster",
 		},
 		Spec: kubermaticv1.ClusterSpec{
-			Version: *semver.NewSemverOrDie("v1.11.1"),
+			Version: version,
 			ClusterNetwork: kubermaticv1.ClusterNetworkingConfig{
 				Services: kubermaticv1.NetworkRanges{
 					CIDRBlocks: []string{
 						cidrBlock,
 					},
 				},
+
 				Pods: kubermaticv1.NetworkRanges{
 					CIDRBlocks: []string{
 						"172.25.0.0/16",
@@ -169,11 +174,20 @@ func setupTestCluster(cidrBlock string) *kubermaticv1.Cluster {
 				DNSDomain: "cluster.local",
 				ProxyMode: resources.IPVSProxyMode,
 			},
+			CNIPlugin: &kubermaticv1.CNIPluginSettings{
+				Type:    kubermaticv1.CNIPluginTypeCanal,
+				Version: cni.GetDefaultCNIPluginVersion(kubermaticv1.CNIPluginTypeCanal),
+			},
 			Cloud: kubermaticv1.CloudSpec{
 				Digitalocean: &kubermaticv1.DigitaloceanCloudSpec{
 					Token: "1234567890",
 				},
 				DatacenterName: "us-central1a",
+			},
+		},
+		Status: kubermaticv1.ClusterStatus{
+			Versions: kubermaticv1.ClusterVersionsStatus{
+				ControlPlane: version,
 			},
 		},
 	}
@@ -192,18 +206,24 @@ func setupTestAddon(name string) *kubermaticv1.Addon {
 
 func TestController_getAddonKubeDNStManifests(t *testing.T) {
 	cluster := setupTestCluster("10.240.16.0/20")
-	addon := setupTestAddon("kube-dns")
+	testAddon := setupTestAddon("kube-dns")
 
-	addonDir, err := ioutil.TempDir("/tmp", "kubermatic-tests-")
+	addonsDir, err := os.MkdirTemp("/tmp", "kubermatic-tests-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(addonDir)
+	defer os.RemoveAll(addonsDir)
 
-	if err := os.Mkdir(path.Join(addonDir, addon.Spec.Name), 0777); err != nil {
+	addonDir := path.Join(addonsDir, testAddon.Spec.Name)
+	if err := os.Mkdir(addonDir, 0777); err != nil {
 		t.Fatal(err)
 	}
-	if err := ioutil.WriteFile(path.Join(addonDir, addon.Spec.Name, "testManifest.yaml"), []byte(testManifestKubeDNS), 0644); err != nil {
+	if err := os.WriteFile(path.Join(addonDir, "testManifest.yaml"), []byte(testManifestKubeDNS), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	addonObj, err := addon.LoadAddonFromDirectory(addonDir)
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -211,10 +231,10 @@ func TestController_getAddonKubeDNStManifests(t *testing.T) {
 	ctx := context.Background()
 
 	controller := &Reconciler{
-		kubernetesAddonDir: addonDir,
-		KubeconfigProvider: &fakeKubeconfigProvider{},
+		Client:             fake.NewClientBuilder().Build(),
+		kubeconfigProvider: &fakeKubeconfigProvider{},
 	}
-	manifests, err := controller.getAddonManifests(ctx, log, addon, cluster)
+	manifests, err := controller.getAddonManifests(ctx, log, testAddon, cluster, addonObj)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +252,7 @@ func TestController_getAddonKubeDNStManifests(t *testing.T) {
 	}
 
 	cluster = setupTestCluster("172.25.0.0/16")
-	manifests, err = controller.getAddonManifests(ctx, log, addon, cluster)
+	manifests, err = controller.getAddonManifests(ctx, log, testAddon, cluster, addonObj)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,29 +267,35 @@ func TestController_getAddonKubeDNStManifests(t *testing.T) {
 
 func TestController_getAddonDeploymentManifests(t *testing.T) {
 	cluster := setupTestCluster("10.240.16.0/20")
-	addon := setupTestAddon("test")
+	testAddon := setupTestAddon("test")
 
-	addonDir, err := ioutil.TempDir("/tmp", "kubermatic-tests-")
+	addonsDir, err := os.MkdirTemp("/tmp", "kubermatic-tests-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(addonDir)
+	defer os.RemoveAll(addonsDir)
 
-	if err := os.Mkdir(path.Join(addonDir, addon.Spec.Name), 0777); err != nil {
+	addonDir := path.Join(addonsDir, testAddon.Spec.Name)
+	if err := os.Mkdir(addonDir, 0777); err != nil {
 		t.Fatal(err)
 	}
-	if err := ioutil.WriteFile(path.Join(addonDir, addon.Spec.Name, "testManifest.yaml"), []byte(testManifest1WithDeployment), 0644); err != nil {
+	if err := os.WriteFile(path.Join(addonDir, "testManifest.yaml"), []byte(testManifest1WithDeployment), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	addonObj, err := addon.LoadAddonFromDirectory(addonDir)
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	log := kubermaticlog.New(true, kubermaticlog.FormatConsole).Sugar()
 
 	controller := &Reconciler{
-		kubernetesAddonDir: addonDir,
+		Client:             fake.NewClientBuilder().Build(),
 		overwriteRegistry:  "bar.io",
-		KubeconfigProvider: &fakeKubeconfigProvider{},
+		kubeconfigProvider: &fakeKubeconfigProvider{},
 	}
-	manifests, err := controller.getAddonManifests(context.Background(), log, addon, cluster)
+	manifests, err := controller.getAddonManifests(context.Background(), log, testAddon, cluster, addonObj)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,28 +312,34 @@ func TestController_getAddonDeploymentManifests(t *testing.T) {
 
 func TestController_getAddonDeploymentManifestsDefault(t *testing.T) {
 	cluster := setupTestCluster("10.240.16.0/20")
-	addon := setupTestAddon("test")
+	testAddon := setupTestAddon("test")
 
-	addonDir, err := ioutil.TempDir("/tmp", "kubermatic-tests-")
+	addonsDir, err := os.MkdirTemp("/tmp", "kubermatic-tests-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(addonDir)
+	defer os.RemoveAll(addonsDir)
 
-	if err := os.Mkdir(path.Join(addonDir, addon.Spec.Name), 0777); err != nil {
+	addonDir := path.Join(addonsDir, testAddon.Spec.Name)
+	if err := os.Mkdir(addonDir, 0777); err != nil {
 		t.Fatal(err)
 	}
-	if err := ioutil.WriteFile(path.Join(addonDir, addon.Spec.Name, "testManifest.yaml"), []byte(testManifest1WithDeployment), 0644); err != nil {
+	if err := os.WriteFile(path.Join(addonDir, "testManifest.yaml"), []byte(testManifest1WithDeployment), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	addonObj, err := addon.LoadAddonFromDirectory(addonDir)
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	log := kubermaticlog.New(true, kubermaticlog.FormatConsole).Sugar()
 
 	controller := &Reconciler{
-		kubernetesAddonDir: addonDir,
-		KubeconfigProvider: &fakeKubeconfigProvider{},
+		Client:             fake.NewClientBuilder().Build(),
+		kubeconfigProvider: &fakeKubeconfigProvider{},
 	}
-	manifests, err := controller.getAddonManifests(context.Background(), log, addon, cluster)
+	manifests, err := controller.getAddonManifests(context.Background(), log, testAddon, cluster, addonObj)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,17 +356,18 @@ func TestController_getAddonDeploymentManifestsDefault(t *testing.T) {
 
 func TestController_getAddonManifests(t *testing.T) {
 	cluster := setupTestCluster("10.240.16.0/20")
-	addon := setupTestAddon("test")
-	addonDir, err := ioutil.TempDir("/tmp", "kubermatic-tests-")
+	testAddon := setupTestAddon("test")
+	addonsDir, err := os.MkdirTemp("/tmp", "kubermatic-tests-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(addonDir)
+	defer os.RemoveAll(addonsDir)
 
-	if err := os.Mkdir(path.Join(addonDir, addon.Spec.Name), 0777); err != nil {
+	addonDir := path.Join(addonsDir, testAddon.Spec.Name)
+	if err := os.Mkdir(addonDir, 0777); err != nil {
 		t.Fatal(err)
 	}
-	if err := ioutil.WriteFile(path.Join(addonDir, addon.Spec.Name, "testManifest.yaml"), []byte(testManifests[0]), 0644); err != nil {
+	if err := os.WriteFile(path.Join(addonDir, "testManifest.yaml"), []byte(testManifests[0]), 0644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -343,15 +376,20 @@ func TestController_getAddonManifests(t *testing.T) {
 	multilineManifest := fmt.Sprintf(`%s
 ---
 %s`, testManifests[1], testManifests[2])
-	if err := ioutil.WriteFile(path.Join(addonDir, addon.Spec.Name, "testManifest2.yaml"), []byte(multilineManifest), 0644); err != nil {
+	if err := os.WriteFile(path.Join(addonDir, "testManifest2.yaml"), []byte(multilineManifest), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	addonObj, err := addon.LoadAddonFromDirectory(addonDir)
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	controller := &Reconciler{
-		kubernetesAddonDir: addonDir,
-		KubeconfigProvider: &fakeKubeconfigProvider{},
+		Client:             fake.NewClientBuilder().Build(),
+		kubeconfigProvider: &fakeKubeconfigProvider{},
 	}
-	manifests, err := controller.getAddonManifests(context.Background(), log, addon, cluster)
+	manifests, err := controller.getAddonManifests(context.Background(), log, testAddon, cluster, addonObj)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,12 +409,12 @@ func TestController_getAddonManifests(t *testing.T) {
 			t.Errorf("Invalid manifest returned, expected \n%q\n, got \n%q", string(expected.Raw), string(manifests[idx].Raw))
 		}
 	}
-
 }
 
 func TestController_ensureAddonLabelOnManifests(t *testing.T) {
 	controller := &Reconciler{
-		KubeconfigProvider: &fakeKubeconfigProvider{},
+		Client:             fake.NewClientBuilder().Build(),
+		kubeconfigProvider: &fakeKubeconfigProvider{},
 	}
 
 	manifest := runtime.RawExtension{}
@@ -385,7 +423,7 @@ func TestController_ensureAddonLabelOnManifests(t *testing.T) {
 		t.Fatalf("decoding failed: %v", err)
 	}
 
-	addon := &kubermaticv1.Addon{
+	a := &kubermaticv1.Addon{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "test-addon",
 		},
@@ -393,7 +431,7 @@ func TestController_ensureAddonLabelOnManifests(t *testing.T) {
 			Name: "test",
 		},
 	}
-	labeledManifests, err := controller.ensureAddonLabelOnManifests(addon, []runtime.RawExtension{manifest})
+	labeledManifests, err := controller.ensureAddonLabelOnManifests(context.Background(), nil, a, []runtime.RawExtension{manifest})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,14 +442,18 @@ func TestController_ensureAddonLabelOnManifests(t *testing.T) {
 
 func TestController_getApplyCommand(t *testing.T) {
 	controller := &Reconciler{}
-	clusterVersion := common.DefaultKubernetesVersioning.Default
+
+	clusterVersion := defaulting.DefaultKubernetesVersioning.Default
+	if clusterVersion == nil {
+		t.Fatal("Should be able to determine default Kubernetes version, but got nil")
+	}
 
 	binary, err := kubectl.BinaryForClusterVersion(clusterVersion)
 	if err != nil {
 		t.Fatalf("Should be able to determine a kubectl binary for %q, but got %v", clusterVersion, err)
 	}
 
-	cmd, err := controller.getApplyCommand(context.Background(), "/opt/kubeconfig", "/opt/manifest.yaml", labels.SelectorFromSet(map[string]string{"foo": "bar"}), clusterVersion)
+	cmd, err := controller.getApplyCommand(context.Background(), "/opt/kubeconfig", "/opt/manifest.yaml", labels.SelectorFromSet(map[string]string{"foo": "bar"}), *clusterVersion)
 	if err != nil {
 		t.Fatalf("Should be able to determine the command, but got %v", err)
 	}
@@ -426,12 +468,19 @@ func TestController_getApplyCommand(t *testing.T) {
 func TestHugeManifest(t *testing.T) {
 	log := kubermaticlog.New(true, kubermaticlog.FormatConsole).Sugar()
 	cluster := setupTestCluster("10.240.16.0/20")
-	addon := setupTestAddon("istio")
-	r := &Reconciler{
-		kubernetesAddonDir: "./testdata",
-		KubeconfigProvider: &fakeKubeconfigProvider{},
+	testAddon := setupTestAddon("istio")
+
+	allAddons, err := addon.LoadAddonsFromDirectory("testdata")
+	if err != nil {
+		t.Fatalf("Failed to parse addons: %v", err)
 	}
-	if _, _, _, err := r.setupManifestInteraction(context.Background(), log, addon, cluster); err != nil {
+
+	r := &Reconciler{
+		Client:             fake.NewClientBuilder().Build(),
+		kubeconfigProvider: &fakeKubeconfigProvider{},
+		addons:             allAddons,
+	}
+	if _, _, _, err := r.setupManifestInteraction(context.Background(), log, testAddon, cluster); err != nil {
 		t.Fatalf("failed to setup manifest interaction: %v", err)
 	}
 }

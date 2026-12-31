@@ -19,17 +19,17 @@ package cloudcontroller
 import (
 	"fmt"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/sdk/v2/semver"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
-	"k8c.io/kubermatic/v2/pkg/resources/vpnsidecar"
-	"k8c.io/kubermatic/v2/pkg/semver"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/pointer"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -49,78 +49,60 @@ var (
 	}
 )
 
-func openStackDeploymentCreator(data *resources.TemplateData) reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
+func openStackDeploymentReconciler(data *resources.TemplateData) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (string, reconciling.DeploymentReconciler) {
 		return OpenstackCCMDeploymentName, func(dep *appsv1.Deployment) (*appsv1.Deployment, error) {
-			dep.Name = OpenstackCCMDeploymentName
-			dep.Labels = resources.BaseAppLabels(OpenstackCCMDeploymentName, nil)
-
 			dep.Spec.Replicas = resources.Int32(1)
 
-			dep.Spec.Selector = &metav1.LabelSelector{
-				MatchLabels: resources.BaseAppLabels(OpenstackCCMDeploymentName, nil),
-			}
-
-			podLabels, err := data.GetPodTemplateLabels(OpenstackCCMDeploymentName, dep.Spec.Template.Spec.Volumes, nil)
-			if err != nil {
-				return nil, err
-			}
-
-			dep.Spec.Template.ObjectMeta = metav1.ObjectMeta{
-				Labels: podLabels,
-			}
-
+			var err error
 			dep.Spec.Template.Spec.DNSPolicy, dep.Spec.Template.Spec.DNSConfig, err =
 				resources.UserClusterDNSPolicyAndConfig(data)
 			if err != nil {
 				return nil, err
 			}
 
-			dep.Spec.Template.Spec.AutomountServiceAccountToken = pointer.BoolPtr(false)
-
-			openvpnSidecar, err := vpnsidecar.OpenVPNSidecarContainer(data, openvpnClientContainerName)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get openvpn sidecar: %v", err)
-			}
-
-			version, err := getOSVersion(data.Cluster().Spec.Version)
+			ccmImage, err := OpenStackCCMImage(data.Cluster().Status.Versions.ControlPlane)
 			if err != nil {
 				return nil, err
 			}
 
-			dep.Spec.Template.Spec.Volumes = append(getVolumes(), corev1.Volume{
-				Name: resources.CloudConfigConfigMapName,
-				VolumeSource: corev1.VolumeSource{
-					ConfigMap: &corev1.ConfigMapVolumeSource{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: resources.CloudConfigConfigMapName,
-						},
-					},
-				},
-			})
-
+			dep.Spec.Template.Spec.AutomountServiceAccountToken = ptr.To(false)
+			dep.Spec.Template.Spec.Volumes = getVolumes(data.IsKonnectivityEnabled(), true)
 			dep.Spec.Template.Spec.Containers = []corev1.Container{
-				*openvpnSidecar,
 				{
-					Name:    ccmContainerName,
-					Image:   data.ImageRegistry(resources.RegistryDocker) + "/k8scloudprovider/openstack-cloud-controller-manager:v" + version,
-					Command: []string{"/bin/openstack-cloud-controller-manager"},
-					Args:    getOSFlags(data),
-					VolumeMounts: append(getVolumeMounts(), corev1.VolumeMount{
-						Name:      resources.CloudConfigConfigMapName,
-						MountPath: "/etc/kubernetes/cloud",
-						ReadOnly:  true,
-					}),
+					Name:         ccmContainerName,
+					Image:        registry.Must(data.RewriteImage(ccmImage)),
+					Command:      []string{"/bin/openstack-cloud-controller-manager"},
+					Args:         getOSFlags(data),
+					Env:          getEnvVars(),
+					VolumeMounts: getVolumeMounts(true),
+					LivenessProbe: &corev1.Probe{
+						ProbeHandler: corev1.ProbeHandler{
+							HTTPGet: &corev1.HTTPGetAction{
+								Path:   "/healthz",
+								Port:   intstr.FromInt(10258),
+								Scheme: corev1.URISchemeHTTPS,
+							},
+						},
+						SuccessThreshold:    1,
+						FailureThreshold:    3,
+						InitialDelaySeconds: 20,
+						PeriodSeconds:       10,
+						TimeoutSeconds:      5,
+					},
+					SecurityContext: &corev1.SecurityContext{
+						RunAsUser: ptr.To[int64](1001),
+					},
 				},
 			}
 
 			defResourceRequirements := map[string]*corev1.ResourceRequirements{
-				ccmContainerName:    osResourceRequirements.DeepCopy(),
-				openvpnSidecar.Name: openvpnSidecar.Resources.DeepCopy(),
+				ccmContainerName: osResourceRequirements.DeepCopy(),
 			}
+
 			err = resources.SetResourceRequirements(dep.Spec.Template.Spec.Containers, defResourceRequirements, nil, dep.Annotations)
 			if err != nil {
-				return nil, fmt.Errorf("failed to set resource requirements: %v", err)
+				return nil, fmt.Errorf("failed to set resource requirements: %w", err)
 			}
 
 			return dep, nil
@@ -134,6 +116,8 @@ func getOSFlags(data *resources.TemplateData) []string {
 		"--v=1",
 		"--cloud-config=/etc/kubernetes/cloud/config",
 		"--cloud-provider=openstack",
+		// Expose secure port for metrics/health like Azure/GCP CCM
+		"--secure-port=10258",
 	}
 	if data.Cluster().Spec.Features[kubermaticv1.ClusterFeatureCCMClusterName] {
 		flags = append(flags, "--cluster-name", data.Cluster().Name)
@@ -141,26 +125,34 @@ func getOSFlags(data *resources.TemplateData) []string {
 	return flags
 }
 
-func getOSVersion(version semver.Semver) (string, error) {
-	switch version.Minor() {
-	case 19:
-		return "1.19.2", nil
-	case 20:
-		return "1.20.2", nil
-	case 21:
-		return "1.21.0", nil
-	case 22:
-		fallthrough
+func OpenStackCCMTag(version semver.Semver) (string, error) {
+	// https://github.com/kubernetes/cloud-provider-openstack/releases
+	// gcrane ls --json registry.k8s.io/provider-os/openstack-cloud-controller-manager | jq -r '.tags[]'
+
+	switch version.MajorMinor() {
+	case v133:
+		return "v1.33.1", nil
+	case v134:
+		return "v1.34.1", nil
+	case v135:
+		return "v1.35.0", nil
+	case v136:
+		return "v1.36.0", nil
+	case v137:
+		// no occm 2.37 line upstream yet; reuse the 1.36 tag
+		return "v1.36.0", nil
 	default:
-		return "1.22.0", nil
+		return "", fmt.Errorf("%v is not yet supported", version)
 	}
 }
 
-// OpenStackCloudControllerSupported checks if this version of Kubernetes is supported
-// by our implementation of the external cloud controller.
-func OpenStackCloudControllerSupported(version semver.Semver) bool {
-	if _, err := getOSVersion(version); err != nil {
-		return false
+func OpenStackCCMImage(version semver.Semver) (string, error) {
+	repo := resources.RegistryK8S + "/provider-os/openstack-cloud-controller-manager"
+
+	tag, err := OpenStackCCMTag(version)
+	if err != nil {
+		return "", err
 	}
-	return true
+
+	return repo + ":" + tag, nil
 }

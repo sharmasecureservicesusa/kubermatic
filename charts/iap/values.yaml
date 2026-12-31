@@ -12,11 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Gateway API is the default and only supported ingress path as of KKP 2.31.
+# This value is deprecated and retained as a no-op for backwards compatibility:
+# the chart always renders IAP HTTPRoutes regardless of this setting.
+# The HTTPRoutes attach to the configured Gateway (cross-namespace); the
+# kubermatic-installer automatically labels the namespace for Gateway access.
+# In separate seed setups, configure the httpRoute values for the seed Gateway
+# explicitly; they are not defaulted from spec.ingress.gateway.externalGateway.
+# To use a BYO seed Gateway backed by an externally managed controller, set
+# httpRoute.externalGateway=true so the installer skips the bundled Envoy Gateway controller.
+migrateGatewayAPI: true
+
+# httpRoute configures HTTPRoute for IAP deployments
+httpRoute:
+  # Set true in separate seed setups when the referenced Gateway is backed by an externally
+  # managed Gateway controller. The installer then skips deploying bundled Envoy Gateway.
+  externalGateway: false
+  # Name of the Gateway to attach to.
+  gatewayName: kubermatic
+  # Namespace of the Gateway.
+  gatewayNamespace: kubermatic
+  # Timeout for requests (matching nginx proxy-read-timeout annotation)
+  timeout: 3600s
+
 iap:
   image:
     repository: quay.io/oauth2-proxy/oauth2-proxy
-    tag: v7.0.1
+    tag: v7.14.2
     pullPolicy: IfNotPresent
+
+  # list of image pull secret references, e.g.
+  # imagePullSecrets:
+  #   - name: quay-io-pull-secret
+  imagePullSecrets: []
 
   # secret which holds the CA certificates that should be used when connecting to the provider
   # custom_provider_ca_secret: provider-ca-secret
@@ -28,6 +56,13 @@ iap:
   # to override this
   replicas: 2
 
+  # This configuration is merged with the per-deployment configuration when creating the
+  # oauth2-proxy ConfigMaps.
+  default_configuration:
+    ## avoid consent screen shown by Dex for applications secured via IAP. e.g. prometheus, grafana, etc
+    ## set to "force" for oauth-proxy's default behaviour
+    approval_prompt: none
+
   deployments:
     # alertmanager:
     #   name: alertmanager
@@ -35,28 +70,59 @@ iap:
     #   client_id: alertmanager
     #   client_secret: xxx
     #   encryption_key: xxx
-    #   config: ## see https://github.com/oauth2-proxy/oauth2-proxy/blob/master/docs/configuration/configuration.md
+    #   ## (optional) existingSecret references a pre-created Secret instead of generating
+    #   ## iap-<name>-secret from client_id/client_secret/encryption_key above. When set,
+    #   ## the chart skips creating the Secret for this deployment; the referenced Secret
+    #   ## must contain the keys OAUTH2_PROXY_CLIENT_ID, OAUTH2_PROXY_CLIENT_SECRET and
+    #   ## OAUTH2_PROXY_COOKIE_SECRET.
+    #   existingSecret: ""
+    #   config: ## see https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview
     #     scope: "groups openid email"
     #     email_domains:
     #       - '*'
     #     ## example configuration allowing access only to the mygroup from mygithuborg organization
-    #     github_org: mygithuborg
-    #     github_team: mygroup
+    #     githubConfig:
+    #       org: mygithuborg
+    #       team: "mygroup,mygroup2"
     #     ## do not route health endpoint through the proxy
     #     skip_auth_regex:
     #       - '/-/healthy'
     #   upstream_service: alertmanager.monitoring.svc.cluster.local
     #   upstream_port: 9093
     #   ingress:
+    #     ## (optional) Name of an existing TLS secret to use for the ingress of this iap deployment.
+    #     tlsSecretName: ""
     #     host: "alertmanager.kubermatic.tld"
     #     annotations: {}
+    #     ## (Optional) Allow setting the value for ingressClassName to the different ingress controller such as "cilium". Default is set to "nginx"
+    #     class: "nginx"
+
+  # extraArgs allows specifying additional arguments to the oauth2-proxy container for each deployment.
+  # you can have "global" extra args that apply to all deployments, and also
+  # per-deployment extra args that can be added on top of global ones.
+  # Extra caution must be taken to not specify the same argument both globally and
+  # per-deployment, as this would lead to duplicate arguments in the container
+  # and cause unexpected results.
+  # Example:
+
+  # Global extraArags
+  # extraArgs:
+  #   - --session-cookie-minimal=true
+  extraArgs: []
+
+  # deployments:
+  #   grafana:
+  #     # deployment specific extraArgs
+  #     extraArgs:
+  #       - --session-cookie-minimal=true
+
     #
     # grafana:
     #   name: grafana
     #   client_id: grafana
     #   client_secret: xxx
     #   encryption_key: xxx
-    #   config: ## see https://github.com/oauth2-proxy/oauth2-proxy/blob/master/docs/configuration/configuration.md
+    #   config: ## see https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview
     #     scope: "groups openid email"
     #     email_domains:
     #       - '*'
@@ -71,13 +137,15 @@ iap:
     #   ingress:
     #     host: "grafana.kubermatic.tld"
     #     annotations: {}
+    #     ## (Optional) Allow setting the value for ingressClassName to the different ingress controller such as "cilium". Default is set to "nginx"
+    #     class: "nginx"
     #
     # prometheus:
     #   name: prometheus
     #   client_id: prometheus
     #   client_secret: xxx
     #   encryption_key: xxx
-    #   config: ## see https://github.com/oauth2-proxy/oauth2-proxy/blob/master/docs/configuration/configuration.md
+    #   config: ## see https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview
     #     scope: "groups openid email"
     #     email_domains:
     #       - '*'
@@ -90,6 +158,9 @@ iap:
     #     host: "prometheus.kubermatic.tld"
     #     annotations:
     #       ingress.kubernetes.io/upstream-hash-by: "ip_hash" ## needed for prometheus federations
+    #     ## (Optional) Allow setting the value for ingressClassName to the different ingress controller such as "cilium". Default is set to "nginx"
+    #     class: "nginx"
+
 
   # the cert-manager Issuer (or ClusterIssuer) responsible for managing the certificates;
   # set this to an empty value to disable creating Certificate resources; in this case you need

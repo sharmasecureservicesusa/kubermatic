@@ -32,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-logr/zapr"
 	"go.uber.org/zap"
 
 	httpproberapi "k8c.io/kubermatic/v2/cmd/http-prober/api"
@@ -39,9 +40,14 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	restclient "k8s.io/client-go/rest"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/config"
+	ctrlruntimelog "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
 )
 
 type multiValFlag []string
@@ -70,11 +76,14 @@ func main() {
 	flag.IntVar(&retries, "retries", 10, "Number of retries")
 	flag.IntVar(&retryWait, "retry-wait", 1, "Wait interval in seconds between retries")
 	flag.IntVar(&timeout, "timeout", 30, "Timeout in seconds")
-	flag.Var(&crdsToWaitFor, "crd-to-wait-for", "Wait for these crds to exist. Must contain kind and apiVersion comma separated, e.G `machines,cluster.k8s.io/v1alpha1`. Can be passed multiple times. Requires the `KUBECONFIG` env var to be set and to point to a valid kubeconfig.")
+	flag.Var(&crdsToWaitFor, "crd-to-wait-for", "Wait for these crds to exist. Must contain kind and apiVersion comma separated, e.G `machines,cluster.k8s.io/v1alpha1`. Can be passed multiple times. Requires path to valid kubeconfig to work which can be passed via `PROBER_KUBECONFIG` or `KUBECONFIG` env var. If env var are missing then it will try to load in-cluster config.")
 	flag.StringVar(&commandRaw, "command", "", "If passed, the http prober will exec this command. Must be json encoded")
 	flag.Parse()
 
 	log := kubermaticlog.Logger.Named("http-prober")
+
+	// set the logger used by sigs.k8s.io/controller-runtime
+	ctrlruntimelog.SetLogger(zapr.NewLogger(log.Desugar().WithOptions(zap.AddCallerSkip(1))))
 
 	crdCheckers, err := crdCheckersFactory(crdsToWaitFor)
 	if err != nil {
@@ -104,7 +113,9 @@ func main() {
 		log.Fatalw("Invalid endpoint specified", zap.Error(err))
 	}
 
-	req, err := http.NewRequest("GET", e.String(), nil)
+	ctx := signals.SetupSignalHandler()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.String(), nil)
 	if err != nil {
 		log.Fatalw("Failed to build request", zap.Error(err))
 	}
@@ -168,20 +179,16 @@ func crdCheckersFactory(mvf multiValFlag) ([]func() error, error) {
 		return nil, nil
 	}
 
-	kubeconfig := os.Getenv("KUBECONFIG")
-	if kubeconfig == "" {
-		return nil, errors.New("--crd-to-wait-for was set, but KUBECONFIG env var was not")
-	}
-	cfg, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+	cfg, err := getConfig()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create kubeconfig: %v", err)
+		return nil, errors.New("--crd-to-wait-for was set but couldn't load a valid kubeconfig.")
 	}
 
 	var checkers []func() error
 	for _, val := range mvf {
 		checker, err := crdCheckerFromFlag(val, cfg)
 		if err != nil {
-			return nil, fmt.Errorf("failed to construct crd checker: %v", err)
+			return nil, fmt.Errorf("failed to construct crd checker: %w", err)
 		}
 		checkers = append(checkers, checker)
 	}
@@ -189,14 +196,47 @@ func crdCheckersFactory(mvf multiValFlag) ([]func() error, error) {
 	return checkers, nil
 }
 
-func crdCheckerFromFlag(flag string, cfg *restclient.Config) (func() error, error) {
+func crdCheckerFromFlag(flag string, cfg *rest.Config) (func() error, error) {
 	splitVal := strings.Split(flag, ",")
-	if n := len(splitVal); n != 2 {
-		return nil, fmt.Errorf("comma-separating the flag value did not yield exactly two results, but %d", n)
+	switch len(splitVal) {
+	case 2:
+		kind := splitVal[0]
+		apiVersion := splitVal[1]
+		return dynamicCrdChecker(kind, apiVersion, cfg), nil
+	case 4:
+		group := splitVal[0]
+		version := splitVal[1]
+		resource := splitVal[2]
+		namespace := splitVal[3]
+		return staticCrdChecker(group, version, resource, namespace, cfg), nil
 	}
-	kind := splitVal[0]
-	apiVersion := splitVal[1]
+	return nil, fmt.Errorf("comma-separating the flag value did not yield exactly two or four results, but %d", len(splitVal))
+}
 
+func staticCrdChecker(group, version, resource, namespace string, cfg *rest.Config) func() error {
+	return func() error {
+		client, err := dynamic.NewForConfig(cfg)
+		if err != nil {
+			return fmt.Errorf("failed to create kube client: %w", err)
+		}
+
+		gvr := schema.GroupVersionResource{
+			Group:    group,
+			Version:  version,
+			Resource: resource,
+		}
+
+		listOpts := metav1.ListOptions{Limit: 1}
+
+		if _, err := client.Resource(gvr).Namespace(namespace).List(context.Background(), listOpts); err != nil {
+			return fmt.Errorf("failed to list %s/%s.%s %s: %w", namespace, group, version, resource, err)
+		}
+
+		return nil
+	}
+}
+
+func dynamicCrdChecker(kind, apiVersion string, cfg *rest.Config) func() error {
 	list := &unstructured.UnstructuredList{}
 	list.SetKind(kind)
 	list.SetAPIVersion(apiVersion)
@@ -207,15 +247,15 @@ func crdCheckerFromFlag(flag string, cfg *restclient.Config) (func() error, erro
 		// when the API may not be up yet.
 		client, err := ctrlruntimeclient.New(cfg, ctrlruntimeclient.Options{})
 		if err != nil {
-			return fmt.Errorf("failed to create kube client: %v", err)
+			return fmt.Errorf("failed to create kube client: %w", err)
 		}
 
 		if err := client.List(context.Background(), list, listOpts); err != nil {
-			return fmt.Errorf("failed to list %s.%s: %v", kind, apiVersion, err)
+			return fmt.Errorf("failed to list %s.%s: %w", kind, apiVersion, err)
 		}
 
 		return nil
-	}, nil
+	}
 }
 
 func executeCheckers(checkers []func() error) error {
@@ -225,4 +265,28 @@ func executeCheckers(checkers []func() error) error {
 		}
 	}
 	return nil
+}
+
+// getConfig creates a *rest.Config for interactions with kubernetes API
+// The precedence for loading configurations is as follows:
+//
+// 1. PROBER_KUBECONFIG env variable
+// 2. KUBECONFIG env variable
+// 3. -kubeconfig flag
+// 4. In-cluster config if running inside a cluster
+// 5. $HOME/.kube/config if exists.
+//
+// PROBER_KUBECONFIG is added specifically to facilitate scenarios where we are using multiple kubeconfigs within the same environment/container.
+func getConfig() (*rest.Config, error) {
+	kubeconfig := os.Getenv("PROBER_KUBECONFIG")
+	if len(kubeconfig) > 0 {
+		return clientcmd.BuildConfigFromFlags("", kubeconfig)
+	}
+
+	kubeconfig = os.Getenv("KUBECONFIG")
+	if len(kubeconfig) > 0 {
+		return clientcmd.BuildConfigFromFlags("", kubeconfig)
+	}
+
+	return config.GetConfig()
 }

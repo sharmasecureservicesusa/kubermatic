@@ -20,33 +20,33 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"go.uber.org/zap"
-	"gopkg.in/yaml.v2"
+	"gopkg.in/yaml.v3"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	predicateutil "k8c.io/kubermatic/v2/pkg/controller/util/predicate"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
-	runtimeConfigMap      = "cortex-runtime-config"
-	runtimeConfigFileName = "runtime-config.yaml"
+	RuntimeConfigMap      = "cortex-runtime-config"
+	RuntimeConfigFileName = "runtime_config.yaml"
 )
 
-type tenantOverride struct {
+type TenantOverride struct {
 	IngestionRate      *int32 `yaml:"ingestion_rate,omitempty"`
 	MaxSeriesPerMetric *int32 `yaml:"max_series_per_metric,omitempty"`
 	MaxSeriesPerQuery  *int32 `yaml:"max_series_per_query,omitempty"`
@@ -55,8 +55,8 @@ type tenantOverride struct {
 	MaxSeriesTotal     *int32 `yaml:"max_series_per_user,omitempty"`
 }
 
-type overrides struct {
-	Overrides map[string]tenantOverride `yaml:"overrides"`
+type Overrides struct {
+	Overrides map[string]TenantOverride `yaml:"overrides"`
 }
 
 // ratelimitCortexReconciler stores necessary components that are required to manage MLA(Monitoring, Logging, and Alerting) setup.
@@ -65,7 +65,7 @@ type ratelimitCortexReconciler struct {
 
 	log                       *zap.SugaredLogger
 	workerName                string
-	recorder                  record.EventRecorder
+	recorder                  events.EventRecorder
 	versions                  kubermatic.Versions
 	ratelimitCortexController *ratelimitCortexController
 }
@@ -81,29 +81,25 @@ func newRatelimitCortexReconciler(
 	ratelimitCortexController *ratelimitCortexController,
 ) error {
 	client := mgr.GetClient()
+	subname := "cortex-ratelimit"
 
 	reconciler := &ratelimitCortexReconciler{
 		Client: client,
 
-		log:                       log,
+		log:                       log.Named(subname),
 		workerName:                workerName,
-		recorder:                  mgr.GetEventRecorderFor(ControllerName),
+		recorder:                  mgr.GetEventRecorder(controllerName(subname)),
 		versions:                  versions,
 		ratelimitCortexController: ratelimitCortexController,
 	}
 
-	ctrlOptions := controller.Options{
-		Reconciler:              reconciler,
-		MaxConcurrentReconciles: numWorkers,
-	}
-	c, err := controller.New(ControllerName, mgr, ctrlOptions)
-	if err != nil {
-		return err
-	}
-
-	if err := c.Watch(&source.Kind{Type: &kubermaticv1.MLAAdminSetting{}}, &handler.EnqueueRequestForObject{}, predicateutil.ByName(resources.MLAAdminSettingsName)); err != nil {
-		return fmt.Errorf("failed to watch MLAAdminSetting: %w", err)
-	}
+	_, err := builder.ControllerManagedBy(mgr).
+		Named(controllerName(subname)).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: numWorkers,
+		}).
+		For(&kubermaticv1.MLAAdminSetting{}, builder.WithPredicates(predicateutil.ByName(resources.MLAAdminSettingsName))).
+		Build(reconciler)
 
 	return err
 }
@@ -124,11 +120,8 @@ func (r *ratelimitCortexReconciler) Reconcile(ctx context.Context, request recon
 		return reconcile.Result{}, nil
 	}
 
-	if !kubernetes.HasFinalizer(mlaAdminSetting, mlaFinalizer) {
-		kubernetes.AddFinalizer(mlaAdminSetting, mlaFinalizer)
-		if err := r.Update(ctx, mlaAdminSetting); err != nil {
-			return reconcile.Result{}, fmt.Errorf("updating finalizers: %w", err)
-		}
+	if err := kubernetes.TryAddFinalizer(ctx, r, mlaAdminSetting, mlaFinalizer); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to add finalizer: %w", err)
 	}
 
 	if err := r.ratelimitCortexController.ensureLimits(ctx, mlaAdminSetting); err != nil {
@@ -160,19 +153,23 @@ func newRatelimitCortexController(
 
 func (r *ratelimitCortexController) ensureLimits(ctx context.Context, mlaAdminSetting *kubermaticv1.MLAAdminSetting) error {
 	configMap := &corev1.ConfigMap{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: r.mlaNamespace, Name: runtimeConfigMap}, configMap); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: r.mlaNamespace, Name: RuntimeConfigMap}, configMap); err != nil {
 		return fmt.Errorf("unable to get cortex runtime config map: %w", err)
 	}
-	config, ok := configMap.Data[runtimeConfigFileName]
+	config, ok := configMap.Data[RuntimeConfigFileName]
 	if !ok {
 		return errors.New("unable to find runtime config file in configmap")
 	}
-	or := &overrides{}
-	if err := yaml.Unmarshal([]byte(config), or); err != nil {
+	or := &Overrides{}
+
+	decoder := yaml.NewDecoder(strings.NewReader(config))
+	decoder.KnownFields(true)
+
+	if err := decoder.Decode(or); err != nil {
 		return fmt.Errorf("unable to unmarshal runtime config[%s]: %w", config, err)
 	}
 
-	tenantOr := tenantOverride{}
+	tenantOr := TenantOverride{}
 
 	if mlaAdminSetting.Spec.MonitoringRateLimits != nil {
 		if mlaAdminSetting.Spec.MonitoringRateLimits.IngestionRate > 0 {
@@ -194,23 +191,26 @@ func (r *ratelimitCortexController) ensureLimits(ctx context.Context, mlaAdminSe
 			tenantOr.MaxSeriesTotal = &mlaAdminSetting.Spec.MonitoringRateLimits.MaxSeriesTotal
 		}
 	}
+	if or.Overrides == nil {
+		or.Overrides = make(map[string]TenantOverride)
+	}
 	or.Overrides[mlaAdminSetting.Spec.ClusterName] = tenantOr
 	data, err := yaml.Marshal(or)
 	if err != nil {
 		return fmt.Errorf("unable to marshal runtime config[%+v]: %w", or, err)
 	}
-	configMap.Data[runtimeConfigFileName] = string(data)
+	configMap.Data[RuntimeConfigFileName] = string(data)
 	return r.Update(ctx, configMap)
 }
 
-func (r *ratelimitCortexController) cleanUp(ctx context.Context) error {
+func (r *ratelimitCortexController) CleanUp(ctx context.Context) error {
 	mlaAdminSettingList := &kubermaticv1.MLAAdminSettingList{}
 	if err := r.List(ctx, mlaAdminSettingList); err != nil {
 		return fmt.Errorf("Failed to list mlaAdminSetting: %w", err)
 	}
 	for _, mlaAdminSetting := range mlaAdminSettingList.Items {
 		if err := r.handleDeletion(ctx, r.log, &mlaAdminSetting); err != nil {
-			return fmt.Errorf("handling deletion: %w", err)
+			return fmt.Errorf("failed to handle Cortex ratelimit cleanup for MLAAdminSettings %s/%s: %w", mlaAdminSetting.Namespace, mlaAdminSetting.Name, err)
 		}
 	}
 	return nil
@@ -218,33 +218,33 @@ func (r *ratelimitCortexController) cleanUp(ctx context.Context) error {
 
 func (r *ratelimitCortexController) handleDeletion(ctx context.Context, log *zap.SugaredLogger, mlaAdminSetting *kubermaticv1.MLAAdminSetting) error {
 	configMap := &corev1.ConfigMap{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: r.mlaNamespace, Name: runtimeConfigMap}, configMap); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: r.mlaNamespace, Name: RuntimeConfigMap}, configMap); err != nil {
 		return fmt.Errorf("unable to get cortex runtime config map: %w", err)
 	}
-	config, ok := configMap.Data[runtimeConfigFileName]
+	config, ok := configMap.Data[RuntimeConfigFileName]
 	if !ok {
 		return errors.New("unable to find runtime config file in configmap")
 	}
-	or := &overrides{}
-	if err := yaml.Unmarshal([]byte(config), or); err != nil {
+	or := &Overrides{}
+
+	decoder := yaml.NewDecoder(strings.NewReader(config))
+	decoder.KnownFields(true)
+
+	if err := decoder.Decode(or); err != nil {
 		return fmt.Errorf("unable to unmarshal runtime config[%s]: %w", config, err)
 	}
+
 	if _, ok := or.Overrides[mlaAdminSetting.Spec.ClusterName]; ok {
 		delete(or.Overrides, mlaAdminSetting.Spec.ClusterName)
 		data, err := yaml.Marshal(or)
 		if err != nil {
 			return fmt.Errorf("unable to marshal runtime config[%+v]: %w", or, err)
 		}
-		configMap.Data[runtimeConfigFileName] = string(data)
+		configMap.Data[RuntimeConfigFileName] = string(data)
 		if err := r.Update(ctx, configMap); err != nil {
 			return fmt.Errorf("unable to update configmap: %w", err)
 		}
 	}
-	if kubernetes.HasFinalizer(mlaAdminSetting, mlaFinalizer) {
-		kubernetes.RemoveFinalizer(mlaAdminSetting, mlaFinalizer)
-		if err := r.Update(ctx, mlaAdminSetting); err != nil {
-			return fmt.Errorf("updating mlaAdminSetting: %w", err)
-		}
-	}
-	return nil
+
+	return kubernetes.TryRemoveFinalizer(ctx, r, mlaAdminSetting, mlaFinalizer)
 }

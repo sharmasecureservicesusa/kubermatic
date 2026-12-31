@@ -18,17 +18,17 @@ package gatekeeper
 
 import (
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
-// ValidatingWebhookConfigurationCreator returns the ValidatingwebhookConfiguration for gatekeeper
-func ValidatingWebhookConfigurationCreator(timeout int) reconciling.NamedValidatingWebhookConfigurationCreatorGetter {
-	return func() (string, reconciling.ValidatingWebhookConfigurationCreator) {
+// ValidatingWebhookConfigurationReconciler returns the ValidatingwebhookConfiguration for gatekeeper.
+func ValidatingWebhookConfigurationReconciler(timeout int) reconciling.NamedValidatingWebhookConfigurationReconcilerFactory {
+	return func() (string, reconciling.ValidatingWebhookConfigurationReconciler) {
 		return resources.GatekeeperValidatingWebhookConfigurationName, func(validatingWebhookConfigurationWebhookConfiguration *admissionregistrationv1.ValidatingWebhookConfiguration) (*admissionregistrationv1.ValidatingWebhookConfiguration, error) {
 			failurePolicyIgnore := admissionregistrationv1.Ignore
 			sideEffectsNone := admissionregistrationv1.SideEffectClassNone
@@ -47,7 +47,7 @@ func ValidatingWebhookConfigurationCreator(timeout int) reconciling.NamedValidat
 					AdmissionReviewVersions: []string{admissionregistrationv1.SchemeGroupVersion.Version, admissionregistrationv1beta1.SchemeGroupVersion.Version},
 					FailurePolicy:           &failurePolicyIgnore,
 					SideEffects:             &sideEffectsNone,
-					TimeoutSeconds:          pointer.Int32Ptr(int32(timeout)),
+					TimeoutSeconds:          ptr.To[int32](int32(timeout)),
 					MatchPolicy:             &matchPolicyExact,
 					NamespaceSelector: &metav1.LabelSelector{
 						MatchExpressions: []metav1.LabelSelectorRequirement{
@@ -59,6 +59,11 @@ func ValidatingWebhookConfigurationCreator(timeout int) reconciling.NamedValidat
 								Key:      resources.GatekeeperExemptNamespaceLabel,
 								Operator: metav1.LabelSelectorOpDoesNotExist,
 							},
+							{
+								Key:      "kubernetes.io/metadata.name",
+								Operator: metav1.LabelSelectorOpNotIn,
+								Values:   []string{resources.GatekeeperNamespace},
+							},
 						},
 					},
 					ObjectSelector: &metav1.LabelSelector{},
@@ -67,8 +72,8 @@ func ValidatingWebhookConfigurationCreator(timeout int) reconciling.NamedValidat
 						Service: &admissionregistrationv1.ServiceReference{
 							Name:      resources.GatekeeperWebhookServiceName,
 							Namespace: resources.GatekeeperNamespace,
-							Path:      pointer.StringPtr("/v1/admit"),
-							Port:      pointer.Int32Ptr(443),
+							Path:      ptr.To("/v1/admit"),
+							Port:      ptr.To[int32](443),
 						},
 					},
 					Rules: []admissionregistrationv1.RuleWithOperations{
@@ -76,13 +81,32 @@ func ValidatingWebhookConfigurationCreator(timeout int) reconciling.NamedValidat
 							Operations: []admissionregistrationv1.OperationType{
 								admissionregistrationv1.Create,
 								admissionregistrationv1.Update,
-								admissionregistrationv1.Delete,
 							},
 							Rule: admissionregistrationv1.Rule{
 								APIGroups:   []string{"*"},
 								APIVersions: []string{"*"},
-								Resources:   []string{"*"},
-								Scope:       &allScopes,
+								Resources: []string{
+									"*",
+									// Explicitly list all known subresources except "status" (to avoid destabilizing the cluster and increasing load on gatekeeper).
+									// You can find a rough list of subresources by doing a case-sensitive search in the Kubernetes codebase for 'Subresource("'
+									"pods/ephemeralcontainers",
+									"pods/exec",
+									"pods/log",
+									"pods/eviction",
+									"pods/portforward",
+									"pods/proxy",
+									"pods/attach",
+									"pods/binding",
+									"deployments/scale",
+									"replicasets/scale",
+									"statefulsets/scale",
+									"replicationcontrollers/scale",
+									"services/proxy",
+									"nodes/proxy",
+									// For constraints that mitigate CVE-2020-8554
+									"services/status",
+								},
+								Scope: &allScopes,
 							},
 						},
 					},
@@ -92,7 +116,7 @@ func ValidatingWebhookConfigurationCreator(timeout int) reconciling.NamedValidat
 					AdmissionReviewVersions: []string{admissionregistrationv1.SchemeGroupVersion.Version, admissionregistrationv1beta1.SchemeGroupVersion.Version},
 					FailurePolicy:           &failurePolicyIgnore,
 					SideEffects:             &sideEffectsNone,
-					TimeoutSeconds:          pointer.Int32Ptr(int32(timeout)),
+					TimeoutSeconds:          ptr.To[int32](int32(timeout)),
 					MatchPolicy:             &matchPolicyExact,
 					NamespaceSelector: &metav1.LabelSelector{
 						MatchExpressions: []metav1.LabelSelectorRequirement{
@@ -104,6 +128,11 @@ func ValidatingWebhookConfigurationCreator(timeout int) reconciling.NamedValidat
 								Key:      resources.GatekeeperExemptNamespaceLabel,
 								Operator: metav1.LabelSelectorOpDoesNotExist,
 							},
+							{
+								Key:      "kubernetes.io/metadata.name",
+								Operator: metav1.LabelSelectorOpNotIn,
+								Values:   []string{resources.GatekeeperNamespace},
+							},
 						},
 					},
 					ObjectSelector: &metav1.LabelSelector{},
@@ -112,8 +141,8 @@ func ValidatingWebhookConfigurationCreator(timeout int) reconciling.NamedValidat
 						Service: &admissionregistrationv1.ServiceReference{
 							Name:      resources.GatekeeperWebhookServiceName,
 							Namespace: resources.GatekeeperNamespace,
-							Path:      pointer.StringPtr("/v1/admitlabel"),
-							Port:      pointer.Int32Ptr(443),
+							Path:      ptr.To("/v1/admitlabel"),
+							Port:      ptr.To[int32](443),
 						},
 					},
 					Rules: []admissionregistrationv1.RuleWithOperations{
@@ -138,8 +167,8 @@ func ValidatingWebhookConfigurationCreator(timeout int) reconciling.NamedValidat
 	}
 }
 
-func MutatingWebhookConfigurationCreator(timeout int) reconciling.NamedMutatingWebhookConfigurationCreatorGetter {
-	return func() (string, reconciling.MutatingWebhookConfigurationCreator) {
+func MutatingWebhookConfigurationReconciler(timeout int) reconciling.NamedMutatingWebhookConfigurationReconcilerFactory {
+	return func() (string, reconciling.MutatingWebhookConfigurationReconciler) {
 		return resources.GatekeeperMutatingWebhookConfigurationName, func(mutatingWebhookConfigurationWebhookConfiguration *admissionregistrationv1.MutatingWebhookConfiguration) (*admissionregistrationv1.MutatingWebhookConfiguration, error) {
 			failurePolicyIgnore := admissionregistrationv1.Ignore
 			sideEffectsNone := admissionregistrationv1.SideEffectClassNone
@@ -161,7 +190,7 @@ func MutatingWebhookConfigurationCreator(timeout int) reconciling.NamedMutatingW
 					FailurePolicy:           &failurePolicyIgnore,
 					ReinvocationPolicy:      &reinvocationPolicy,
 					SideEffects:             &sideEffectsNone,
-					TimeoutSeconds:          pointer.Int32Ptr(int32(timeout)),
+					TimeoutSeconds:          ptr.To[int32](int32(timeout)),
 					MatchPolicy:             &matchPolicyExact,
 					NamespaceSelector: &metav1.LabelSelector{
 						MatchExpressions: []metav1.LabelSelectorRequirement{
@@ -173,6 +202,11 @@ func MutatingWebhookConfigurationCreator(timeout int) reconciling.NamedMutatingW
 								Key:      resources.GatekeeperExemptNamespaceLabel,
 								Operator: metav1.LabelSelectorOpDoesNotExist,
 							},
+							{
+								Key:      "kubernetes.io/metadata.name",
+								Operator: metav1.LabelSelectorOpNotIn,
+								Values:   []string{resources.GatekeeperNamespace},
+							},
 						},
 					},
 					ObjectSelector: &metav1.LabelSelector{},
@@ -181,8 +215,8 @@ func MutatingWebhookConfigurationCreator(timeout int) reconciling.NamedMutatingW
 						Service: &admissionregistrationv1.ServiceReference{
 							Name:      resources.GatekeeperWebhookServiceName,
 							Namespace: resources.GatekeeperNamespace,
-							Path:      pointer.StringPtr("/v1/mutate"),
-							Port:      pointer.Int32Ptr(443),
+							Path:      ptr.To("/v1/mutate"),
+							Port:      ptr.To[int32](443),
 						},
 					},
 					Rules: []admissionregistrationv1.RuleWithOperations{

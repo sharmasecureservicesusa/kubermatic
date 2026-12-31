@@ -23,48 +23,59 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/controller/operator/common"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
+	"k8c.io/kubermatic/v2/pkg/defaulting"
 	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates"
+	"k8c.io/kubermatic/v2/pkg/test"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlruntimefakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 const (
 	imagePullSecret = `{"auths":{"your.private.registry.example.com":{"username":"janedoe","password":"xxxxxxxxxxx","email":"jdoe@example.com","auth":"c3R...zE2"}}}`
 )
 
-func init() {
-	utilruntime.Must(kubermaticv1.AddToScheme(scheme.Scheme))
-	utilruntime.Must(operatorv1alpha1.AddToScheme(scheme.Scheme))
-}
-
-func must(t *testing.T, err error) {
-	if err != nil {
-		t.Fatalf("Failed: %v", err)
+var (
+	k8cConfig = kubermaticv1.KubermaticConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test",
+			Namespace: "kubermatic",
+		},
+		Spec: kubermaticv1.KubermaticConfigurationSpec{
+			Ingress: kubermaticv1.KubermaticIngressConfiguration{
+				Domain: "example.com",
+			},
+		},
 	}
+)
+
+var testScheme = fake.NewScheme()
+
+func init() {
+	utilruntime.Must(apiextensionsv1.AddToScheme(testScheme))
 }
 
-func TestBasicReconciling(t *testing.T) {
-	now := metav1.NewTime(time.Now())
-
-	allSeeds := map[string]*kubermaticv1.Seed{
+func getSeeds(now metav1.Time) map[string]*kubermaticv1.Seed {
+	return map[string]*kubermaticv1.Seed{
 		"europe": {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "europe",
@@ -82,6 +93,7 @@ func TestBasicReconciling(t *testing.T) {
 				Name:              "goner",
 				Namespace:         "kubermatic",
 				DeletionTimestamp: &now,
+				Finalizers:        []string{"dummy"},
 			},
 		},
 		"other": {
@@ -103,14 +115,44 @@ func TestBasicReconciling(t *testing.T) {
 				},
 			},
 		},
+		"seed-with-metering-config": {
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "seed-with-metering-config",
+				Namespace: "kubermatic",
+			},
+			Spec: kubermaticv1.SeedSpec{
+				Metering: &kubermaticv1.MeteringConfiguration{
+					Enabled:          true,
+					StorageSize:      "10Gi",
+					StorageClassName: "test",
+					ReportConfigurations: map[string]kubermaticv1.MeteringReportConfiguration{
+						"weekly-test": {
+							Schedule: "0 1 * * 6",
+							Interval: 7,
+						},
+					},
+				},
+			},
+		},
 	}
+}
+
+func must(t *testing.T, err error) {
+	if err != nil {
+		t.Fatalf("Failed: %v", err)
+	}
+}
+
+func TestBasicReconciling(t *testing.T) {
+	now := metav1.NewTime(time.Now())
+	allSeeds := getSeeds(now)
 
 	type testcase struct {
 		name            string
 		seedToReconcile string
-		configuration   *operatorv1alpha1.KubermaticConfiguration
+		configuration   *kubermaticv1.KubermaticConfiguration
 		seedsOnMaster   []string
-		syncedSeeds     sets.String // seeds where the seed-sync-controller copied the Seed CR over already
+		syncedSeeds     sets.Set[string] // seeds where the seed-sync-controller copied the Seed CR over already
 		assertion       func(test *testcase, reconciler *Reconciler) error
 	}
 
@@ -118,24 +160,14 @@ func TestBasicReconciling(t *testing.T) {
 		{
 			name:            "finalizer is set on Seed copy",
 			seedToReconcile: "europe",
-			configuration: &operatorv1alpha1.KubermaticConfiguration{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test",
-					Namespace: "kubermatic",
-				},
-				Spec: operatorv1alpha1.KubermaticConfigurationSpec{
-					Ingress: operatorv1alpha1.KubermaticIngressConfiguration{
-						Domain: "example.com",
-					},
-				},
-			},
-			seedsOnMaster: []string{"europe"},
-			syncedSeeds:   sets.NewString("europe"),
+			configuration:   &k8cConfig,
+			seedsOnMaster:   []string{"europe"},
+			syncedSeeds:     sets.New("europe"),
 			assertion: func(test *testcase, reconciler *Reconciler) error {
 				ctx := context.Background()
 
 				if err := reconciler.reconcile(ctx, reconciler.log, test.seedToReconcile); err != nil {
-					return fmt.Errorf("reconciliation failed: %v", err)
+					return fmt.Errorf("reconciliation failed: %w", err)
 				}
 
 				seed := kubermaticv1.Seed{}
@@ -143,7 +175,7 @@ func TestBasicReconciling(t *testing.T) {
 					Namespace: "kubermatic",
 					Name:      "europe",
 				}, &seed); err != nil {
-					return fmt.Errorf("failed to retrieve Seed: %v", err)
+					return fmt.Errorf("failed to retrieve Seed: %w", err)
 				}
 
 				if !kubernetes.HasFinalizer(&seed, common.CleanupFinalizer) {
@@ -157,24 +189,14 @@ func TestBasicReconciling(t *testing.T) {
 		{
 			name:            "finalizer triggers cleanup",
 			seedToReconcile: "goner",
-			configuration: &operatorv1alpha1.KubermaticConfiguration{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test",
-					Namespace: "kubermatic",
-				},
-				Spec: operatorv1alpha1.KubermaticConfigurationSpec{
-					Ingress: operatorv1alpha1.KubermaticIngressConfiguration{
-						Domain: "example.com",
-					},
-				},
-			},
-			seedsOnMaster: []string{"goner"},
-			syncedSeeds:   sets.NewString("goner"),
+			configuration:   &k8cConfig,
+			seedsOnMaster:   []string{"goner"},
+			syncedSeeds:     sets.New("goner"),
 			assertion: func(test *testcase, reconciler *Reconciler) error {
 				ctx := context.Background()
 
 				if err := reconciler.reconcile(ctx, reconciler.log, test.seedToReconcile); err != nil {
-					return fmt.Errorf("reconciliation failed: %v", err)
+					return fmt.Errorf("reconciliation failed: %w", err)
 				}
 
 				seed := kubermaticv1.Seed{}
@@ -182,7 +204,7 @@ func TestBasicReconciling(t *testing.T) {
 					Namespace: "kubermatic",
 					Name:      "goner",
 				}, &seed); err != nil {
-					return fmt.Errorf("failed to retrieve Seed: %v", err)
+					return fmt.Errorf("failed to retrieve Seed: %w", err)
 				}
 
 				if kubernetes.HasFinalizer(&seed, common.CleanupFinalizer) {
@@ -196,24 +218,14 @@ func TestBasicReconciling(t *testing.T) {
 		{
 			name:            "all cluster-wide resources are cleaned up when deleting a seed",
 			seedToReconcile: "europe",
-			configuration: &operatorv1alpha1.KubermaticConfiguration{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test",
-					Namespace: "kubermatic",
-				},
-				Spec: operatorv1alpha1.KubermaticConfigurationSpec{
-					Ingress: operatorv1alpha1.KubermaticIngressConfiguration{
-						Domain: "example.com",
-					},
-				},
-			},
-			seedsOnMaster: []string{"europe"},
-			syncedSeeds:   sets.NewString("europe"),
+			configuration:   &k8cConfig,
+			seedsOnMaster:   []string{"europe"},
+			syncedSeeds:     sets.New("europe"),
 			assertion: func(test *testcase, reconciler *Reconciler) error {
 				ctx := context.Background()
 
 				if err := reconciler.reconcile(ctx, reconciler.log, test.seedToReconcile); err != nil {
-					return fmt.Errorf("reconciliation failed: %v", err)
+					return fmt.Errorf("reconciliation failed: %w", err)
 				}
 
 				seedClient := reconciler.seedClients["europe"]
@@ -236,12 +248,11 @@ func TestBasicReconciling(t *testing.T) {
 
 				seed := &kubermaticv1.Seed{}
 				must(t, seedClient.Get(ctx, seedName, seed))
-				seed.DeletionTimestamp = &now
-				must(t, seedClient.Update(ctx, seed))
+				must(t, seedClient.Delete(ctx, seed))
 
 				// let the controller clean up
 				if err := reconciler.reconcile(ctx, reconciler.log, test.seedToReconcile); err != nil {
-					return fmt.Errorf("reconciliation failed: %v", err)
+					return fmt.Errorf("reconciliation failed: %w", err)
 				}
 
 				// all global resources should be gone
@@ -264,41 +275,16 @@ func TestBasicReconciling(t *testing.T) {
 		{
 			name:            "seeds in other namespaces are ignored",
 			seedToReconcile: "other",
-			configuration: &operatorv1alpha1.KubermaticConfiguration{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test",
-					Namespace: "kubermatic",
-				},
-				Spec: operatorv1alpha1.KubermaticConfigurationSpec{
-					Ingress: operatorv1alpha1.KubermaticIngressConfiguration{
-						Domain: "example.com",
-					},
-				},
-			},
-			seedsOnMaster: []string{"other"},
-			syncedSeeds:   sets.NewString("other"),
+			configuration:   &k8cConfig,
+			seedsOnMaster:   []string{"other"},
+			syncedSeeds:     sets.New("other"),
 			assertion: func(test *testcase, reconciler *Reconciler) error {
 				// The controller should never attempt to reconcile the Seed, so removing the
 				// seed client should not hurt it.
 				reconciler.seedClients = map[string]ctrlruntimeclient.Client{}
 
 				if err := reconciler.reconcile(context.Background(), reconciler.log, test.seedToReconcile); err != nil {
-					return fmt.Errorf("reconciliation failed: %v", err)
-				}
-
-				return nil
-			},
-		},
-
-		{
-			name:            "seeds without KubermaticConfiguration are ignored",
-			seedToReconcile: "europe",
-			configuration:   nil,
-			seedsOnMaster:   []string{"europe"},
-			syncedSeeds:     sets.NewString("europe"),
-			assertion: func(test *testcase, reconciler *Reconciler) error {
-				if err := reconciler.reconcile(context.Background(), reconciler.log, test.seedToReconcile); err != nil {
-					return fmt.Errorf("reconciliation failed: %v", err)
+					return fmt.Errorf("reconciliation failed: %w", err)
 				}
 
 				return nil
@@ -308,24 +294,14 @@ func TestBasicReconciling(t *testing.T) {
 		{
 			name:            "nodeport-proxy annotations are carried over to the loadbalancer service",
 			seedToReconcile: "seed-with-nodeport-proxy-annotations",
-			configuration: &operatorv1alpha1.KubermaticConfiguration{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test",
-					Namespace: "kubermatic",
-				},
-				Spec: operatorv1alpha1.KubermaticConfigurationSpec{
-					Ingress: operatorv1alpha1.KubermaticIngressConfiguration{
-						Domain: "example.com",
-					},
-				},
-			},
-			seedsOnMaster: []string{"seed-with-nodeport-proxy-annotations"},
-			syncedSeeds:   sets.NewString("seed-with-nodeport-proxy-annotations"),
+			configuration:   &k8cConfig,
+			seedsOnMaster:   []string{"seed-with-nodeport-proxy-annotations"},
+			syncedSeeds:     sets.New("seed-with-nodeport-proxy-annotations"),
 			assertion: func(test *testcase, reconciler *Reconciler) error {
 				ctx := context.Background()
 
 				if err := reconciler.reconcile(ctx, reconciler.log, test.seedToReconcile); err != nil {
-					return fmt.Errorf("reconciliation failed: %v", err)
+					return fmt.Errorf("reconciliation failed: %w", err)
 				}
 
 				seedClient := reconciler.seedClients["seed-with-nodeport-proxy-annotations"]
@@ -335,7 +311,7 @@ func TestBasicReconciling(t *testing.T) {
 					Namespace: "kubermatic",
 					Name:      "nodeport-proxy",
 				}, &svc); err != nil {
-					return fmt.Errorf("failed to retrieve nodeport-proxy Service: %v", err)
+					return fmt.Errorf("failed to retrieve nodeport-proxy Service: %w", err)
 				}
 
 				if svc.Annotations == nil {
@@ -355,22 +331,22 @@ func TestBasicReconciling(t *testing.T) {
 		{
 			name:            "when imagePullSecret is given secret should be provisioned",
 			seedToReconcile: "europe",
-			configuration: &operatorv1alpha1.KubermaticConfiguration{
+			configuration: &kubermaticv1.KubermaticConfiguration{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test",
 					Namespace: "kubermatic",
 				},
-				Spec: operatorv1alpha1.KubermaticConfigurationSpec{
+				Spec: kubermaticv1.KubermaticConfigurationSpec{
 					ImagePullSecret: imagePullSecret,
 				},
 			},
 			seedsOnMaster: []string{"europe"},
-			syncedSeeds:   sets.NewString("europe"),
+			syncedSeeds:   sets.New("europe"),
 			assertion: func(test *testcase, reconciler *Reconciler) error {
 				ctx := context.Background()
 
 				if err := reconciler.reconcile(ctx, reconciler.log, test.seedToReconcile); err != nil {
-					return fmt.Errorf("reconciliation failed: %v", err)
+					return fmt.Errorf("reconciliation failed: %w", err)
 				}
 
 				seedClient := reconciler.seedClients["europe"]
@@ -381,7 +357,7 @@ func TestBasicReconciling(t *testing.T) {
 					Namespace: "kubermatic",
 					Name:      common.DockercfgSecretName,
 				}, &secret); err != nil {
-					return fmt.Errorf("failed to retrieve dockercfg Secret: %v", err)
+					return fmt.Errorf("failed to retrieve dockercfg Secret: %w", err)
 				}
 
 				// secret data is not base64 encoded with fake client
@@ -396,7 +372,7 @@ func TestBasicReconciling(t *testing.T) {
 					Namespace: "kubermatic",
 					Name:      common.SeedControllerManagerDeploymentName,
 				}, &scm); err != nil {
-					return fmt.Errorf("failed to retrieve seed controller manager deployment: %v", err)
+					return fmt.Errorf("failed to retrieve seed controller manager deployment: %w", err)
 				}
 
 				var foundImagePullSecret bool
@@ -410,7 +386,6 @@ func TestBasicReconciling(t *testing.T) {
 				}
 
 				return nil
-
 			},
 		},
 	}
@@ -426,11 +401,11 @@ func TestBasicReconciling(t *testing.T) {
 	}
 }
 
-func createTestReconciler(allSeeds map[string]*kubermaticv1.Seed, cfg *operatorv1alpha1.KubermaticConfiguration, seeds []string, syncedSeeds sets.String) *Reconciler {
+func createTestReconciler(allSeeds map[string]*kubermaticv1.Seed, cfg *kubermaticv1.KubermaticConfiguration, seeds []string, syncedSeeds sets.Set[string]) *Reconciler {
 	masterObjects := []ctrlruntimeclient.Object{}
 	if cfg != nil {
 		// CABundle is defaulted in reallife scenarios
-		defaulted, err := common.DefaultConfiguration(cfg, kubermaticlog.NewDefault().Sugar())
+		defaulted, err := defaulting.DefaultConfiguration(cfg, kubermaticlog.NewDefault().Sugar())
 		if err != nil {
 			panic(err)
 		}
@@ -451,7 +426,7 @@ func createTestReconciler(allSeeds map[string]*kubermaticv1.Seed, cfg *operatorv
 	masterSeeds := map[string]*kubermaticv1.Seed{} // makes the seedsGetter implementation easier
 	seedObjects := map[string][]ctrlruntimeclient.Object{}
 	seedClients := map[string]ctrlruntimeclient.Client{}
-	seedRecorders := map[string]record.EventRecorder{}
+	seedRecorders := map[string]events.EventRecorder{}
 
 	for _, seedName := range seeds {
 		masterSeed := allSeeds[seedName].DeepCopy()
@@ -470,40 +445,41 @@ func createTestReconciler(allSeeds map[string]*kubermaticv1.Seed, cfg *operatorv
 			seedObjects[seedName] = append(seedObjects[seedName], masterSeed.DeepCopy())
 		}
 
-		seedClients[seedName] = ctrlruntimefakeclient.
+		seedClients[seedName] = fake.
 			NewClientBuilder().
-			WithScheme(scheme.Scheme).
+			WithScheme(testScheme).
 			WithObjects(seedObjects[seedName]...).
 			Build()
 
-		seedRecorders[seedName] = record.NewFakeRecorder(999)
+		seedRecorders[seedName] = events.NewFakeRecorder(999)
 	}
 
-	masterClient := ctrlruntimefakeclient.
+	masterClient := fake.
 		NewClientBuilder().
-		WithScheme(scheme.Scheme).
+		WithScheme(testScheme).
 		WithObjects(masterObjects...).
 		Build()
 
-	masterRecorder := record.NewFakeRecorder(999)
+	masterRecorder := events.NewFakeRecorder(999)
 
-	versions := kubermatic.NewDefaultVersions()
-	versions.Kubermatic = "latest"
-	versions.UI = "latest"
+	versions := kubermatic.GetVersions()
+	versions.KubermaticContainerTag = "latest"
+	versions.UIContainerTag = "latest"
 
 	seedsGetter := func() (map[string]*kubermaticv1.Seed, error) {
 		return masterSeeds, nil
 	}
 
 	return &Reconciler{
-		log:            kubermaticlog.New(true, kubermaticlog.FormatConsole).Sugar(),
-		scheme:         scheme.Scheme,
-		namespace:      "kubermatic",
-		masterClient:   masterClient,
-		masterRecorder: masterRecorder,
-		seedClients:    seedClients,
-		seedRecorders:  seedRecorders,
-		seedsGetter:    seedsGetter,
-		versions:       versions,
+		log:                    zap.NewNop().Sugar(),
+		scheme:                 scheme.Scheme,
+		namespace:              "kubermatic",
+		masterClient:           masterClient,
+		masterRecorder:         masterRecorder,
+		configGetter:           test.NewConfigGetter(cfg),
+		seedClients:            seedClients,
+		seedRecorders:          seedRecorders,
+		initializedSeedsGetter: seedsGetter,
+		versions:               versions,
 	}
 }

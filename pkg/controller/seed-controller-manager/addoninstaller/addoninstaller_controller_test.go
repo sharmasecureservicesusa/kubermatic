@@ -18,19 +18,21 @@ package addoninstaller
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"testing"
 
-	"github.com/go-test/deep"
-
-	"k8c.io/kubermatic/v2/pkg/crd/client/clientset/versioned/scheme"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/provider/kubernetes"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlruntimefakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 )
 
 var addons = kubermaticv1.AddonList{Items: []kubermaticv1.Addon{
@@ -41,11 +43,6 @@ var addons = kubermaticv1.AddonList{Items: []kubermaticv1.Addon{
 		Annotations: map[string]string{"foo": "bar"},
 	}},
 }}
-
-func truePtr() *bool {
-	b := true
-	return &b
-}
 
 func TestCreateAddon(t *testing.T) {
 	name := "test-cluster"
@@ -58,23 +55,10 @@ func TestCreateAddon(t *testing.T) {
 			name: "successfully created",
 			expectedClusterAddons: []*kubermaticv1.Addon{
 				{
-					TypeMeta: metav1.TypeMeta{
-						APIVersion: "kubermatic.k8s.io/v1",
-						Kind:       "Addon",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:            "Foo",
-						Namespace:       "cluster-" + name,
+						Namespace:       kubernetes.NamespaceName(name),
 						ResourceVersion: "1",
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion:         "kubermatic.k8s.io/v1",
-								Kind:               "Cluster",
-								Name:               name,
-								Controller:         truePtr(),
-								BlockOwnerDeletion: truePtr(),
-							},
-						},
 					},
 					Spec: kubermaticv1.AddonSpec{
 						Name: "Foo",
@@ -86,25 +70,12 @@ func TestCreateAddon(t *testing.T) {
 					},
 				},
 				{
-					TypeMeta: metav1.TypeMeta{
-						APIVersion: "kubermatic.k8s.io/v1",
-						Kind:       "Addon",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:            "Bar",
-						Namespace:       "cluster-" + name,
+						Namespace:       kubernetes.NamespaceName(name),
 						ResourceVersion: "1",
 						Labels:          map[string]string{"addons.kubermatic.io/ensure": "true"},
 						Annotations:     map[string]string{"foo": "bar"},
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion:         "kubermatic.k8s.io/v1",
-								Kind:               "Cluster",
-								Name:               name,
-								Controller:         truePtr(),
-								BlockOwnerDeletion: truePtr(),
-							},
-						},
 					},
 					Spec: kubermaticv1.AddonSpec{
 						Name: "Bar",
@@ -120,32 +91,38 @@ func TestCreateAddon(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name: name,
 				},
-				Spec:    kubermaticv1.ClusterSpec{},
-				Address: kubermaticv1.ClusterAddress{},
+				Spec: kubermaticv1.ClusterSpec{},
 				Status: kubermaticv1.ClusterStatus{
 					ExtendedHealth: kubermaticv1.ExtendedClusterHealth{
-
 						Apiserver: kubermaticv1.HealthStatusUp,
 					},
-					NamespaceName: "cluster-" + name,
+					NamespaceName: kubernetes.NamespaceName(name),
 				},
 			},
 		},
 	}
 
 	for _, test := range tests {
-
 		t.Run(test.name, func(t *testing.T) {
-			client := ctrlruntimefakeclient.
+			client := fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				WithObjects(test.cluster).
+				WithIndex(&kubermaticv1.Addon{}, addonDefaultKey, func(rawObj ctrlruntimeclient.Object) []string {
+					a := rawObj.(*kubermaticv1.Addon)
+					return []string{strconv.FormatBool(a.Spec.IsDefault)}
+				}).
 				Build()
 
+			config := createKubermaticConfiguration(addons)
+			configGetter, err := kubernetes.StaticKubermaticConfigurationGetterFactory(config)
+			if err != nil {
+				t.Fatalf("Failed to create Config Getter: %v", err)
+			}
+
 			reconciler := Reconciler{
-				log:              kubermaticlog.New(true, kubermaticlog.FormatConsole).Sugar(),
-				Client:           client,
-				kubernetesAddons: addons,
+				log:          kubermaticlog.New(true, kubermaticlog.FormatConsole).Sugar(),
+				Client:       client,
+				configGetter: configGetter,
 			}
 
 			if _, err := reconciler.reconcile(context.Background(), reconciler.log, test.cluster); err != nil {
@@ -159,12 +136,28 @@ func TestCreateAddon(t *testing.T) {
 					addonFromClient); err != nil {
 					t.Fatalf("Did not find expected addon %q", expectedAddon.Name)
 				}
-				if diff := deep.Equal(addonFromClient, expectedAddon); diff != nil {
-					t.Errorf("created addon is not equal to expected addon, diff: %v", diff)
+				if d := diff.ObjectDiff(expectedAddon, addonFromClient); d != "" {
+					t.Errorf("created addon is not equal to expected addon:\n%v", d)
 				}
 			}
-
 		})
+	}
+}
+
+func createKubermaticConfiguration(addons kubermaticv1.AddonList) *kubermaticv1.KubermaticConfiguration {
+	encoded, err := yaml.Marshal(addons)
+	if err != nil {
+		panic(fmt.Sprintf("failed to marshal addon list: %v", err))
+	}
+
+	return &kubermaticv1.KubermaticConfiguration{
+		Spec: kubermaticv1.KubermaticConfigurationSpec{
+			UserCluster: kubermaticv1.KubermaticUserClusterConfiguration{
+				Addons: kubermaticv1.KubermaticAddonsConfiguration{
+					DefaultManifests: string(encoded),
+				},
+			},
+		},
 	}
 }
 
@@ -180,23 +173,10 @@ func TestUpdateAddon(t *testing.T) {
 			name: "successfully created one addon and updated another",
 			existingClusterAddons: []*kubermaticv1.Addon{
 				{
-					TypeMeta: metav1.TypeMeta{
-						APIVersion: "kubermatic.k8s.io/v1",
-						Kind:       "Addon",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:            "Bar",
-						Namespace:       "cluster-" + name,
+						Namespace:       kubernetes.NamespaceName(name),
 						ResourceVersion: "1",
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion:         "kubermatic.k8s.io/v1",
-								Kind:               "Cluster",
-								Name:               name,
-								Controller:         truePtr(),
-								BlockOwnerDeletion: truePtr(),
-							},
-						},
 					},
 					Spec: kubermaticv1.AddonSpec{
 						Name: "Bar",
@@ -210,23 +190,10 @@ func TestUpdateAddon(t *testing.T) {
 			},
 			expectedClusterAddons: []*kubermaticv1.Addon{
 				{
-					TypeMeta: metav1.TypeMeta{
-						APIVersion: "kubermatic.k8s.io/v1",
-						Kind:       "Addon",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:            "Foo",
-						Namespace:       "cluster-" + name,
+						Namespace:       kubernetes.NamespaceName(name),
 						ResourceVersion: "1",
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion:         "kubermatic.k8s.io/v1",
-								Kind:               "Cluster",
-								Name:               name,
-								Controller:         truePtr(),
-								BlockOwnerDeletion: truePtr(),
-							},
-						},
 					},
 					Spec: kubermaticv1.AddonSpec{
 						Name: "Foo",
@@ -238,25 +205,12 @@ func TestUpdateAddon(t *testing.T) {
 					},
 				},
 				{
-					TypeMeta: metav1.TypeMeta{
-						APIVersion: "kubermatic.k8s.io/v1",
-						Kind:       "Addon",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:            "Bar",
-						Namespace:       "cluster-" + name,
+						Namespace:       kubernetes.NamespaceName(name),
 						Labels:          map[string]string{"addons.kubermatic.io/ensure": "true"},
 						Annotations:     map[string]string{"foo": "bar"},
 						ResourceVersion: "2",
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion:         "kubermatic.k8s.io/v1",
-								Kind:               "Cluster",
-								Name:               name,
-								Controller:         truePtr(),
-								BlockOwnerDeletion: truePtr(),
-							},
-						},
 					},
 					Spec: kubermaticv1.AddonSpec{
 						Name: "Bar",
@@ -272,14 +226,12 @@ func TestUpdateAddon(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name: name,
 				},
-				Spec:    kubermaticv1.ClusterSpec{},
-				Address: kubermaticv1.ClusterAddress{},
+				Spec: kubermaticv1.ClusterSpec{},
 				Status: kubermaticv1.ClusterStatus{
 					ExtendedHealth: kubermaticv1.ExtendedClusterHealth{
-
 						Apiserver: kubermaticv1.HealthStatusUp,
 					},
-					NamespaceName: "cluster-" + name,
+					NamespaceName: kubernetes.NamespaceName(name),
 				},
 			},
 		},
@@ -287,23 +239,10 @@ func TestUpdateAddon(t *testing.T) {
 			name: "successfully created two addons and deleted one",
 			existingClusterAddons: []*kubermaticv1.Addon{
 				{
-					TypeMeta: metav1.TypeMeta{
-						APIVersion: "kubermatic.k8s.io/v1",
-						Kind:       "Addon",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:            "to-be-deleted",
-						Namespace:       "cluster-" + name,
+						Namespace:       kubernetes.NamespaceName(name),
 						ResourceVersion: "1",
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion:         "kubermatic.k8s.io/v1",
-								Kind:               "Cluster",
-								Name:               name,
-								Controller:         truePtr(),
-								BlockOwnerDeletion: truePtr(),
-							},
-						},
 					},
 					Spec: kubermaticv1.AddonSpec{
 						Name: "ToBeDeleted",
@@ -317,23 +256,10 @@ func TestUpdateAddon(t *testing.T) {
 			},
 			expectedClusterAddons: []*kubermaticv1.Addon{
 				{
-					TypeMeta: metav1.TypeMeta{
-						APIVersion: "kubermatic.k8s.io/v1",
-						Kind:       "Addon",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:            "Foo",
-						Namespace:       "cluster-" + name,
+						Namespace:       kubernetes.NamespaceName(name),
 						ResourceVersion: "1",
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion:         "kubermatic.k8s.io/v1",
-								Kind:               "Cluster",
-								Name:               name,
-								Controller:         truePtr(),
-								BlockOwnerDeletion: truePtr(),
-							},
-						},
 					},
 					Spec: kubermaticv1.AddonSpec{
 						Name: "Foo",
@@ -345,25 +271,12 @@ func TestUpdateAddon(t *testing.T) {
 					},
 				},
 				{
-					TypeMeta: metav1.TypeMeta{
-						APIVersion: "kubermatic.k8s.io/v1",
-						Kind:       "Addon",
-					},
 					ObjectMeta: metav1.ObjectMeta{
 						Name:            "Bar",
-						Namespace:       "cluster-" + name,
+						Namespace:       kubernetes.NamespaceName(name),
 						Labels:          map[string]string{"addons.kubermatic.io/ensure": "true"},
 						Annotations:     map[string]string{"foo": "bar"},
 						ResourceVersion: "1",
-						OwnerReferences: []metav1.OwnerReference{
-							{
-								APIVersion:         "kubermatic.k8s.io/v1",
-								Kind:               "Cluster",
-								Name:               name,
-								Controller:         truePtr(),
-								BlockOwnerDeletion: truePtr(),
-							},
-						},
 					},
 					Spec: kubermaticv1.AddonSpec{
 						Name: "Bar",
@@ -379,14 +292,12 @@ func TestUpdateAddon(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name: name,
 				},
-				Spec:    kubermaticv1.ClusterSpec{},
-				Address: kubermaticv1.ClusterAddress{},
+				Spec: kubermaticv1.ClusterSpec{},
 				Status: kubermaticv1.ClusterStatus{
 					ExtendedHealth: kubermaticv1.ExtendedClusterHealth{
-
 						Apiserver: kubermaticv1.HealthStatusUp,
 					},
-					NamespaceName: "cluster-" + name,
+					NamespaceName: kubernetes.NamespaceName(name),
 				},
 			},
 		},
@@ -396,19 +307,30 @@ func TestUpdateAddon(t *testing.T) {
 	}
 
 	for _, test := range tests {
-
 		t.Run(test.name, func(t *testing.T) {
 			objs := []ctrlruntimeclient.Object{test.cluster}
 			for _, a := range test.existingClusterAddons {
 				objs = append(objs, a)
 			}
 
-			client := ctrlruntimefakeclient.NewClientBuilder().WithObjects(objs...).Build()
+			client := fake.NewClientBuilder().
+				WithObjects(objs...).
+				WithIndex(&kubermaticv1.Addon{}, addonDefaultKey, func(rawObj ctrlruntimeclient.Object) []string {
+					a := rawObj.(*kubermaticv1.Addon)
+					return []string{strconv.FormatBool(a.Spec.IsDefault)}
+				}).
+				Build()
+
+			config := createKubermaticConfiguration(addons)
+			configGetter, err := kubernetes.StaticKubermaticConfigurationGetterFactory(config)
+			if err != nil {
+				t.Fatalf("Failed to create Config Getter: %v", err)
+			}
 
 			reconciler := Reconciler{
-				log:              kubermaticlog.New(true, kubermaticlog.FormatConsole).Sugar(),
-				Client:           client,
-				kubernetesAddons: addons,
+				log:          kubermaticlog.New(true, kubermaticlog.FormatConsole).Sugar(),
+				Client:       client,
+				configGetter: configGetter,
 			}
 
 			if _, err := reconciler.reconcile(context.Background(), reconciler.log, test.cluster); err != nil {
@@ -422,11 +344,10 @@ func TestUpdateAddon(t *testing.T) {
 					addonFromClient); err != nil {
 					t.Fatalf("Did not find expected addon %q", expectedAddon.Name)
 				}
-				if diff := deep.Equal(addonFromClient, expectedAddon); diff != nil {
-					t.Errorf("created addon is not equal to expected addon, diff: %v", diff)
+				if d := diff.ObjectDiff(expectedAddon, addonFromClient); d != "" {
+					t.Errorf("created addon is not equal to expected addon:\n%v", d)
 				}
 			}
-
 		})
 	}
 }

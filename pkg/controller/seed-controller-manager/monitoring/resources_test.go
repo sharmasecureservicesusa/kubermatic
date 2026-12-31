@@ -20,9 +20,9 @@ import (
 	"context"
 	"testing"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/sdk/v2/semver"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/semver"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -50,7 +50,6 @@ func TestCreateConfigMap(t *testing.T) {
 					},
 					Version: *semver.NewSemverOrDie("v1.11.3"),
 				},
-				Address: kubermaticv1.ClusterAddress{},
 				Status: kubermaticv1.ClusterStatus{
 					NamespaceName: "cluster-nico1",
 				},
@@ -69,7 +68,6 @@ func TestCreateConfigMap(t *testing.T) {
 					},
 					Version: *semver.NewSemverOrDie("v1.11.3"),
 				},
-				Address: kubermaticv1.ClusterAddress{},
 				Status: kubermaticv1.ClusterStatus{
 					NamespaceName: "cluster-nico1",
 				},
@@ -107,7 +105,7 @@ func TestCreateConfigMap(t *testing.T) {
 			}
 			controller := newTestReconciler(t, objects)
 
-			data, err := controller.getClusterTemplateData(ctx, controller.Client, test.cluster)
+			data, err := controller.getClusterTemplateData(ctx, controller, test.cluster)
 			if err != nil {
 				t.Fatal(err)
 				return
@@ -119,7 +117,7 @@ func TestCreateConfigMap(t *testing.T) {
 
 			keyName := types.NamespacedName{Namespace: test.cluster.Status.NamespaceName, Name: resources.PrometheusConfigConfigMapName}
 			gotConfigMap := &corev1.ConfigMap{}
-			if err := controller.Client.Get(ctx, keyName, gotConfigMap); err != nil {
+			if err := controller.Get(ctx, keyName, gotConfigMap); err != nil {
 				t.Fatalf("failed to get the ConfigMap from the dynamic client: %v", err)
 			}
 

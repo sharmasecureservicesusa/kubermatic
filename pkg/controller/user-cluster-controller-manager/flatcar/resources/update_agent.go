@@ -18,8 +18,8 @@ package resources
 
 import (
 	nodelabelerapi "k8c.io/kubermatic/v2/pkg/controller/user-cluster-controller-manager/node-labeler/api"
-	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -36,10 +36,10 @@ var (
 	hostPathType            = corev1.HostPathUnset
 )
 
-func AgentDaemonSetCreator(getRegistry GetImageRegistry) reconciling.NamedDaemonSetCreatorGetter {
-	var userCore int64 = 500 // UID of the flatcar admin user 'core'
+func AgentDaemonSetReconciler(imageRewriter registry.ImageRewriter) reconciling.NamedDaemonSetReconcilerFactory {
+	var rootUser int64 = 0
 
-	return func() (string, reconciling.DaemonSetCreator) {
+	return func() (string, reconciling.DaemonSetReconciler) {
 		return AgentDaemonSetName, func(ds *appsv1.DaemonSet) (*appsv1.DaemonSet, error) {
 			ds.Spec.UpdateStrategy.Type = appsv1.RollingUpdateDaemonSetStrategyType
 
@@ -50,23 +50,25 @@ func AgentDaemonSetCreator(getRegistry GetImageRegistry) reconciling.NamedDaemon
 			}
 			ds.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable = &daemonSetMaxUnavailable
 
+			// We broke compatibility with upstream in #5875 and instead of performing a migration,
+			// we simply keep the changed labels.
 			labels := map[string]string{"app.kubernetes.io/name": AgentDaemonSetName}
 
 			ds.Spec.Selector = &metav1.LabelSelector{MatchLabels: labels}
-			ds.Spec.Template.ObjectMeta.Labels = labels
+			ds.Spec.Template.Labels = labels
 
 			// The agent should only run on Flatcar nodes
 			ds.Spec.Template.Spec.NodeSelector = map[string]string{nodelabelerapi.DistributionLabelKey: nodelabelerapi.FlatcarLabelValue}
 
-			ds.Spec.Template.Spec.ServiceAccountName = AgentServiceAccountName
+			ds.Spec.Template.Spec.ServiceAccountName = agentServiceAccountName
 
 			ds.Spec.Template.Spec.Containers = []corev1.Container{
 				{
 					Name:    "update-agent",
-					Image:   getRegistry(resources.RegistryQuay) + "/kinvolk/flatcar-linux-update-operator:v0.7.3",
+					Image:   operatorImage(imageRewriter),
 					Command: []string{"/bin/update-agent"},
 					SecurityContext: &corev1.SecurityContext{
-						RunAsUser: &userCore,
+						RunAsUser: &rootUser,
 					},
 					Env: []corev1.EnvVar{
 						{
@@ -109,6 +111,7 @@ func AgentDaemonSetCreator(getRegistry GetImageRegistry) reconciling.NamedDaemon
 				},
 			}
 
+			// This does not match upstream because in KKP, user clusters have no control-plane nodes.
 			ds.Spec.Template.Spec.Tolerations = []corev1.Toleration{
 				{
 					Effect:   corev1.TaintEffectNoSchedule,

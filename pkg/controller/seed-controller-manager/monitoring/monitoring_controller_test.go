@@ -17,21 +17,22 @@ limitations under the License.
 package monitoring
 
 import (
+	"context"
 	"testing"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlruntimefakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 const (
 	TestDC = "regular-do1"
 )
 
-func newTestReconciler(t *testing.T, objects []ctrlruntimeclient.Object) *Reconciler {
-	dynamicClient := ctrlruntimefakeclient.
+func newTestReconciler(_ *testing.T, objects []ctrlruntimeclient.Object) *Reconciler {
+	dynamicClient := fake.
 		NewClientBuilder().
 		WithObjects(objects...).
 		Build()
@@ -39,6 +40,7 @@ func newTestReconciler(t *testing.T, objects []ctrlruntimeclient.Object) *Reconc
 	reconciler := &Reconciler{
 		Client:               dynamicClient,
 		seedGetter:           seed,
+		configGetter:         kubermaticConfiguration,
 		nodeAccessNetwork:    "192.0.2.0/24",
 		dockerPullConfigJSON: []byte{},
 		features:             Features{},
@@ -62,6 +64,20 @@ func seed() (*kubermaticv1.Seed, error) {
 						BringYourOwn: &kubermaticv1.DatacenterSpecBringYourOwn{},
 					},
 				},
+				"us-central1-baremetal": {
+					Location: "us-central",
+					Country:  "US",
+					Spec: kubermaticv1.DatacenterSpec{
+						Baremetal: &kubermaticv1.DatacenterSpecBaremetal{},
+					},
+				},
+				"us-central1-edge": {
+					Location: "us-central",
+					Country:  "US",
+					Spec: kubermaticv1.DatacenterSpec{
+						Edge: &kubermaticv1.DatacenterSpecEdge{},
+					},
+				},
 				"private-do1": {
 					Location: "US ",
 					Country:  "NL",
@@ -81,6 +97,15 @@ func seed() (*kubermaticv1.Seed, error) {
 					},
 				},
 			},
+		},
+	}, nil
+}
+
+func kubermaticConfiguration(_ context.Context) (*kubermaticv1.KubermaticConfiguration, error) {
+	return &kubermaticv1.KubermaticConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "kubermatic",
+			Namespace: "kubermatic",
 		},
 	}, nil
 }

@@ -23,9 +23,8 @@ import (
 
 	"go.uber.org/zap"
 
-	kubermaticapiv1 "k8c.io/kubermatic/v2/pkg/api/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kubermaticpred "k8c.io/kubermatic/v2/pkg/controller/util/predicate"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
 	kuberneteshelper "k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
 	"k8c.io/kubermatic/v2/pkg/util/workerlabel"
@@ -35,7 +34,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -43,22 +43,23 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
 	// This controller syncs the kubermatic constraints to constraint on the user cluster.
-	ControllerName = "constraint_syncing_controller"
-	finalizer      = kubermaticapiv1.KubermaticUserClusterNsDefaultConstraintCleanupFinalizer
-	Key            = "default"
-	AddAction      = "add"
-	RemoveAction   = "remove"
+	ControllerName = "kkp-constraint-synchronizer"
+	key            = "default"
+	addAction      = "add"
+	removeAction   = "remove"
+
+	// cleanupFinalizer indicates that kubermatic constraints on the user cluster namespace need cleanup.
+	cleanupFinalizer = "kubermatic.k8c.io/cleanup-kubermatic-usercluster-ns-default-constraints"
 )
 
 type reconciler struct {
 	log                     *zap.SugaredLogger
 	workerNameLabelSelector labels.Selector
-	recorder                record.EventRecorder
+	recorder                events.EventRecorder
 	namespace               string
 	seedClient              ctrlruntimeclient.Client
 }
@@ -95,63 +96,45 @@ func withEventFilter() predicate.Predicate {
 	}
 }
 
-func Add(ctx context.Context,
+func Add(
 	mgr manager.Manager,
 	log *zap.SugaredLogger,
 	workerName string,
 	namespace string,
-	numWorkers int) error {
-
+	numWorkers int,
+) error {
 	workerSelector, err := workerlabel.LabelSelector(workerName)
 	if err != nil {
-		return fmt.Errorf("failed to build worker-name selector: %v", err)
+		return fmt.Errorf("failed to build worker-name selector: %w", err)
 	}
 
 	reconciler := &reconciler{
 		log:                     log.Named(ControllerName),
 		workerNameLabelSelector: workerSelector,
-		recorder:                mgr.GetEventRecorderFor(ControllerName),
+		recorder:                mgr.GetEventRecorder(ControllerName),
 		namespace:               namespace,
 		seedClient:              mgr.GetClient(),
 	}
 
-	c, err := controller.New(ControllerName, mgr, controller.Options{Reconciler: reconciler, MaxConcurrentReconciles: numWorkers})
-	if err != nil {
-		return fmt.Errorf("failed to construct controller: %v", err)
-	}
+	constraintHandler := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, a ctrlruntimeclient.Object) []reconcile.Request {
+		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: a.GetName(), Namespace: namespace}}}
+	})
+	clusterHandler := enqueueConstraints(reconciler.seedClient, reconciler.log, namespace)
 
-	if err := c.Watch(
-		&source.Kind{Type: &kubermaticv1.Cluster{}},
-		enqueueConstraints(reconciler.seedClient, reconciler.log, namespace),
-		workerlabel.Predicates(workerName),
-		opaPredicate(),
-	); err != nil {
-		return fmt.Errorf("failed to create watch for clusters: %w", err)
-	}
+	_, err = builder.ControllerManagedBy(mgr).
+		Named(ControllerName).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: numWorkers,
+		}).
+		For(&kubermaticv1.Constraint{}, builder.WithPredicates(kubermaticpred.ByNamespace(namespace))).
+		Watches(&kubermaticv1.Constraint{}, constraintHandler, builder.WithPredicates(ByLabel(key), withEventFilter())).
+		Watches(&kubermaticv1.Cluster{}, clusterHandler, builder.WithPredicates(workerlabel.Predicate(workerName), opaPredicate())).
+		Build(reconciler)
 
-	if err := c.Watch(
-		&source.Kind{Type: &kubermaticv1.Constraint{}},
-		&handler.EnqueueRequestForObject{},
-		kubermaticpred.ByNamespace(namespace),
-	); err != nil {
-		return fmt.Errorf("failed to create watch for seed constraints: %v", err)
-	}
-
-	if err := c.Watch(
-		&source.Kind{Type: &kubermaticv1.Constraint{}},
-		handler.EnqueueRequestsFromMapFunc(func(a ctrlruntimeclient.Object) []reconcile.Request {
-			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: a.GetName(), Namespace: namespace}}}
-		}),
-		ByLabel(Key),
-		withEventFilter(),
-	); err != nil {
-		return fmt.Errorf("failed to create watch for user cluster namespace constraints: %v", err)
-	}
-
-	return nil
+	return err
 }
 
-// ByLabel returns a predicate func that only includes objects with the given label
+// ByLabel returns a predicate func that only includes objects with the given label.
 func ByLabel(key string) predicate.Funcs {
 	return kubermaticpred.Factory(func(o ctrlruntimeclient.Object) bool {
 		labels := o.GetLabels()
@@ -165,21 +148,21 @@ func ByLabel(key string) predicate.Funcs {
 }
 
 // Reconcile reconciles the kubermatic constraints in the seed cluster and syncs them to all user clusters namespace
-// which have opa integration enabled
+// which have opa integration enabled.
 func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
-
-	log := r.log.With("request", request)
+	log := r.log.With("constraint", request)
 	log.Debug("Reconciling")
 
 	constraint := &kubermaticv1.Constraint{}
-	if err := r.seedClient.Get(ctx, request.NamespacedName, constraint); err != nil {
-		return reconcile.Result{}, fmt.Errorf("failed to get constraint %s: %v", constraint.Name, ctrlruntimeclient.IgnoreNotFound(err))
+	if err := r.seedClient.Get(ctx, request.NamespacedName, constraint); ctrlruntimeclient.IgnoreNotFound(err) != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to get constraint %s: %w", request.Name, err)
+	} else if err != nil { // NotFound
+		return reconcile.Result{}, nil
 	}
 
 	err := r.reconcile(ctx, constraint, log)
 	if err != nil {
-		log.Errorw("ReconcilingError", zap.Error(err))
-		r.recorder.Eventf(constraint, corev1.EventTypeWarning, "ReconcilingError", err.Error())
+		r.recorder.Eventf(constraint, nil, corev1.EventTypeWarning, "ReconcilingError", "Reconciling", err.Error())
 	}
 
 	return reconcile.Result{}, err
@@ -187,15 +170,15 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 
 func addLabel(constraint *kubermaticv1.Constraint) *kubermaticv1.Constraint {
 	if constraint.Labels != nil {
-		constraint.Labels[Key] = constraint.Name
+		constraint.Labels[key] = constraint.Name
 	} else {
-		constraint.Labels = map[string]string{Key: constraint.Name}
+		constraint.Labels = map[string]string{key: constraint.Name}
 	}
 	return constraint
 }
 
-func constraintCreatorGetter(constraint *kubermaticv1.Constraint) reconciling.NamedKubermaticV1ConstraintCreatorGetter {
-	return func() (string, reconciling.KubermaticV1ConstraintCreator) {
+func constraintReconcilerFactory(constraint *kubermaticv1.Constraint) reconciling.NamedConstraintReconcilerFactory {
+	return func() (string, reconciling.ConstraintReconciler) {
 		return constraint.Name, func(c *kubermaticv1.Constraint) (*kubermaticv1.Constraint, error) {
 			c.Name = constraint.Name
 			c.Spec = constraint.Spec
@@ -208,21 +191,21 @@ func constraintCreatorGetter(constraint *kubermaticv1.Constraint) reconciling.Na
 func (r *reconciler) patchFinalizer(ctx context.Context, constraint *kubermaticv1.Constraint, action string) error {
 	oldconstraint := constraint.DeepCopy()
 
-	if action == AddAction {
-		kuberneteshelper.AddFinalizer(constraint, finalizer)
-	} else if action == RemoveAction {
-		kuberneteshelper.RemoveFinalizer(constraint, finalizer)
+	switch action {
+	case addAction:
+		kuberneteshelper.AddFinalizer(constraint, cleanupFinalizer)
+	case removeAction:
+		kuberneteshelper.RemoveFinalizer(constraint, cleanupFinalizer)
 	}
 
 	if err := r.seedClient.Patch(ctx, constraint, ctrlruntimeclient.MergeFrom(oldconstraint)); err != nil {
-		return fmt.Errorf("failed to %s constraint finalizer %s: %v", action, constraint.Name, err)
+		return fmt.Errorf("failed to %s constraint finalizer %s: %w", action, constraint.Name, err)
 	}
 
 	return nil
 }
 
 func (r *reconciler) reconcile(ctx context.Context, constraint *kubermaticv1.Constraint, log *zap.SugaredLogger) error {
-
 	clusterList := &kubermaticv1.ClusterList{}
 	if err := r.seedClient.List(ctx, clusterList, &ctrlruntimeclient.ListOptions{LabelSelector: r.workerNameLabelSelector}); err != nil {
 		return fmt.Errorf("failed listing clusters: %w", err)
@@ -235,8 +218,7 @@ func (r *reconciler) reconcile(ctx context.Context, constraint *kubermaticv1.Con
 
 	// constraint deletion
 	if !constraint.DeletionTimestamp.IsZero() {
-
-		if !kuberneteshelper.HasFinalizer(constraint, finalizer) {
+		if !kuberneteshelper.HasFinalizer(constraint, cleanupFinalizer) {
 			return nil
 		}
 
@@ -244,7 +226,7 @@ func (r *reconciler) reconcile(ctx context.Context, constraint *kubermaticv1.Con
 			return err
 		}
 
-		if err := r.patchFinalizer(ctx, constraint, RemoveAction); err != nil {
+		if err := r.patchFinalizer(ctx, constraint, removeAction); err != nil {
 			return err
 		}
 
@@ -252,8 +234,8 @@ func (r *reconciler) reconcile(ctx context.Context, constraint *kubermaticv1.Con
 	}
 
 	// constraint initialization
-	if !kuberneteshelper.HasFinalizer(constraint, finalizer) {
-		if err := r.patchFinalizer(ctx, constraint, AddAction); err != nil {
+	if !kuberneteshelper.HasFinalizer(constraint, cleanupFinalizer) {
+		if err := r.patchFinalizer(ctx, constraint, addAction); err != nil {
 			return err
 		}
 	}
@@ -270,12 +252,12 @@ func (r *reconciler) reconcile(ctx context.Context, constraint *kubermaticv1.Con
 }
 
 func (r *reconciler) ensureConstraint(ctx context.Context, log *zap.SugaredLogger, constraint *kubermaticv1.Constraint, clusterList []kubermaticv1.Cluster) error {
-	constraintCreatorGetters := []reconciling.NamedKubermaticV1ConstraintCreatorGetter{
-		constraintCreatorGetter(constraint),
+	constraintReconcilerFactories := []reconciling.NamedConstraintReconcilerFactory{
+		constraintReconcilerFactory(constraint),
 	}
 
 	if err := r.syncAllClustersNS(ctx, log, constraint, clusterList, func(seedClient ctrlruntimeclient.Client, constraint *kubermaticv1.Constraint, namespace string) error {
-		return reconciling.ReconcileKubermaticV1Constraints(ctx, constraintCreatorGetters, namespace, seedClient)
+		return reconciling.ReconcileConstraints(ctx, constraintReconcilerFactories, namespace, seedClient)
 	}); err != nil {
 		return err
 	}
@@ -284,9 +266,7 @@ func (r *reconciler) ensureConstraint(ctx context.Context, log *zap.SugaredLogge
 }
 
 func (r *reconciler) cleanupConstraint(ctx context.Context, log *zap.SugaredLogger, constraint *kubermaticv1.Constraint, clusterList []kubermaticv1.Cluster) error {
-
 	if err := r.syncAllClustersNS(ctx, log, constraint, clusterList, func(seedClient ctrlruntimeclient.Client, constraint *kubermaticv1.Constraint, namespace string) error {
-
 		log := log.With("constraint", constraint)
 
 		constraint = &kubermaticv1.Constraint{
@@ -302,10 +282,10 @@ func (r *reconciler) cleanupConstraint(ctx context.Context, log *zap.SugaredLogg
 			return ctrlruntimeclient.IgnoreNotFound(err)
 		}
 
-		log.Debugw("cleanup processing:", namespace)
+		log.Debug("Deleting constraint")
 		err = seedClient.Delete(ctx, constraint)
-		return ctrlruntimeclient.IgnoreNotFound(err)
 
+		return ctrlruntimeclient.IgnoreNotFound(err)
 	}); err != nil {
 		return err
 	}
@@ -322,32 +302,36 @@ func (r *reconciler) syncAllClustersNS(
 	log *zap.SugaredLogger,
 	constraint *kubermaticv1.Constraint,
 	clusterList []kubermaticv1.Cluster,
-	actionFunc func(seedClient ctrlruntimeclient.Client, constraint *kubermaticv1.Constraint, namespace string) error) error {
-
+	actionFunc func(seedClient ctrlruntimeclient.Client, constraint *kubermaticv1.Constraint, namespace string) error,
+) error {
 	for _, userCluster := range clusterList {
-
-		clusterName := userCluster.Spec.HumanReadableName
+		clusterName := userCluster.Name
+		clusterLog := log.With("cluster", clusterName)
 
 		// cluster Validation
 		if userCluster.Spec.Pause {
-			log.Debugw("Cluster paused, skipping", "cluster", clusterName)
+			clusterLog.Debug("Cluster paused, skipping")
+			continue
+		}
+
+		if userCluster.Status.NamespaceName == "" {
+			clusterLog.Debug("Cluster has no namespace name yet, skipping")
 			continue
 		}
 
 		if !userCluster.DeletionTimestamp.IsZero() {
-			log.Debugw("Cluster deletion in progress, skipping", "cluster", clusterName)
+			clusterLog.Debug("Cluster deletion in progress, skipping")
 			continue
 		}
 
 		if isOPAEnabled(&userCluster) {
-
 			if err := actionFunc(r.seedClient, constraint, userCluster.Status.NamespaceName); err != nil {
 				return fmt.Errorf("failed syncing constraint for cluster %s namespace: %w", clusterName, err)
 			}
 
-			log.Debugw("Reconciled constraint with cluster", "cluster", clusterName)
+			clusterLog.Debug("Reconciled constraint with cluster")
 		} else {
-			log.Debugw("Cluster does not integrate with OPA, skipping", "cluster", clusterName)
+			clusterLog.Debug("Cluster does not integrate with OPA, skipping")
 		}
 	}
 
@@ -355,14 +339,14 @@ func (r *reconciler) syncAllClustersNS(
 }
 
 func enqueueConstraints(client ctrlruntimeclient.Client, log *zap.SugaredLogger, namespace string) handler.EventHandler {
-	return handler.EnqueueRequestsFromMapFunc(func(a ctrlruntimeclient.Object) []reconcile.Request {
+	return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, a ctrlruntimeclient.Object) []reconcile.Request {
 		var requests []reconcile.Request
 
 		constraintList := &kubermaticv1.ConstraintList{}
 
-		if err := client.List(context.Background(), constraintList, &ctrlruntimeclient.ListOptions{Namespace: namespace}); err != nil {
+		if err := client.List(ctx, constraintList, &ctrlruntimeclient.ListOptions{Namespace: namespace}); err != nil {
 			log.Error(err)
-			utilruntime.HandleError(fmt.Errorf("failed to list constraints: %v", err))
+			utilruntime.HandleError(fmt.Errorf("failed to list constraints: %w", err))
 		}
 
 		for _, constraint := range constraintList.Items {

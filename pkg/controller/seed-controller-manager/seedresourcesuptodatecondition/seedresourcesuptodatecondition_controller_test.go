@@ -21,25 +21,26 @@ import (
 	"errors"
 	"testing"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/provider/kubernetes"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	utilpointer "k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // There is a good chance someone wants simplify the code
-// and make an if err := r.reconcile(); err != nil {} simplication,
-// accidentally shortcircuiting the workqeue and retrying
+// and make an if err := r.reconcile(); err != nil {} simplification,
+// accidentally shortcircuiting the workqeue and retrying.
 func TestReconcileReturnsError(t *testing.T) {
 	ctx := context.Background()
 	r := &reconciler{
-		client: &fakeClientThatErrorsOnGet{fakectrlruntimeclient.NewClientBuilder().Build()},
+		client: &fakeClientThatErrorsOnGet{fake.NewClientBuilder().Build()},
 	}
 	expectedErr := `failed to get cluster "": erroring on get as requested`
 	if _, err := r.Reconcile(ctx, reconcile.Request{}); err == nil || err.Error() != expectedErr {
@@ -55,6 +56,7 @@ func (f *fakeClientThatErrorsOnGet) Get(
 	_ context.Context,
 	key ctrlruntimeclient.ObjectKey,
 	_ ctrlruntimeclient.Object,
+	_ ...ctrlruntimeclient.GetOption,
 ) error {
 	return errors.New("erroring on get as requested")
 }
@@ -67,7 +69,7 @@ func TestSetSeedResourcesUpToDateCondition(t *testing.T) {
 				Namespace: "cluster-test",
 			},
 			Spec: appsv1.StatefulSetSpec{
-				Replicas: utilpointer.Int32Ptr(2),
+				Replicas: ptr.To[int32](2),
 			},
 			Status: appsv1.StatefulSetStatus{
 				ReadyReplicas:   1,
@@ -81,7 +83,7 @@ func TestSetSeedResourcesUpToDateCondition(t *testing.T) {
 				Namespace: "cluster-test",
 			},
 			Spec: appsv1.DeploymentSpec{
-				Replicas: utilpointer.Int32Ptr(2),
+				Replicas: ptr.To[int32](2),
 			},
 			Status: appsv1.DeploymentStatus{
 				UpdatedReplicas:   2,
@@ -95,7 +97,7 @@ func TestSetSeedResourcesUpToDateCondition(t *testing.T) {
 				Namespace: "cluster-test",
 			},
 			Spec: appsv1.StatefulSetSpec{
-				Replicas: utilpointer.Int32Ptr(2),
+				Replicas: ptr.To[int32](2),
 			},
 			Status: appsv1.StatefulSetStatus{
 				ReadyReplicas:   2,
@@ -109,7 +111,7 @@ func TestSetSeedResourcesUpToDateCondition(t *testing.T) {
 				Namespace: "cluster-test",
 			},
 			Spec: appsv1.DeploymentSpec{
-				Replicas: utilpointer.Int32Ptr(2),
+				Replicas: ptr.To[int32](2),
 			},
 			Status: appsv1.DeploymentStatus{
 				UpdatedReplicas:   2,
@@ -154,7 +156,7 @@ func TestSetSeedResourcesUpToDateCondition(t *testing.T) {
 	for _, testCase := range testcases {
 		t.Run(testCase.name, func(t *testing.T) {
 			ctx := context.Background()
-			client := fakectrlruntimeclient.
+			client := fake.
 				NewClientBuilder().
 				WithObjects(append(testCase.resources, testCase.cluster)...).
 				Build()
@@ -182,6 +184,9 @@ func cluster() *kubermaticv1.Cluster {
 	return &kubermaticv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "test",
+		},
+		Status: kubermaticv1.ClusterStatus{
+			NamespaceName: kubernetes.NamespaceName("test"),
 		},
 	}
 }

@@ -17,15 +17,16 @@ limitations under the License.
 package vsphere
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/vmware/govmomi/simulator"
 
-	providerconfig "github.com/kubermatic/machine-controller/pkg/providerconfig/types"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/provider"
 	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/machine-controller/sdk/providerconfig"
 )
 
 const (
@@ -39,14 +40,14 @@ func TestGetCredentialsForCluster(t *testing.T) {
 		secretKeySelector provider.SecretKeySelectorValueFunc
 		dc                *kubermaticv1.DatacenterSpecVSphere
 		expectedUser      string
-		expectedPasword   string
+		expectedPassword  string
 		expectedError     string
 	}{
 		{
-			name:            "User from cluster",
-			cloudspec:       testVsphereCloudSpec("user", "pass", "", "", true),
-			expectedUser:    "user",
-			expectedPasword: "pass",
+			name:             "User from cluster",
+			cloudspec:        testVsphereCloudSpec("user", "pass", "", "", true),
+			expectedUser:     "user",
+			expectedPassword: "pass",
 		},
 		{
 			name:      "User from secret",
@@ -55,20 +56,20 @@ func TestGetCredentialsForCluster(t *testing.T) {
 				resources.VsphereUsername: "user",
 				resources.VspherePassword: "pass",
 			}),
-			expectedUser:    "user",
-			expectedPasword: "pass",
+			expectedUser:     "user",
+			expectedPassword: "pass",
 		},
 		{
-			name:            "InfraManagementUser from clusters InfraManagementUser field",
-			cloudspec:       testVsphereCloudSpec("a", "b", "infraManagementUser", "infraManagementUserPass", true),
-			expectedUser:    "infraManagementUser",
-			expectedPasword: "infraManagementUserPass",
+			name:             "InfraManagementUser from clusters InfraManagementUser field",
+			cloudspec:        testVsphereCloudSpec("a", "b", "infraManagementUser", "infraManagementUserPass", true),
+			expectedUser:     "infraManagementUser",
+			expectedPassword: "infraManagementUserPass",
 		},
 		{
-			name:            "InfraManagementUser from clusters user field",
-			cloudspec:       testVsphereCloudSpec("user", "pass", "", "", false),
-			expectedUser:    "user",
-			expectedPasword: "pass",
+			name:             "InfraManagementUser from clusters user field",
+			cloudspec:        testVsphereCloudSpec("user", "pass", "", "", false),
+			expectedUser:     "user",
+			expectedPassword: "pass",
 		},
 		{
 			name:      "InfraManagementUser from secrets InfraManagementUser field",
@@ -77,8 +78,8 @@ func TestGetCredentialsForCluster(t *testing.T) {
 				resources.VsphereInfraManagementUserUsername: "user",
 				resources.VsphereInfraManagementUserPassword: "pass",
 			}),
-			expectedUser:    "user",
-			expectedPasword: "pass",
+			expectedUser:     "user",
+			expectedPassword: "pass",
 		},
 		{
 			name:      "InfraManagementUser from secrets User field",
@@ -87,8 +88,8 @@ func TestGetCredentialsForCluster(t *testing.T) {
 				resources.VsphereUsername: "user",
 				resources.VspherePassword: "pass",
 			}),
-			expectedUser:    "user",
-			expectedPasword: "pass",
+			expectedUser:     "user",
+			expectedPassword: "pass",
 		},
 		{
 			name:      "InfraManagementUser from DC takes precedence",
@@ -103,11 +104,11 @@ func TestGetCredentialsForCluster(t *testing.T) {
 					Password: "dc-pass",
 				},
 			},
-			expectedUser:    "dc-user",
-			expectedPasword: "dc-pass",
+			expectedUser:     "dc-user",
+			expectedPassword: "dc-pass",
 		},
 		{
-			name:      "InfraManagementUser from DC takes precedence over InfraMangementUser from cluster",
+			name:      "InfraManagementUser from DC takes precedence over InfraManagementUser from cluster",
 			cloudspec: testVsphereCloudSpec("", "", "cluster-infra-user", "cluster-infra-pass", true),
 			dc: &kubermaticv1.DatacenterSpecVSphere{
 				InfraManagementUser: &kubermaticv1.VSphereCredentials{
@@ -115,13 +116,12 @@ func TestGetCredentialsForCluster(t *testing.T) {
 					Password: "dc-pass",
 				},
 			},
-			expectedUser:    "dc-user",
-			expectedPasword: "dc-pass",
+			expectedUser:     "dc-user",
+			expectedPassword: "dc-pass",
 		},
 	}
 
 	for _, tc := range tcs {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			defer func() {
@@ -129,15 +129,15 @@ func TestGetCredentialsForCluster(t *testing.T) {
 					t.Errorf("panic in test %q: %v", tc.name, r)
 				}
 			}()
-			user, password, err := GetCredentialsForCluster(tc.cloudspec, tc.secretKeySelector, tc.dc)
+			user, password, err := getCredentialsForCluster(tc.cloudspec, tc.secretKeySelector, tc.dc)
 			if (tc.expectedError == "" && err != nil) || (tc.expectedError != "" && err == nil) {
 				t.Fatalf("Expected error %q, got error %v", tc.expectedError, err)
 			}
 			if user != tc.expectedUser {
 				t.Errorf("expected user %q, got user %q", tc.expectedUser, user)
 			}
-			if password != tc.expectedPasword {
-				t.Errorf("expected password %q, got password %q", tc.expectedPasword, password)
+			if password != tc.expectedPassword {
+				t.Errorf("expected password %q, got password %q", tc.expectedPassword, password)
 			}
 		})
 	}
@@ -272,6 +272,17 @@ func TestProviderValidateCloudSpec(t *testing.T) {
 			},
 		},
 		{
+			name: "Inaccessible default datastore at datacenter level and datastore cluster at cluster level",
+			dc: &kubermaticv1.DatacenterSpecVSphere{
+				DefaultDatastore: "i-am-inaccessible",
+			},
+			spec: kubermaticv1.CloudSpec{
+				VSphere: &kubermaticv1.VSphereCloudSpec{
+					DatastoreCluster: "DC0_POD0",
+				},
+			},
+		},
+		{
 			name: "Default datastore at datacenter level overridden at cluster level by non existing Datastore",
 			dc: &kubermaticv1.DatacenterSpecVSphere{
 				DefaultDatastore: "LocalDS_0",
@@ -290,11 +301,11 @@ func TestProviderValidateCloudSpec(t *testing.T) {
 			sim.setUp()
 			defer sim.tearDown()
 			sim.fillClientInfo(tt.dc)
-			v := &Provider{
+			v := &VSphere{
 				dc: tt.dc,
 			}
-			if err := v.ValidateCloudSpec(tt.spec); (err != nil) != tt.wantErr {
-				t.Errorf("Provider.ValidateCloudSpec() error = %v, wantErr %v", err, tt.wantErr)
+			if err := v.ValidateCloudSpec(context.Background(), tt.spec); (err != nil) != tt.wantErr {
+				t.Errorf("VSphere.ValidateCloudSpec() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
 	}
@@ -302,7 +313,7 @@ func TestProviderValidateCloudSpec(t *testing.T) {
 
 // The following resources are made available:
 // * Datastore named: LocalDS_0
-// * Datastore cluster named: DC0_POD0
+// * Datastore cluster named: DC0_POD0.
 type vSphereSimulator struct {
 	t      *testing.T
 	model  *simulator.Model
@@ -331,8 +342,17 @@ func (v *vSphereSimulator) tearDown() {
 func (v *vSphereSimulator) fillClientInfo(dc *kubermaticv1.DatacenterSpecVSphere) {
 	dc.Endpoint = strings.TrimSuffix(v.server.URL.String(), "/sdk")
 	dc.InfraManagementUser = &kubermaticv1.VSphereCredentials{
-		Username: simulator.DefaultLogin.Username(),
+		Username: v.username(),
+		Password: v.password(),
 	}
-	dc.InfraManagementUser.Password, _ = simulator.DefaultLogin.Password()
 	dc.Datacenter = "DC0"
+}
+
+func (v *vSphereSimulator) username() string {
+	return simulator.DefaultLogin.Username()
+}
+
+func (v *vSphereSimulator) password() string {
+	password, _ := simulator.DefaultLogin.Password()
+	return password
 }

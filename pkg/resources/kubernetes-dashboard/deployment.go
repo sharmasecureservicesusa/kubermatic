@@ -19,17 +19,20 @@ package kubernetesdashboard
 import (
 	"fmt"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/sdk/v2/semver"
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/apiserver"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 var (
@@ -50,63 +53,64 @@ var (
 const (
 	name      = resources.KubernetesDashboardDeploymentName
 	imageName = "kubernetesui/dashboard"
-	tag       = "v2.0.4"
-	// Namespace used by Dashboard to find required resources.
-	Namespace     = "kubernetes-dashboard"
-	ContainerPort = 9090
-	AppLabel      = resources.AppLabelKey + "=" + name
+	// Namespace used by dashboard to find required resources.
+	Namespace        = "kubernetes-dashboard"
+	ContainerPort    = 9090
+	AppLabel         = resources.AppLabelKey + "=" + name
+	tmpVolumeName    = "tmp-volume"
+	dashboardVersion = "v2.7.0"
 )
 
-// kubernetesDashboardData is the data needed to construct the Kubernetes Dashboard components
+// kubernetesDashboardData is the data needed to construct the Kubernetes Dashboard components.
 type kubernetesDashboardData interface {
 	Cluster() *kubermaticv1.Cluster
-	GetPodTemplateLabels(string, []corev1.Volume, map[string]string) (map[string]string, error)
-	ImageRegistry(string) string
+	RewriteImage(string) (string, error)
 }
 
-// DeploymentCreator returns the function to create and update the Kubernetes Dashboard deployment
-func DeploymentCreator(data kubernetesDashboardData) reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
+// DeploymentReconciler returns the function to create and update the Kubernetes Dashboard deployment.
+func DeploymentReconciler(data kubernetesDashboardData) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (string, reconciling.DeploymentReconciler) {
 		return name, func(dep *appsv1.Deployment) (*appsv1.Deployment, error) {
-			dep.Name = name
-			dep.Labels = resources.BaseAppLabels(name, nil)
+			baseLabels := resources.BaseAppLabels(name, nil)
+			kubernetes.EnsureLabels(dep, baseLabels)
 
 			dep.Spec.Replicas = resources.Int32(2)
 			dep.Spec.Selector = &metav1.LabelSelector{
-				MatchLabels: resources.BaseAppLabels(name, nil),
+				MatchLabels: baseLabels,
 			}
 
-			volumes := getVolumes()
-			podLabels, err := data.GetPodTemplateLabels(name, volumes, nil)
+			containers, err := getContainers(data, dep.Spec.Template.Spec.Containers)
 			if err != nil {
-				return nil, fmt.Errorf("failed to create pod labels: %v", err)
+				return nil, err
 			}
 
-			dep.Spec.Template.ObjectMeta = metav1.ObjectMeta{
-				Labels: podLabels,
-			}
+			kubernetes.EnsureAnnotations(&dep.Spec.Template, map[string]string{
+				resources.ClusterLastRestartAnnotation: data.Cluster().Annotations[resources.ClusterLastRestartAnnotation],
+				// these volumes should not block the autoscaler from evicting the pod
+				resources.ClusterAutoscalerSafeToEvictVolumesAnnotation: tmpVolumeName,
+			})
 
-			dep.Spec.Template.Spec.Volumes = volumes
+			dep.Spec.Template.Spec.Volumes = getVolumes()
+			dep.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: resources.ImagePullSecretName}}
 			dep.Spec.Template.Spec.InitContainers = []corev1.Container{}
-			dep.Spec.Template.Spec.Containers = getContainers(data, dep.Spec.Template.Spec.Containers)
+			dep.Spec.Template.Spec.Containers = containers
 			err = resources.SetResourceRequirements(dep.Spec.Template.Spec.Containers, defaultResourceRequirements, nil, dep.Annotations)
 			if err != nil {
-				return nil, fmt.Errorf("failed to set resource requirements: %v", err)
+				return nil, fmt.Errorf("failed to set resource requirements: %w", err)
 			}
-			dep.Spec.Template.Spec.Affinity = resources.HostnameAntiAffinity(name, data.Cluster().Name)
+			dep.Spec.Template.Spec.Affinity = resources.HostnameAntiAffinity(name, kubermaticv1.AntiAffinityTypePreferred)
 
-			wrappedPodSpec, err := apiserver.IsRunningWrapper(data, dep.Spec.Template.Spec, sets.NewString(name))
+			dep.Spec.Template, err = apiserver.IsRunningWrapper(data, dep.Spec.Template, sets.New(name))
 			if err != nil {
-				return nil, fmt.Errorf("failed to add apiserver.IsRunningWrapper: %v", err)
+				return nil, fmt.Errorf("failed to add apiserver.IsRunningWrapper: %w", err)
 			}
-			dep.Spec.Template.Spec = *wrappedPodSpec
 
 			return dep, nil
 		}
 	}
 }
 
-func getContainers(data kubernetesDashboardData, existingContainers []corev1.Container) []corev1.Container {
+func getContainers(data kubernetesDashboardData, existingContainers []corev1.Container) ([]corev1.Container, error) {
 	// We must do some hoops there because SecurityContext.RunAsGroup
 	// does not exit in all Kubernetes versions. We must keep it if it
 	// exists but never set it ourselves. The APIServer defaults
@@ -115,12 +119,18 @@ func getContainers(data kubernetesDashboardData, existingContainers []corev1.Con
 	if len(existingContainers) == 1 && existingContainers[0].SecurityContext != nil {
 		securityContext = existingContainers[0].SecurityContext
 	}
-	securityContext.RunAsUser = pointer.Int64Ptr(1001)
-	securityContext.ReadOnlyRootFilesystem = pointer.BoolPtr(true)
-	securityContext.AllowPrivilegeEscalation = pointer.BoolPtr(false)
+	securityContext.RunAsUser = ptr.To[int64](1001)
+	securityContext.ReadOnlyRootFilesystem = ptr.To(true)
+	securityContext.AllowPrivilegeEscalation = ptr.To(false)
+
+	tag, err := DashboardVersion(data.Cluster().Status.Versions.ControlPlane)
+	if err != nil {
+		return nil, err
+	}
+
 	return []corev1.Container{{
 		Name:            name,
-		Image:           fmt.Sprintf("%s/%s:%s", data.ImageRegistry(resources.RegistryDocker), imageName, tag),
+		Image:           registry.Must(data.RewriteImage(fmt.Sprintf("%s/%s:%s", resources.RegistryDocker, imageName, tag))),
 		ImagePullPolicy: corev1.PullIfNotPresent,
 		Command:         []string{"/dashboard"},
 		Args: []string{
@@ -134,7 +144,7 @@ func getContainers(data kubernetesDashboardData, existingContainers []corev1.Con
 				MountPath: "/etc/kubernetes/kubeconfig",
 				ReadOnly:  true,
 			}, {
-				Name:      "tmp-volume",
+				Name:      tmpVolumeName,
 				MountPath: "/tmp",
 			},
 		},
@@ -145,7 +155,7 @@ func getContainers(data kubernetesDashboardData, existingContainers []corev1.Con
 			},
 		},
 		SecurityContext: securityContext,
-	}}
+	}}, nil
 }
 
 func getVolumes() []corev1.Volume {
@@ -158,10 +168,30 @@ func getVolumes() []corev1.Volume {
 				},
 			},
 		}, {
-			Name: "tmp-volume",
+			Name: tmpVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				EmptyDir: &corev1.EmptyDirVolumeSource{},
 			},
 		},
+	}
+}
+
+func DashboardVersion(clusterVersion semver.Semver) (string, error) {
+	// check the GitHub releases for find compat info on the dashboard:
+	// https://github.com/kubernetes/dashboard/releases
+
+	switch clusterVersion.MajorMinor() {
+	case "1.33":
+		return dashboardVersion, nil // not officially marked as supported
+	case "1.34":
+		return dashboardVersion, nil // not officially marked as supported
+	case "1.35":
+		return dashboardVersion, nil // not officially marked as supported
+	case "1.36":
+		return dashboardVersion, nil // not officially marked as supported
+	case "1.37":
+		return dashboardVersion, nil // not officially marked as supported
+	default:
+		return "", fmt.Errorf("no compatible version defined for Kubernetes %q", clusterVersion.MajorMinor())
 	}
 }

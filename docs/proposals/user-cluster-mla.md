@@ -231,10 +231,10 @@ To enable multi-tenancy, KKP projects will be mapped
 to [Grafana Organizations](https://grafana.com/docs/grafana/latest/permissions/organization_roles/). For every cluster
 within a KKP project, logs and metrics data sources pointing to the respective MLA Gateways will be added to Grafana
 within the organization. The regular users won’t be able to manage data sources in Grafana, therefore they will be
-restricted to only see logs & matrics matching their organization. Also, Grafana can be configured with different
+restricted to only see logs & metrics matching their organization. Also, Grafana can be configured with different
 permission levels (admin / editor / viewer) for different users according to their permission levels in the KKP project.
 
-For Managed Service Provider users (superusers), who should be able to access data of all Customer Clusters, a superuser
+For Managed Service Provider users (superusers), who should be able to access data of all User Clusters, a superuser
 Grafana organization will be created. The organization will have to be configured with multiple Loki and Cortex data
 sources off all User Clusters.
 
@@ -260,7 +260,7 @@ Gateway will be used to serve both Prometheus and Loki connections. Therefore, t
 a User Cluster have to be reachable from the User Cluster itself.
 
 For the initial implementation, we will leverage the existing
-KKP [expose strategies](https://docs.kubermatic.com/kubermatic/master/architecture/concepts/expose_strategy/) that are
+KKP [expose strategies](https://docs.kubermatic.com/kubermatic/v2.20/tutorials_howtos/networking/expose_strategies/) that are
 used for exposing Kubernetes control plane services to user clusters for exposing the MLA Gateway. Depending on the
 strategy used in the Seed it would be one of:
 
@@ -268,7 +268,7 @@ strategy used in the Seed it would be one of:
 - `Global LoadBalancer` / `One LoadBalancer Per User Cluster` - would allocate one more listener on the LoadBalancer per
   user cluster + one more NodePort per user cluster,
 - `SNI` (part of
-  the `Tunneling` [expose strategy](https://github.com/kubermatic/kubermatic/blob/master/docs/proposals/http-tunnel-expose-strategy.md)) - would
+  the `Tunneling` [expose strategy](https://github.com/kubermatic/kubermatic/blob/main/docs/proposals/http-tunnel-expose-strategy.md)) - would
   not allocate more LB listeners nor NodePorts. The User Cluster would be connected to a MLA-specific HTTPS
   endpoint for the given cluster, e.g.,  `https://mla.<<cluster-id>>.<<seed-cluster-name>>.base.domain`.
 
@@ -276,7 +276,7 @@ For this connectivity strategy, all that is needed from an implementation perspe
 proper `nodeport-proxy.k8s.io/expose` annotation on the MLA Gateway Deployment resource.
 
 As a potential enhancement, we could consider expanding on
-the [tunneling expose strategy](https://github.com/kubermatic/kubermatic/blob/master/docs/proposals/http-tunnel-expose-strategy.md),
+the [tunneling expose strategy](https://github.com/kubermatic/kubermatic/blob/main/docs/proposals/http-tunnel-expose-strategy.md),
 and tunneling the MLA traffic through the tunneler agents running on the User Cluster worker nodes to reduce the total
 amount of HTTPs connections between the User Cluster and the Seed Cluster (as one Loki Promtail runs on each node in the
 User Cluster and opens its own connection to the Gateway).
@@ -316,7 +316,7 @@ This proposal does not cover some advanced topics that are left for future enhan
 - High Availability Grafana setup.
 - Automated backups of data.
 
-## Alternatives Considered 
+## Alternatives Considered
 ### Decentralized Approach
 The Implementation section covers an alternative - “Decentralized” approach. Although it is very valid, it is left for
 the future.
@@ -336,17 +336,17 @@ spec:
     id: 92d86czsj5
     name: mla-project
   users:
-    - email: mla-user1@loodse.com
+    - email: mla-user1@kubermatic.com
       id: mla-user1-id
       name: User 1
-    - email: mla-user2@loodse.com
+    - email: mla-user2@kubermatic.com
       id: mla-user2-id
       name: User 2
 ```
 
 In this case, only `UserProjectMapping` objects will be propagated to Seed Cluster, which will reduce duplication of
-`UserProjectBinding` and `Project` in the Seed Cluster. However, in the scenario that Master Cluster and Seed 
-Cluster are on the same Kubernetes cluster, `UserProejctMapping` will be redundant.
+`UserProjectBinding` and `Project` in the Seed Cluster. However, in the scenario that Master Cluster and Seed
+Cluster are on the same Kubernetes cluster, `UserProjectMapping` will be redundant.
 
 In KKP, two synchronization controllers (master-constraint-template-controller, and seed-sync-controller) have been
 implemented to synchronize `ConstraintTemplate` and `Seed` Objects from Master Cluster to Seed Cluster. We can also

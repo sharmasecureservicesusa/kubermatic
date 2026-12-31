@@ -20,18 +20,18 @@ import (
 	"fmt"
 	"strings"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/nodeportproxy"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
-// ServiceCreator returns the function to reconcile the external API server service
-func ServiceCreator(exposeStrategy kubermaticv1.ExposeStrategy, externalURL string) reconciling.NamedServiceCreatorGetter {
-	return func() (string, reconciling.ServiceCreator) {
+// ServiceReconciler returns the function to reconcile the external API server service.
+func ServiceReconciler(exposeStrategy kubermaticv1.ExposeStrategy, externalURL string, apiServerServiceType *corev1.ServiceType) reconciling.NamedServiceReconcilerFactory {
+	return func() (string, reconciling.ServiceReconciler) {
 		return resources.ApiserverServiceName, func(se *corev1.Service) (*corev1.Service, error) {
 			if se.Annotations == nil {
 				se.Annotations = map[string]string{}
@@ -63,9 +63,11 @@ func ServiceCreator(exposeStrategy kubermaticv1.ExposeStrategy, externalURL stri
 				return nil, fmt.Errorf("unsupported expose strategy: %q", exposeStrategy)
 			}
 
-			se.Spec.Selector = map[string]string{
-				resources.AppLabelKey: name,
+			if apiServerServiceType != nil {
+				se.Spec.Type = *apiServerServiceType
 			}
+
+			se.Spec.Selector = resources.BaseAppLabels(name, nil)
 
 			if len(se.Spec.Ports) == 0 {
 				se.Spec.Ports = []corev1.ServicePort{
@@ -85,7 +87,9 @@ func ServiceCreator(exposeStrategy kubermaticv1.ExposeStrategy, externalURL stri
 			se.Spec.Ports[0].Port = 443
 			if exposeStrategy == kubermaticv1.ExposeStrategyTunneling {
 				se.Spec.Ports[0].TargetPort = intstr.FromInt(resources.APIServerSecurePort)
-				se.Spec.Ports[0].NodePort = 0 // allows switching from other expose strategies
+				if se.Spec.Type == corev1.ServiceTypeClusterIP {
+					se.Spec.Ports[0].NodePort = 0 // allows switching from other expose strategies
+				}
 			} else {
 				// We assign the target port the same value as the NodePort port.
 				// The reason is that we need  both access the apiserver using

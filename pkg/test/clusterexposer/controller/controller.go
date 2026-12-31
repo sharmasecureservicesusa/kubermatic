@@ -26,14 +26,13 @@ import (
 	"k8c.io/kubermatic/v2/pkg/controller/util/predicate"
 
 	corev1 "k8s.io/api/core/v1"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
-	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -48,7 +47,6 @@ const (
 )
 
 type reconciler struct {
-	ctx            context.Context
 	log            *zap.SugaredLogger
 	innerClient    ctrlruntimeclient.Client
 	outerClient    ctrlruntimeclient.Client
@@ -60,40 +58,23 @@ func Add(log *zap.SugaredLogger, outer, inner manager.Manager, jobID string) err
 	log = log.Named(controllerName)
 
 	r := &reconciler{
-		ctx:            context.Background(),
 		log:            log,
 		innerClient:    inner.GetClient(),
 		outerClient:    outer.GetClient(),
 		outerAPIReader: outer.GetAPIReader(),
 		jobID:          jobID,
 	}
-	c, err := controller.New(controllerName, inner, controller.Options{
-		Reconciler: r,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to create controller: %v", err)
-	}
 
-	if err := c.Watch(
-		&source.Kind{Type: &corev1.Service{}},
-		&handler.EnqueueRequestForObject{},
-		predicate.Factory(
-			func(o client.Object) bool {
-				if _, exists := o.GetAnnotations()["nodeport-proxy.k8s.io/expose"]; exists {
-					return true
-				}
-				return false
-			},
-		),
-	); err != nil {
-		return fmt.Errorf("failed to create watch for services in the inner cluster: %v", err)
-	}
+	exposedServicesOnly := predicate.Factory(
+		func(o ctrlruntimeclient.Object) bool {
+			if _, exists := o.GetAnnotations()["nodeport-proxy.k8s.io/expose"]; exists {
+				return true
+			}
+			return false
+		},
+	)
 
-	outerServiceWatch := &source.Kind{Type: &corev1.Service{}}
-	if err := outerServiceWatch.InjectCache(outer.GetCache()); err != nil {
-		return fmt.Errorf("failed to inject cache into outer service watch: %v", err)
-	}
-	outererServiceMapper := handler.EnqueueRequestsFromMapFunc(func(a client.Object) []reconcile.Request {
+	outererServiceMapper := func(_ context.Context, a *corev1.Service) []reconcile.Request {
 		val, exists := a.GetAnnotations()[serviceIdentifyerAnnotationKey]
 		if !exists {
 			return nil
@@ -107,15 +88,24 @@ func Add(log *zap.SugaredLogger, outer, inner manager.Manager, jobID string) err
 		return []reconcile.Request{{
 			NamespacedName: types.NamespacedName{Namespace: split[0], Name: split[1]},
 		}}
-	})
-	outerServicePredicate := predicate.Factory(func(o client.Object) bool {
-		return o.GetLabels()[labelKey] == jobID
-	})
-	if err := c.Watch(outerServiceWatch, outererServiceMapper, outerServicePredicate); err != nil {
-		return fmt.Errorf("failed to create watch for services in outer cluster: %v", err)
 	}
 
-	return nil
+	outerServicePredicate := predicate.TypedFactory(func(o *corev1.Service) bool {
+		return o.GetLabels()[labelKey] == jobID
+	})
+
+	_, err := builder.ControllerManagedBy(inner).
+		Named(controllerName).
+		For(&corev1.Service{}, builder.WithPredicates(exposedServicesOnly)).
+		WatchesRawSource(source.Kind(
+			outer.GetCache(),
+			&corev1.Service{},
+			handler.TypedEnqueueRequestsFromMapFunc(outererServiceMapper),
+			outerServicePredicate,
+		)).
+		Build(r)
+
+	return err
 }
 
 func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
@@ -123,33 +113,31 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	log.Debug("Reconciling")
 
 	err := r.reconcile(ctx, log, request)
-	if err != nil {
-		log.Errorw("Reconciling failed", zap.Error(err))
-	}
+
 	return reconcile.Result{}, err
 }
 
 func (r *reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, request reconcile.Request) error {
 	innerService := &corev1.Service{}
 	if err := r.innerClient.Get(ctx, request.NamespacedName, innerService); err != nil {
-		if kerrors.IsNotFound(err) {
-			log.Info("Got request for service that doesn't exist, returning")
+		if apierrors.IsNotFound(err) {
+			log.Debug("Got request for service that doesn't exist, returning")
 			return nil
 		}
-		return fmt.Errorf("failed to get inner service: %v", err)
+		return fmt.Errorf("failed to get inner service: %w", err)
 	}
 
 	outerServices := &corev1.ServiceList{}
 	labelSelector := ctrlruntimeclient.MatchingLabels(map[string]string{labelKey: r.jobID})
 	if err := r.outerClient.List(ctx, outerServices, labelSelector); err != nil {
-		return fmt.Errorf("failed to list service in outer cluster: %v", err)
+		return fmt.Errorf("failed to list service in outer cluster: %w", err)
 	}
 	outerService := getServiceFromServiceList(outerServices, request.NamespacedName)
 	if outerService == nil {
 		var err error
-		outerService, err = r.createOuterService(request.NamespacedName.String())
+		outerService, err = r.createOuterService(ctx, request.String())
 		if err != nil {
-			return fmt.Errorf("failed to create service in outer cluster: %v", err)
+			return fmt.Errorf("failed to create service in outer cluster: %w", err)
 		}
 		log = log.With("outer-cluster-service-name", outerService.Name)
 		log.Info("Successfully created service in outer cluster")
@@ -176,7 +164,7 @@ func (r *reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, requ
 	oldInnerService := innerService.DeepCopy()
 	innerService.Spec.Ports[0].NodePort = outerService.Spec.Ports[0].NodePort
 	if err := r.innerClient.Patch(ctx, innerService, ctrlruntimeclient.MergeFrom(oldInnerService)); err != nil {
-		return fmt.Errorf("failed to update nodeport of service %s/%s to %d: %v", innerService.Namespace, innerService.Name, outerService.Spec.Ports[0].NodePort, err)
+		return fmt.Errorf("failed to update nodeport of service %s/%s to %d: %w", innerService.Namespace, innerService.Name, outerService.Spec.Ports[0].NodePort, err)
 	}
 
 	log.Info("Successfully updated nodeport of inner service")
@@ -184,7 +172,7 @@ func (r *reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, requ
 	return nil
 }
 
-func (r *reconciler) createOuterService(targetServiceName string) (*corev1.Service, error) {
+func (r *reconciler) createOuterService(ctx context.Context, targetServiceName string) (*corev1.Service, error) {
 	newService := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName: "cluster-exposer-",
@@ -207,20 +195,20 @@ func (r *reconciler) createOuterService(targetServiceName string) (*corev1.Servi
 	myself := &corev1.Pod{}
 	myselfName := types.NamespacedName{Namespace: "default", Name: r.jobID}
 	// Use APIreader so we don't create a pod cache
-	if err := r.outerAPIReader.Get(r.ctx, myselfName, myself); err != nil {
-		return nil, fmt.Errorf("failed to get pod for self from outer cluster: %v", err)
+	if err := r.outerAPIReader.Get(ctx, myselfName, myself); err != nil {
+		return nil, fmt.Errorf("failed to get pod for self from outer cluster: %w", err)
 	}
 	if err := controllerutil.SetControllerReference(myself, newService, scheme.Scheme); err != nil {
-		return nil, fmt.Errorf("failed to set owner ref for pod on outer service: %v", err)
+		return nil, fmt.Errorf("failed to set owner ref for pod on outer service: %w", err)
 	}
-	if err := r.outerClient.Create(r.ctx, newService); err != nil {
-		return nil, fmt.Errorf("failed to create outer service: %v", err)
+	if err := r.outerClient.Create(ctx, newService); err != nil {
+		return nil, fmt.Errorf("failed to create outer service: %w", err)
 	}
 	// We must set our TargetPort to the same port as our NodePort
 	oldSvc := newService.DeepCopy()
 	newService.Spec.Ports[0].TargetPort = intstr.FromInt(int(newService.Spec.Ports[0].NodePort))
-	if err := r.outerClient.Patch(r.ctx, newService, ctrlruntimeclient.MergeFrom(oldSvc)); err != nil {
-		return nil, fmt.Errorf("failed to set target port to nodeport: %v", err)
+	if err := r.outerClient.Patch(ctx, newService, ctrlruntimeclient.MergeFrom(oldSvc)); err != nil {
+		return nil, fmt.Errorf("failed to set target port to nodeport: %w", err)
 	}
 	return newService, nil
 }

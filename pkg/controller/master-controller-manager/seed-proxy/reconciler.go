@@ -22,18 +22,16 @@ import (
 
 	"go.uber.org/zap"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/provider"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -50,8 +48,9 @@ type Reconciler struct {
 	seedsGetter          provider.SeedsGetter
 	seedKubeconfigGetter provider.SeedKubeconfigGetter
 	seedClientGetter     provider.SeedClientGetter
+	configGetter         provider.KubermaticConfigurationGetter
 
-	recorder record.EventRecorder
+	recorder events.EventRecorder
 }
 
 // Reconcile acts upon requests and will restore the state of resources
@@ -59,7 +58,7 @@ type Reconciler struct {
 // an error if any API operation failed, otherwise will return an empty
 // dummy Result struct.
 func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
-	log := r.log.With("seed", request.NamespacedName.String())
+	log := r.log.With("seed", request.String())
 	log.Debug("reconciling seed")
 
 	return reconcile.Result{}, r.reconcile(ctx, request.Name, log)
@@ -68,12 +67,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 func (r *Reconciler) reconcile(ctx context.Context, seedName string, log *zap.SugaredLogger) error {
 	seeds, err := r.seedsGetter()
 	if err != nil {
-		return fmt.Errorf("failed to get seeds: %v", err)
+		return fmt.Errorf("failed to get seeds: %w", err)
 	}
 
 	log.Debug("garbage-collecting orphaned resources...")
 	if err := r.garbageCollect(ctx, seeds, log); err != nil {
-		return fmt.Errorf("failed to garbage collect: %v", err)
+		return fmt.Errorf("failed to garbage collect: %w", err)
 	}
 
 	seed, found := seeds[seedName]
@@ -81,15 +80,21 @@ func (r *Reconciler) reconcile(ctx context.Context, seedName string, log *zap.Su
 		return fmt.Errorf("didn't find seed %q", seedName)
 	}
 
+	// do nothing until the seed-status-controller has validated the kubeconfig
+	if !seed.Status.HasConditionValue(kubermaticv1.SeedConditionKubeconfigValid, corev1.ConditionTrue) {
+		log.Debug("Seed cluster has not yet been initialized, skipping.")
+		return nil
+	}
+
 	client, err := r.seedClientGetter(seed)
 	if err != nil {
-		return fmt.Errorf("failed to get seed client: %v", err)
+		return fmt.Errorf("failed to get seed client: %w", err)
 	}
 
 	err = client.Get(ctx, types.NamespacedName{Name: seed.Namespace}, &corev1.Namespace{})
 	if err != nil {
-		if !kerrors.IsNotFound(err) {
-			return fmt.Errorf("failed to check for namespace %s in seed cluster: %v", seed.Namespace, err)
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("failed to check for namespace %s in seed cluster: %w", seed.Namespace, err)
 		}
 
 		log.Debug("skipping because seed namespace does not exist", "namespace", seed.Namespace)
@@ -98,12 +103,12 @@ func (r *Reconciler) reconcile(ctx context.Context, seedName string, log *zap.Su
 
 	log.Debug("reconciling seed cluster...")
 	if err := r.reconcileSeedProxy(ctx, seed, client, log); err != nil {
-		return fmt.Errorf("failed to reconcile: %v", err)
+		return fmt.Errorf("failed to reconcile: %w", err)
 	}
 
 	log.Debug("reconciling Grafana provisioning...")
 	if err := r.reconcileMasterGrafanaProvisioning(ctx, seeds, log); err != nil {
-		return fmt.Errorf("failed to reconcile Grafana: %v", err)
+		return fmt.Errorf("failed to reconcile Grafana: %w", err)
 	}
 
 	log.Debug("successfully reconciled")
@@ -123,7 +128,7 @@ func (r *Reconciler) garbageCollect(ctx context.Context, seeds map[string]*kuber
 	}
 
 	if err := r.List(ctx, list, options); err != nil {
-		return fmt.Errorf("failed to list Secrets: %v", err)
+		return fmt.Errorf("failed to list Secrets: %w", err)
 	}
 
 	for _, item := range list.Items {
@@ -132,7 +137,7 @@ func (r *Reconciler) garbageCollect(ctx context.Context, seeds map[string]*kuber
 		if _, exists := seeds[seed]; !exists {
 			log.Debugw("deleting orphaned Secret referencing non-existing seed", "secret", item, "seed", seed)
 			if err := r.Delete(ctx, &item); err != nil {
-				return fmt.Errorf("failed to delete Secret: %v", err)
+				return fmt.Errorf("failed to delete Secret: %w", err)
 			}
 		}
 	}
@@ -148,70 +153,81 @@ func (r *Reconciler) reconcileSeedProxy(ctx context.Context, seed *kubermaticv1.
 
 	log.Debug("reconciling ServiceAccounts...")
 	if err := r.reconcileSeedServiceAccounts(ctx, seed, client, log); err != nil {
-		return fmt.Errorf("failed to ensure ServiceAccount: %v", err)
+		return fmt.Errorf("failed to ensure ServiceAccount: %w", err)
+	}
+
+	// Since Kubernetes 1.24, the LegacyServiceAccountTokenNoAutoGeneration was enabled
+	// by default. To ensure the old behaviour, KKP has to create the token secrets
+	// itself and wait for Kubernetes to fill in the token details.
+	// On clusters using older Kubernetes versions, this code will create a second Secret
+	// (next to the auto-generated one) and will use the token from it, ignoring the
+	// auto-generated Secret entirely.
+	log.Debug("reconciling Secrets...")
+	if err := r.reconcileSeedSecrets(ctx, seed, client, log); err != nil {
+		return fmt.Errorf("failed to ensure Secret: %w", err)
 	}
 
 	log.Debug("reconciling RBAC...")
 	if err := r.reconcileSeedRBAC(ctx, seed, client, log); err != nil {
-		return fmt.Errorf("failed to ensure RBAC: %v", err)
+		return fmt.Errorf("failed to ensure RBAC: %w", err)
 	}
 
 	log.Debug("fetching ServiceAccount details from seed cluster...")
 	serviceAccountSecret, err := r.fetchServiceAccountSecret(ctx, seed, client, log)
 	if err != nil {
-		return fmt.Errorf("failed to fetch ServiceAccount: %v", err)
+		return fmt.Errorf("failed to fetch ServiceAccount Secret: %w", err)
 	}
 
 	if err := r.reconcileMaster(ctx, seed, cfg, serviceAccountSecret, log); err != nil {
-		return fmt.Errorf("failed to reconcile master: %v", err)
+		return fmt.Errorf("failed to reconcile master cluster: %w", err)
 	}
 
 	return nil
 }
 
 func (r *Reconciler) reconcileSeedServiceAccounts(ctx context.Context, seed *kubermaticv1.Seed, client ctrlruntimeclient.Client, log *zap.SugaredLogger) error {
-	creators := []reconciling.NamedServiceAccountCreatorGetter{
-		seedServiceAccountCreator(seed),
+	creators := []reconciling.NamedServiceAccountReconcilerFactory{
+		seedServiceAccountReconciler(seed),
 	}
 
 	if err := reconciling.ReconcileServiceAccounts(ctx, creators, seed.Namespace, client); err != nil {
-		return fmt.Errorf("failed to reconcile ServiceAccounts in the namespace %s: %v", seed.Namespace, err)
+		return fmt.Errorf("failed to reconcile ServiceAccounts in the namespace %s: %w", seed.Namespace, err)
 	}
 
-	if err := r.deleteResource(ctx, client, SeedServiceAccountName, metav1.NamespaceSystem, &corev1.ServiceAccount{}); err != nil {
-		return fmt.Errorf("failed to cleanup ServiceAccount: %v", err)
+	return nil
+}
+
+func (r *Reconciler) reconcileSeedSecrets(ctx context.Context, seed *kubermaticv1.Seed, client ctrlruntimeclient.Client, log *zap.SugaredLogger) error {
+	creators := []reconciling.NamedSecretReconcilerFactory{
+		seedSecretReconciler(seed),
+	}
+
+	if err := reconciling.ReconcileSecrets(ctx, creators, seed.Namespace, client); err != nil {
+		return fmt.Errorf("failed to reconcile Secrets in the namespace %s: %w", seed.Namespace, err)
 	}
 
 	return nil
 }
 
 func (r *Reconciler) reconcileSeedRoles(ctx context.Context, seed *kubermaticv1.Seed, client ctrlruntimeclient.Client, log *zap.SugaredLogger) error {
-	creators := []reconciling.NamedRoleCreatorGetter{
-		seedMonitoringRoleCreator(seed),
+	creators := []reconciling.NamedRoleReconcilerFactory{
+		seedMonitoringRoleReconciler(seed),
 	}
 
 	if err := reconciling.ReconcileRoles(ctx, creators, SeedMonitoringNamespace, client); err != nil {
-		return fmt.Errorf("failed to reconcile Roles in the namespace %s: %v", SeedMonitoringNamespace, err)
-	}
-
-	if err := r.deleteResource(ctx, client, "seed-proxy", SeedMonitoringNamespace, &rbacv1.Role{}); err != nil {
-		return fmt.Errorf("failed to cleanup Role: %v", err)
+		return fmt.Errorf("failed to reconcile Roles in the namespace %s: %w", SeedMonitoringNamespace, err)
 	}
 
 	return nil
 }
 
 func (r *Reconciler) reconcileSeedRoleBindings(ctx context.Context, seed *kubermaticv1.Seed, client ctrlruntimeclient.Client, log *zap.SugaredLogger) error {
-	creators := []reconciling.NamedRoleBindingCreatorGetter{
-		seedMonitoringRoleBindingCreator(seed),
+	creators := []reconciling.NamedRoleBindingReconcilerFactory{
+		seedMonitoringRoleBindingReconciler(seed),
 	}
 
 	if err := reconciling.ReconcileRoleBindings(ctx, creators, SeedMonitoringNamespace, client); err != nil {
-		return fmt.Errorf("failed to reconcile RoleBindings in the namespace %s: %v", SeedMonitoringNamespace, err)
-	}
-
-	if err := r.deleteResource(ctx, client, "seed-proxy", SeedMonitoringNamespace, &rbacv1.RoleBinding{}); err != nil {
-		return fmt.Errorf("failed to cleanup RoleBinding: %v", err)
+		return fmt.Errorf("failed to reconcile RoleBindings in the namespace %s: %w", SeedMonitoringNamespace, err)
 	}
 
 	return nil
@@ -220,50 +236,36 @@ func (r *Reconciler) reconcileSeedRoleBindings(ctx context.Context, seed *kuberm
 func (r *Reconciler) reconcileSeedRBAC(ctx context.Context, seed *kubermaticv1.Seed, client ctrlruntimeclient.Client, log *zap.SugaredLogger) error {
 	err := client.Get(ctx, types.NamespacedName{Name: SeedMonitoringNamespace}, &corev1.Namespace{})
 	if err != nil {
-		if kerrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			log.Debugw("skipping RBAC setup because monitoring namespace does not exist in master", "namespace", SeedMonitoringNamespace)
 			return nil
 		}
 
-		return fmt.Errorf("failed to check for namespace %s: %v", SeedMonitoringNamespace, err)
+		return fmt.Errorf("failed to check for namespace %s: %w", SeedMonitoringNamespace, err)
 	}
 
 	log.Debug("reconciling Roles...")
 	if err := r.reconcileSeedRoles(ctx, seed, client, log); err != nil {
-		return fmt.Errorf("failed to ensure Role: %v", err)
+		return fmt.Errorf("failed to ensure Role: %w", err)
 	}
 
 	log.Debug("reconciling RoleBindings...")
 	if err := r.reconcileSeedRoleBindings(ctx, seed, client, log); err != nil {
-		return fmt.Errorf("failed to ensure RoleBinding: %v", err)
+		return fmt.Errorf("failed to ensure RoleBinding: %w", err)
 	}
 
 	return nil
 }
 
 func (r *Reconciler) fetchServiceAccountSecret(ctx context.Context, seed *kubermaticv1.Seed, client ctrlruntimeclient.Client, log *zap.SugaredLogger) (*corev1.Secret, error) {
-	sa := &corev1.ServiceAccount{}
+	secret := &corev1.Secret{}
 	name := types.NamespacedName{
 		Namespace: seed.Namespace,
-		Name:      SeedServiceAccountName,
-	}
-
-	if err := client.Get(ctx, name, sa); err != nil {
-		return nil, fmt.Errorf("could not find ServiceAccount '%s'", name)
-	}
-
-	if len(sa.Secrets) == 0 {
-		return nil, fmt.Errorf("no Secret associated with ServiceAccount '%s'", name)
-	}
-
-	secret := &corev1.Secret{}
-	name = types.NamespacedName{
-		Namespace: seed.Namespace,
-		Name:      sa.Secrets[0].Name,
+		Name:      SeedSecretName,
 	}
 
 	if err := client.Get(ctx, name, secret); err != nil {
-		return nil, fmt.Errorf("could not find Secret '%s'", name)
+		return nil, fmt.Errorf("failed to retrieve token secret: %w", err)
 	}
 
 	return secret, nil
@@ -273,29 +275,29 @@ func (r *Reconciler) reconcileMaster(ctx context.Context, seed *kubermaticv1.See
 	log.Debug("reconciling Secrets...")
 	secret, err := r.reconcileMasterSecrets(ctx, seed, kubeconfig, credentials)
 	if err != nil {
-		return fmt.Errorf("failed to ensure Secrets: %v", err)
+		return fmt.Errorf("failed to ensure Secrets: %w", err)
 	}
 
 	log.Debug("reconciling Deployments...")
 	if err := r.reconcileMasterDeployments(ctx, seed, secret); err != nil {
-		return fmt.Errorf("failed to ensure Deployments: %v", err)
+		return fmt.Errorf("failed to ensure Deployments: %w", err)
 	}
 
 	log.Debug("reconciling Services...")
 	if err := r.reconcileMasterServices(ctx, seed, secret); err != nil {
-		return fmt.Errorf("failed to ensure Services: %v", err)
+		return fmt.Errorf("failed to ensure Services: %w", err)
 	}
 
 	return nil
 }
 
 func (r *Reconciler) reconcileMasterSecrets(ctx context.Context, seed *kubermaticv1.Seed, kubeconfig *rest.Config, credentials *corev1.Secret) (*corev1.Secret, error) {
-	creators := []reconciling.NamedSecretCreatorGetter{
-		masterSecretCreator(seed, kubeconfig, credentials),
+	creators := []reconciling.NamedSecretReconcilerFactory{
+		masterSecretReconciler(seed, kubeconfig, credentials),
 	}
 
 	if err := reconciling.ReconcileSecrets(ctx, creators, seed.Namespace, r.Client); err != nil {
-		return nil, fmt.Errorf("failed to reconcile Secrets in the namespace %s: %v", seed.Namespace, err)
+		return nil, fmt.Errorf("failed to reconcile Secrets in the namespace %s: %w", seed.Namespace, err)
 	}
 
 	secret := &corev1.Secret{}
@@ -312,24 +314,29 @@ func (r *Reconciler) reconcileMasterSecrets(ctx context.Context, seed *kubermati
 }
 
 func (r *Reconciler) reconcileMasterDeployments(ctx context.Context, seed *kubermaticv1.Seed, secret *corev1.Secret) error {
-	creators := []reconciling.NamedDeploymentCreatorGetter{
-		masterDeploymentCreator(seed, secret),
+	config, err := r.configGetter(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to retrieve KubermaticConfiguration: %w", err)
 	}
 
-	if err := reconciling.ReconcileDeployments(ctx, creators, seed.Namespace, r.Client); err != nil {
-		return fmt.Errorf("failed to reconcile Deployments in the namespace %s: %v", seed.Namespace, err)
+	creators := []reconciling.NamedDeploymentReconcilerFactory{
+		MasterDeploymentReconciler(seed, secret, config),
+	}
+
+	if err := reconciling.ReconcileDeployments(ctx, creators, seed.Namespace, r); err != nil {
+		return fmt.Errorf("failed to reconcile Deployments in the namespace %s: %w", seed.Namespace, err)
 	}
 
 	return nil
 }
 
 func (r *Reconciler) reconcileMasterServices(ctx context.Context, seed *kubermaticv1.Seed, secret *corev1.Secret) error {
-	creators := []reconciling.NamedServiceCreatorGetter{
-		masterServiceCreator(seed, secret),
+	creators := []reconciling.NamedServiceReconcilerFactory{
+		masterServiceReconciler(seed, secret),
 	}
 
-	if err := reconciling.ReconcileServices(ctx, creators, seed.Namespace, r.Client); err != nil {
-		return fmt.Errorf("failed to reconcile Services in the namespace %s: %v", seed.Namespace, err)
+	if err := reconciling.ReconcileServices(ctx, creators, seed.Namespace, r); err != nil {
+		return fmt.Errorf("failed to reconcile Services in the namespace %s: %w", seed.Namespace, err)
 	}
 
 	return nil
@@ -338,38 +345,20 @@ func (r *Reconciler) reconcileMasterServices(ctx context.Context, seed *kubermat
 func (r *Reconciler) reconcileMasterGrafanaProvisioning(ctx context.Context, seeds map[string]*kubermaticv1.Seed, log *zap.SugaredLogger) error {
 	err := r.Get(ctx, types.NamespacedName{Name: MasterGrafanaNamespace}, &corev1.Namespace{})
 	if err != nil {
-		if !kerrors.IsNotFound(err) {
-			return fmt.Errorf("failed to check for namespace %s: %v", MasterGrafanaNamespace, err)
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("failed to check for namespace %s: %w", MasterGrafanaNamespace, err)
 		}
 
 		log.Debugw("skipping Grafana setup because namespace does not exist in master", "namespace", MasterGrafanaNamespace)
 		return nil
 	}
 
-	creators := []reconciling.NamedConfigMapCreatorGetter{
-		r.masterGrafanaConfigmapCreator(seeds),
+	creators := []reconciling.NamedConfigMapReconcilerFactory{
+		r.masterGrafanaConfigmapReconciler(seeds),
 	}
 
-	if err := reconciling.ReconcileConfigMaps(ctx, creators, MasterGrafanaNamespace, r.Client); err != nil {
-		return fmt.Errorf("failed to reconcile ConfigMaps in the namespace %s: %v", MasterGrafanaNamespace, err)
-	}
-
-	return nil
-}
-
-func (r *Reconciler) deleteResource(ctx context.Context, client ctrlruntimeclient.Client, name string, namespace string, obj ctrlruntimeclient.Object) error {
-	key := types.NamespacedName{Name: name, Namespace: namespace}
-
-	if err := client.Get(ctx, key, obj); err != nil {
-		if !kerrors.IsNotFound(err) {
-			return fmt.Errorf("failed to probe for %s: %v", key, err)
-		}
-
-		return nil
-	}
-
-	if err := client.Delete(ctx, obj); err != nil {
-		return fmt.Errorf("failed to delete %s: %v", key, err)
+	if err := reconciling.ReconcileConfigMaps(ctx, creators, MasterGrafanaNamespace, r); err != nil {
+		return fmt.Errorf("failed to reconcile ConfigMaps in the namespace %s: %w", MasterGrafanaNamespace, err)
 	}
 
 	return nil

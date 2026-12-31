@@ -22,23 +22,25 @@ import (
 	"fmt"
 	"net"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/kubermatic/v2/pkg/resources/certificates"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates/triple"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	certutil "k8s.io/client-go/util/cert"
+	"k8s.io/client-go/util/keyutil"
 )
 
-type tlsServingCertCreatorData interface {
+type tlsServingCertReconcilerData interface {
 	Cluster() *kubermaticv1.Cluster
 	GetRootCA() (*triple.KeyPair, error)
 }
 
-// TLSServingCertificateCreator returns a function to create/update the secret with the konnectivity proxy server tls certificate used to serve https.
-func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.NamedSecretCreatorGetter {
-	return func() (string, reconciling.SecretCreator) {
+// TLSServingCertificateReconciler returns a function to create/update the secret with the konnectivity proxy server tls certificate used to serve https.
+func TLSServingCertificateReconciler(data tlsServingCertReconcilerData) reconciling.NamedSecretReconcilerFactory {
+	return func() (string, reconciling.SecretReconciler) {
 		return resources.KonnectivityProxyTLSSecretName, func(se *corev1.Secret) (*corev1.Secret, error) {
 			if se.Data == nil {
 				se.Data = map[string][]byte{}
@@ -46,17 +48,22 @@ func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.Na
 
 			ca, err := data.GetRootCA()
 			if err != nil {
-				return nil, fmt.Errorf("failed to get cluster ca: %v", err)
+				return nil, fmt.Errorf("failed to get cluster ca: %w", err)
 			}
 
 			inClusterIP, err := resources.InClusterApiserverIP(data.Cluster())
 			if err != nil {
-				return nil, fmt.Errorf("failed to get the in-cluster ClusterIP for the apiserver: %v", err)
+				return nil, fmt.Errorf("failed to get the in-cluster ClusterIP for the apiserver: %w", err)
 			}
+
+			address := data.Cluster().Status.Address
 
 			altNames := certutil.AltNames{
 				DNSNames: []string{
-					fmt.Sprintf("konnectivity-server.%s", data.Cluster().Address.ExternalName),
+					// external address - nodeport / LB expose strategy
+					address.ExternalName,
+					// external address - tunneling expose strategy
+					fmt.Sprintf("%s.%s", resources.KonnectivityProxyServiceName, address.ExternalName),
 				},
 				IPs: []net.IP{
 					*inClusterIP,
@@ -64,19 +71,8 @@ func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.Na
 				},
 			}
 
-			if b, exists := se.Data[resources.KonnectivityProxyTLSSecretName+".crt"]; exists {
-				certs, err := certutil.ParseCertsPEM(b)
-				if err != nil {
-					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %v", resources.KonnectivityProxyTLSSecretName+".crt", err)
-				}
-
-				if resources.IsServerCertificateValidForAllOf(certs[0], "konnectivity-proxy", altNames, ca.Cert) {
-					return se, nil
-				}
-			}
-
 			if data.Cluster().Spec.ExposeStrategy != kubermaticv1.ExposeStrategyTunneling {
-				externalIP := data.Cluster().Address.IP
+				externalIP := address.IP
 				if externalIP == "" {
 					return nil, errors.New("externalIP is unset")
 				}
@@ -88,9 +84,25 @@ func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.Na
 				altNames.IPs = append(altNames.IPs, externalIPParsed)
 			}
 
-			key, err := triple.NewPrivateKey()
+			if b, exists := se.Data[resources.KonnectivityProxyTLSSecretName+".crt"]; exists {
+				certs, err := certutil.ParseCertsPEM(b)
+				if err != nil {
+					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %w", resources.KonnectivityProxyTLSSecretName+".crt", err)
+				}
+
+				if resources.IsServerCertificateValidForAllOf(certs[0], "konnectivity-proxy", altNames, ca.Cert) {
+					return se, nil
+				}
+			}
+
+			keyConfig, err := certificates.CertificateKeyConfig(data.Cluster())
 			if err != nil {
-				return nil, fmt.Errorf("unable to create a server private key: %v", err)
+				return nil, err
+			}
+
+			key, err := keyConfig.GenerateKey()
+			if err != nil {
+				return nil, fmt.Errorf("unable to create a server private key: %w", err)
 			}
 
 			config := certutil.Config{
@@ -101,10 +113,15 @@ func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.Na
 
 			cert, err := triple.NewSignedCert(config, key, ca.Cert, ca.Key)
 			if err != nil {
-				return nil, fmt.Errorf("unable to sign the server certificate: %v", err)
+				return nil, fmt.Errorf("unable to sign the server certificate: %w", err)
 			}
 
-			se.Data[resources.KonnectivityProxyTLSSecretName+".key"] = triple.EncodePrivateKeyPEM(key)
+			keyPEM, err := keyutil.MarshalPrivateKeyToPEM(key)
+			if err != nil {
+				return nil, fmt.Errorf("unable to encode the server private key: %w", err)
+			}
+
+			se.Data[resources.KonnectivityProxyTLSSecretName+".key"] = keyPEM
 			se.Data[resources.KonnectivityProxyTLSSecretName+".crt"] = triple.EncodeCertPEM(cert)
 
 			return se, nil

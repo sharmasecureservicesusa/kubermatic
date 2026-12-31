@@ -22,24 +22,27 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"text/template"
 
 	"github.com/Masterminds/sprig/v3"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/controller/operator/common"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates"
 	"k8c.io/kubermatic/v2/pkg/resources/nodeportproxy"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	certutil "k8s.io/client-go/util/cert"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 const nginxConfig = `worker_processes  1;
@@ -109,6 +112,16 @@ http {
 	  auth_basic off;
 	}
 
+	# Alertmanager Alerts
+	location ~ /api/prom/alertmanager/.* {
+	  proxy_pass      http://cortex-alertmanager.{{ .Namespace }}.svc.cluster.local:8080$request_uri;
+	}
+
+	# Alertmanager Config
+	location = /api/prom/api/v1/alerts {
+	  proxy_pass      http://cortex-alertmanager.{{ .Namespace }}.svc.cluster.local:8080/api/v1/alerts;
+	}
+
 	# Loki
 	location ~ /loki/api/.* {
 {{ if .LokiReadLimit }}
@@ -117,12 +130,22 @@ http {
 	  proxy_pass       http://loki-distributed-query-frontend.{{ .Namespace }}.svc.cluster.local:3100$request_uri;
 	}
 
+	# Loki Ruler
+	location ~ /prometheus/.* {
+	  proxy_pass       http://loki-distributed-ruler.{{ .Namespace }}.svc.cluster.local:3100$request_uri;
+	}
+
 	# Cortex
 	location ~ /api/prom/.* {
 {{ if .CortexReadLimit }}
       limit_req zone=cortex_read_limit{{ if .CortexReadLimitBurst }} burst={{ .CortexReadLimitBurst }} nodelay{{ end }};
 {{ end }}
 	  proxy_pass       http://cortex-query-frontend.{{ .Namespace }}.svc.cluster.local:8080$request_uri;
+	}
+
+	# Cortex Ruler, alternative for /api/v1/rules which is also used by loki)
+	location = /api/prom/api/v1/rules {
+	  proxy_pass       http://cortex-ruler.{{ .Namespace }}.svc.cluster.local:8080/prometheus/api/v1/rules;
 	}
   }
 }
@@ -161,19 +184,19 @@ type configTemplateData struct {
 func renderTemplate(tpl string, data interface{}) (string, error) {
 	t, err := template.New("base").Funcs(sprig.TxtFuncMap()).Parse(tpl)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse as Go template: %v", err)
+		return "", fmt.Errorf("failed to parse as Go template: %w", err)
 	}
 
 	output := bytes.Buffer{}
 	if err := t.Execute(&output, data); err != nil {
-		return "", fmt.Errorf("failed to render template: %v", err)
+		return "", fmt.Errorf("failed to render template: %w", err)
 	}
 
 	return strings.TrimSpace(output.String()), nil
 }
 
-func GatewayConfigMapCreator(c *kubermaticv1.Cluster, mlaNamespace string, s *kubermaticv1.MLAAdminSetting) reconciling.NamedConfigMapCreatorGetter {
-	return func() (string, reconciling.ConfigMapCreator) {
+func GatewayConfigMapReconciler(c *kubermaticv1.Cluster, mlaNamespace string, s *kubermaticv1.MLAAdminSetting) reconciling.NamedConfigMapReconcilerFactory {
+	return func() (string, reconciling.ConfigMapReconciler) {
 		return gatewayName, func(cm *corev1.ConfigMap) (*corev1.ConfigMap, error) {
 			if cm.Data == nil {
 				cm.Data = map[string]string{}
@@ -198,7 +221,7 @@ func GatewayConfigMapCreator(c *kubermaticv1.Cluster, mlaNamespace string, s *ku
 			}
 			config, err := renderTemplate(nginxConfig, configData)
 			if err != nil {
-				return nil, fmt.Errorf("failed to render Prometheus config: %v", err)
+				return nil, fmt.Errorf("failed to render Prometheus config: %w", err)
 			}
 			cm.Data["nginx.conf"] = config
 			return cm, nil
@@ -206,8 +229,8 @@ func GatewayConfigMapCreator(c *kubermaticv1.Cluster, mlaNamespace string, s *ku
 	}
 }
 
-func GatewayInternalServiceCreator() reconciling.NamedServiceCreatorGetter {
-	return func() (string, reconciling.ServiceCreator) {
+func GatewayInternalServiceReconciler() reconciling.NamedServiceReconcilerFactory {
+	return func() (string, reconciling.ServiceReconciler) {
 		return gatewayName, func(s *corev1.Service) (*corev1.Service, error) {
 			s.Spec.Type = corev1.ServiceTypeClusterIP
 			s.Spec.Selector = map[string]string{common.NameLabel: gatewayName}
@@ -226,8 +249,8 @@ func GatewayInternalServiceCreator() reconciling.NamedServiceCreatorGetter {
 	}
 }
 
-func GatewayExternalServiceCreator(c *kubermaticv1.Cluster) reconciling.NamedServiceCreatorGetter {
-	return func() (string, reconciling.ServiceCreator) {
+func GatewayExternalServiceReconciler(c *kubermaticv1.Cluster) reconciling.NamedServiceReconcilerFactory {
+	return func() (string, reconciling.ServiceReconciler) {
 		return gatewayExternalName, func(s *corev1.Service) (*corev1.Service, error) {
 			if s.Annotations == nil {
 				s.Annotations = map[string]string{}
@@ -253,7 +276,7 @@ func GatewayExternalServiceCreator(c *kubermaticv1.Cluster) reconciling.NamedSer
 				s.Annotations[nodeportproxy.DefaultExposeAnnotationKey] = nodeportproxy.SNIType.String()
 				// Maps SNI host with the port name of this service.
 				s.Annotations[nodeportproxy.PortHostMappingAnnotationKey] =
-					fmt.Sprintf(`{%q: %q}`, extPortName, resources.MLAGatewaySNIPrefix+c.Address.ExternalName)
+					fmt.Sprintf(`{%q: %q}`, extPortName, resources.MLAGatewaySNIPrefix+c.Status.Address.ExternalName)
 				delete(s.Annotations, nodeportproxy.NodePortProxyExposeNamespacedAnnotationKey)
 			default:
 				return nil, fmt.Errorf("unsupported expose strategy: %q", c.Spec.ExposeStrategy)
@@ -279,13 +302,35 @@ func GatewayExternalServiceCreator(c *kubermaticv1.Cluster) reconciling.NamedSer
 
 const (
 	image   = "nginxinc/nginx-unprivileged"
-	version = "1.20.1-alpine"
+	version = "1.31.2-alpine"
+
+	nginxScript = `
+set -e
+
+calc_state() {
+  find /etc/ssl -type f -exec cat {} + | sha1sum -
+}
+
+state=$(calc_state)
+
+nginx &
+
+# watch for changes (i.e. renewed certificates), then reload nginx
+while true; do
+  newState=$(calc_state)
+  if [ "$newState" != "$state" ]; then
+    nginx -s reload
+  fi
+  state=$newState
+  sleep 60
+done
+`
 )
 
-func GatewayDeploymentCreator(data *resources.TemplateData, settings *kubermaticv1.MLAAdminSetting) reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
+func GatewayDeploymentReconciler(data *resources.TemplateData, settings *kubermaticv1.MLAAdminSetting) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (string, reconciling.DeploymentReconciler) {
 		return gatewayName, func(d *appsv1.Deployment) (*appsv1.Deployment, error) {
-			d.Spec.Replicas = pointer.Int32Ptr(1)
+			d.Spec.Replicas = ptr.To[int32](1)
 			d.Spec.Selector = &metav1.LabelSelector{
 				MatchLabels: map[string]string{
 					common.NameLabel: gatewayName,
@@ -293,26 +338,37 @@ func GatewayDeploymentCreator(data *resources.TemplateData, settings *kubermatic
 			}
 			d.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: resources.ImagePullSecretName}}
 			d.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
-				FSGroup:      pointer.Int64Ptr(1001),
-				RunAsGroup:   pointer.Int64Ptr(2001),
-				RunAsUser:    pointer.Int64Ptr(1001),
-				RunAsNonRoot: pointer.BoolPtr(true),
+				FSGroup:      ptr.To[int64](1001),
+				RunAsGroup:   ptr.To[int64](2001),
+				RunAsUser:    ptr.To[int64](1001),
+				RunAsNonRoot: ptr.To(true),
 			}
-			d.Spec.Template.Labels = d.Spec.Selector.MatchLabels
+
 			// hash for the annotation used to force deployment rollout upon configuration change
 			configHash := sha1.New()
 			configData, err := json.Marshal(settings)
 			if err != nil {
-				return nil, fmt.Errorf("failed to encode MLAAdminSetting: %v", err)
+				return nil, fmt.Errorf("failed to encode MLAAdminSetting: %w", err)
 			}
 			configHash.Write(configData)
-			d.Spec.Template.Annotations = map[string]string{
-				configHashAnnotation: fmt.Sprintf("%x", configHash.Sum(nil)),
-			}
+
+			kubernetes.EnsureLabels(&d.Spec.Template, d.Spec.Selector.MatchLabels)
+			kubernetes.EnsureAnnotations(&d.Spec.Template, map[string]string{
+				configHashAnnotation:                   fmt.Sprintf("%x", configHash.Sum(nil)),
+				resources.ClusterLastRestartAnnotation: data.Cluster().Annotations[resources.ClusterLastRestartAnnotation],
+				// these volumes should not block the autoscaler from evicting the pod
+				resources.ClusterAutoscalerSafeToEvictVolumesAnnotation: "tmp",
+			})
+
 			d.Spec.Template.Spec.Containers = []corev1.Container{
 				{
-					Name:            "nginx",
-					Image:           data.ImageRegistry(resources.RegistryDocker) + "/" + image + ":" + version,
+					Name:  "nginx",
+					Image: registry.Must(data.RewriteImage(resources.RegistryDocker + "/" + image + ":" + version)),
+					Command: []string{
+						"/bin/sh",
+						"-c",
+						strings.TrimSpace(nginxScript),
+					},
 					ImagePullPolicy: corev1.PullIfNotPresent,
 					Ports: []corev1.ContainerPort{
 						{
@@ -327,7 +383,7 @@ func GatewayDeploymentCreator(data *resources.TemplateData, settings *kubermatic
 						},
 					},
 					ReadinessProbe: &corev1.Probe{
-						Handler: corev1.Handler{
+						ProbeHandler: corev1.ProbeHandler{
 							HTTPGet: &corev1.HTTPGetAction{
 								Path:   "/",
 								Port:   intstr.FromString(intPortName),
@@ -344,8 +400,8 @@ func GatewayDeploymentCreator(data *resources.TemplateData, settings *kubermatic
 						Capabilities: &corev1.Capabilities{
 							Drop: []corev1.Capability{"ALL"},
 						},
-						ReadOnlyRootFilesystem:   pointer.BoolPtr(true),
-						AllowPrivilegeEscalation: pointer.BoolPtr(false),
+						ReadOnlyRootFilesystem:   ptr.To(true),
+						AllowPrivilegeEscalation: ptr.To(false),
 					},
 					VolumeMounts: []corev1.VolumeMount{
 						{
@@ -363,10 +419,6 @@ func GatewayDeploymentCreator(data *resources.TemplateData, settings *kubermatic
 						{
 							Name:      "tmp",
 							MountPath: "/tmp",
-						},
-						{
-							Name:      "docker-entrypoint-d-override",
-							MountPath: "/docker-entrypoint.d",
 						},
 					},
 				},
@@ -387,7 +439,7 @@ func GatewayDeploymentCreator(data *resources.TemplateData, settings *kubermatic
 					VolumeSource: corev1.VolumeSource{
 						Secret: &corev1.SecretVolumeSource{
 							SecretName:  resources.MLAGatewayCertificatesSecretName,
-							DefaultMode: pointer.Int32Ptr(0400),
+							DefaultMode: ptr.To[int32](0400),
 						},
 					},
 				},
@@ -402,26 +454,24 @@ func GatewayDeploymentCreator(data *resources.TemplateData, settings *kubermatic
 									Path: resources.MLAGatewayCACertKey,
 								},
 							},
-							DefaultMode: pointer.Int32Ptr(0400),
+							DefaultMode: ptr.To[int32](0400),
 						},
 					},
 				},
 				{
 					Name:         "tmp",
-					VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
-				{
-					Name:         "docker-entrypoint-d-override",
 					VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 				},
 			}
+
 			return d, nil
 		}
 	}
 }
 
-// GatewayCACreator returns a function to create the ECDSA-based CA to be used for MLA Gateway.
-func GatewayCACreator() reconciling.NamedSecretCreatorGetter {
-	return func() (string, reconciling.SecretCreator) {
+// GatewayCAReconciler returns a function to create the ECDSA-based CA to be used for MLA Gateway.
+func GatewayCAReconciler() reconciling.NamedSecretReconcilerFactory {
+	return func() (string, reconciling.SecretReconciler) {
 		return resources.MLAGatewayCASecretName, func(se *corev1.Secret) (*corev1.Secret, error) {
 			if se.Data == nil {
 				se.Data = map[string][]byte{}
@@ -430,7 +480,7 @@ func GatewayCACreator() reconciling.NamedSecretCreatorGetter {
 			if data, exists := se.Data[resources.MLAGatewayCACertKey]; exists {
 				certs, err := certutil.ParseCertsPEM(data)
 				if err != nil {
-					return nil, fmt.Errorf("failed to parse certificate %s from existing secret %s: %v",
+					return nil, fmt.Errorf("failed to parse certificate %s from existing secret %s: %w",
 						resources.MLAGatewayCACertKey, resources.MLAGatewayCASecretName, err)
 				}
 				if !resources.CertWillExpireSoon(certs[0]) {
@@ -440,7 +490,7 @@ func GatewayCACreator() reconciling.NamedSecretCreatorGetter {
 
 			cert, key, err := certificates.GetECDSACACertAndKey()
 			if err != nil {
-				return nil, fmt.Errorf("failed to generate MLA CA: %v", err)
+				return nil, fmt.Errorf("failed to generate MLA CA: %w", err)
 			}
 			se.Data[resources.MLAGatewayCACertKey] = cert
 			se.Data[resources.MLAGatewayCAKeyKey] = key
@@ -450,9 +500,9 @@ func GatewayCACreator() reconciling.NamedSecretCreatorGetter {
 	}
 }
 
-// GatewayCertificateCreator returns a function to create/update a secret with the MLA gateway TLS certificate.
-func GatewayCertificateCreator(c *kubermaticv1.Cluster, mlaGatewayCAGetter func() (*resources.ECDSAKeyPair, error)) reconciling.NamedSecretCreatorGetter {
-	return func() (string, reconciling.SecretCreator) {
+// GatewayCertificateReconciler returns a function to create/update a secret with the MLA gateway TLS certificate.
+func GatewayCertificateReconciler(c *kubermaticv1.Cluster, mlaGatewayCAGetter func() (*resources.ECDSAKeyPair, error)) reconciling.NamedSecretReconcilerFactory {
+	return func() (string, reconciling.SecretReconciler) {
 		return resources.MLAGatewayCertificatesSecretName, func(se *corev1.Secret) (*corev1.Secret, error) {
 			if se.Data == nil {
 				se.Data = map[string][]byte{}
@@ -460,22 +510,28 @@ func GatewayCertificateCreator(c *kubermaticv1.Cluster, mlaGatewayCAGetter func(
 
 			ca, err := mlaGatewayCAGetter()
 			if err != nil {
-				return nil, fmt.Errorf("failed to get MLA Gateway ca: %v", err)
+				return nil, fmt.Errorf("failed to get MLA Gateway ca: %w", err)
 			}
-			if c.Address.ExternalName == "" {
+
+			address := c.Status.Address
+			if address.ExternalName == "" {
 				return nil, fmt.Errorf("unable to issue MLA Gateway certificate: cluster ExternalName is empty")
 			}
-			commonName := resources.MLAGatewaySNIPrefix + c.Address.ExternalName
+			commonName := resources.MLAGatewaySNIPrefix + address.ExternalName
 			altNames := certutil.AltNames{
 				DNSNames: []string{
 					commonName,
-					c.Address.ExternalName, // required for NodePort expose strategy
+					address.ExternalName, // required for NodePort expose strategy
 				},
+			}
+			cIP := net.ParseIP(address.IP)
+			if cIP != nil {
+				altNames.IPs = []net.IP{cIP} // required for LoadBalancer expose strategy
 			}
 			if b, exists := se.Data[resources.MLAGatewayCertSecretKey]; exists {
 				certs, err := certutil.ParseCertsPEM(b)
 				if err != nil {
-					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %v", resources.MLAGatewayCertSecretKey, err)
+					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %w", resources.MLAGatewayCertSecretKey, err)
 				}
 				if resources.IsServerCertificateValidForAllOf(certs[0], commonName, altNames, ca.Cert) {
 					return se, nil
@@ -488,7 +544,7 @@ func GatewayCertificateCreator(c *kubermaticv1.Cluster, mlaGatewayCAGetter func(
 			}
 			cert, key, err := certificates.GetSignedECDSACertAndKey(certificates.Duration365d, config, ca.Cert, ca.Key)
 			if err != nil {
-				return nil, fmt.Errorf("unable to sign the server certificate: %v", err)
+				return nil, fmt.Errorf("unable to sign the server certificate: %w", err)
 			}
 
 			se.Data[resources.MLAGatewayCertSecretKey] = cert

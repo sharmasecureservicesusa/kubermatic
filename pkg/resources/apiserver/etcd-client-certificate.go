@@ -17,23 +17,26 @@ limitations under the License.
 package apiserver
 
 import (
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates/triple"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 )
 
-type etcdClientCertificateCreatorData interface {
+type etcdClientCertificateReconcilerData interface {
 	GetRootCA() (*triple.KeyPair, error)
+	Cluster() *kubermaticv1.Cluster
 }
 
-// EtcdClientCertificateCreator returns a function to create/update the secret with the client certificate for authenticating against etcd
-func EtcdClientCertificateCreator(data etcdClientCertificateCreatorData) reconciling.NamedSecretCreatorGetter {
-	return certificates.GetClientCertificateCreator(
+// EtcdClientCertificateReconciler returns a function to create/update the secret with the client certificate for authenticating against etcd.
+func EtcdClientCertificateReconciler(data etcdClientCertificateReconcilerData) reconciling.NamedSecretReconcilerFactory {
+	return certificates.GetClientCertificateReconciler(
 		resources.ApiserverEtcdClientCertificateSecretName,
 		"apiserver",
 		nil,
 		resources.ApiserverEtcdClientCertificateCertSecretKey,
 		resources.ApiserverEtcdClientCertificateKeySecretKey,
-		data.GetRootCA)
+		data.GetRootCA,
+		certificates.ClusterCertificateKeyConfigGetter(data))
 }

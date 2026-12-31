@@ -19,51 +19,98 @@ set -euo pipefail
 cd $(dirname $0)/..
 source hack/lib.sh
 
-CONTAINERIZE_IMAGE=golang:1.16.1 containerize ./hack/update-codegen.sh
+CONTAINERIZE_IMAGE=quay.io/kubermatic/build:go-1.27-node-24-6 containerize ./hack/update-codegen.sh
 
-echodate "Creating vendor directory"
-go mod vendor
-chmod +x vendor/k8s.io/code-generator/generate-groups.sh
+sed="sed"
+[ "$(command -v gsed)" ] && sed="gsed"
 
-echodate "Removing old clients"
-rm -rf "pkg/crd/client"
+echodate "Generating reconciling helpers"
 
-echo "" > /tmp/headerfile
+reconcileHelpers=pkg/resources/reconciling/zz_generated_reconcile.go
+go run k8c.io/reconciler/cmd/reconciler-gen --config hack/reconciling.yaml > $reconcileHelpers
 
-# -trimpath would cause the code generation to fail, so undo the
-# Makefile's value and also force mod=readonly here
-export "GOFLAGS=-mod=readonly"
+currentYear=$(date +%Y)
+$sed -i "s/Copyright YEAR/Copyright $currentYear/g" $reconcileHelpers
 
-echodate "Generating kubermatic:v1"
-./vendor/k8s.io/code-generator/generate-groups.sh all \
-  k8c.io/kubermatic/v2/pkg/crd/client \
-  k8c.io/kubermatic/v2/pkg/crd \
-  "kubermatic:v1" \
-  --go-header-file /tmp/headerfile
+CRD_DIR=pkg/crd/k8c.io
 
-echodate "Generating operator:v1alpha1"
-./vendor/k8s.io/code-generator/generate-groups.sh deepcopy,lister,informer \
-  k8c.io/kubermatic/v2/pkg/crd/client \
-  k8c.io/kubermatic/v2/pkg/crd \
-  "operator:v1alpha1" \
-  --go-header-file /tmp/headerfile
+echodate "Generating openAPI v3 CRDs"
 
-# Temporary fixes due to: https://github.com/kubernetes/kubernetes/issues/71655
-GENERIC_FILE="v2/pkg/crd/client/informers/externalversions/generic.go"
-sed -i s/usersshkeys/usersshkeies/g ${GENERIC_FILE}
+# see https://github.com/kubernetes-sigs/controller-tools/issues/1123
+# and https://github.com/kubernetes-sigs/controller-tools/pull/1122
+#
+# To fix this we will need to update controller-tools at least to v0.17.1+ which pull main kubernetes updates
+go run sigs.k8s.io/controller-tools/cmd/controller-gen \
+  crd \
+  object:headerFile=./hack/boilerplate/ce/boilerplate.go.txt \
+  paths=./sdk/apis/... \
+  output:crd:dir=./$CRD_DIR
 
-echodate "Generating deepcopy funcs for other packages"
-go run k8s.io/code-generator/cmd/deepcopy-gen \
-  --input-dirs k8c.io/kubermatic/v2/pkg/semver \
-  -O zz_generated.deepcopy \
-  --go-header-file /tmp/headerfile
+annotation="kubermatic.k8c.io/location"
+declare -A locationMap=(
+  ["applicationdefinitions.apps.kubermatic.k8c.io"]="master,seed"
+  ["applicationcatalogs.applicationcatalog.k8c.io"]="master,seed"
+  ["applicationinstallations.apps.kubermatic.k8c.io"]="usercluster"
+  ["addonconfigs.kubermatic.k8c.io"]="master"
+  ["addons.kubermatic.k8c.io"]="master,seed"
+  ["admissionplugins.kubermatic.k8c.io"]="master"
+  ["alertmanagers.kubermatic.k8c.io"]="master,seed"
+  ["allowedregistries.kubermatic.k8c.io"]="master"
+  ["clusters.kubermatic.k8c.io"]="master,seed"
+  ["clustertemplateinstances.kubermatic.k8c.io"]="master,seed"
+  ["clustertemplates.kubermatic.k8c.io"]="master,seed"
+  ["constraints.kubermatic.k8c.io"]="master,seed"
+  ["constrainttemplates.kubermatic.k8c.io"]="master,seed"
+  ["customoperatingsystemprofiles.operatingsystemmanager.k8c.io"]="master,seed"
+  ["etcdbackupconfigs.kubermatic.k8c.io"]="master,seed"
+  ["etcdrestores.kubermatic.k8c.io"]="master,seed"
+  ["externalclusters.kubermatic.k8c.io"]="master"
+  ["groupprojectbindings.kubermatic.k8c.io"]="master,seed"
+  ["ipamallocations.kubermatic.k8c.io"]="master,seed"
+  ["ipampools.kubermatic.k8c.io"]="master,seed"
+  ["kubermaticconfigurations.kubermatic.k8c.io"]="master,seed"
+  ["kubermaticsettings.kubermatic.k8c.io"]="master"
+  ["mlaadminsettings.kubermatic.k8c.io"]="master,seed"
+  ["presets.kubermatic.k8c.io"]="master,seed"
+  ["projects.kubermatic.k8c.io"]="master,seed"
+  ["resourcequotas.kubermatic.k8c.io"]="master,seed"
+  ["rulegroups.kubermatic.k8c.io"]="master,seed"
+  ["seeds.kubermatic.k8c.io"]="master,seed"
+  ["userprojectbindings.kubermatic.k8c.io"]="master,seed"
+  ["usersshkeys.kubermatic.k8c.io"]="master,seed"
+  ["users.kubermatic.k8c.io"]="master,seed"
+  ["clusterbackupstoragelocations.kubermatic.k8c.io"]="master,seed"
 
-# move files into their correct location, generate-groups.sh does not handle
-# non-v1 module names very well
-cp -r v2/* .
-rm -rf v2/
+  ["verticalpodautoscalers.autoscaling.k8s.io"]="seed"
+  ["verticalpodautoscalercheckpoints.autoscaling.k8s.io"]="seed"
 
-rm /tmp/headerfile
+  ["policytemplates.kubermatic.k8c.io"]="master,seed"
+  # PolicyBindings will be deployed on master clusters although they are used on seed cluster namespaces.
+  # This is because the KKP API (running on master) sets up caching rules for PolicyBindings.
+  ["policybindings.kubermatic.k8c.io"]="master,seed"
+)
 
-echodate "Generating reconciling functions"
-go generate pkg/resources/reconciling/ensure.go
+failure=false
+echodate "Annotating CRDs"
+
+cleanup_dir() {
+  for filename in $1/*.yaml; do
+    crdName="$(yq '.metadata.name' "$filename")"
+    location="${locationMap[$crdName]}"
+
+    if [ "$location" == "null" ]; then
+      echodate "Error: No location defined for CRD $crdName"
+      failure=true
+      continue
+    fi
+
+    yq --inplace ".metadata.annotations.\"$annotation\" = \"$location\"" "$filename"
+  done
+}
+
+cleanup_dir "$CRD_DIR"
+cleanup_dir pkg/crd/k8s.io
+
+if $failure; then
+  exit 1
+fi

@@ -21,16 +21,21 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/go-logr/zapr"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+	"go.uber.org/zap"
 
 	"k8c.io/kubermatic/v2/pkg/log"
 	"k8c.io/kubermatic/v2/pkg/test/clusterexposer/controller"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/clientcmd"
+	ctrlruntimelog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 )
 
 const (
@@ -52,7 +57,7 @@ TODO...
 )
 
 var (
-	requiredFlags = sets.NewString(kubeconfigInner, kubeconfigOuter, buildIDFlag)
+	requiredFlags = sets.New[string](kubeconfigInner, kubeconfigOuter, buildIDFlag)
 
 	kubeconfigInnerFile = ""
 	kubeconfigOuterFile = ""
@@ -104,48 +109,60 @@ func isRequired(flagName string) bool {
 func run(cmd *cobra.Command, _ []string) error {
 	rawLog := log.New(debug, log.FormatJSON)
 	log := rawLog.Sugar()
+
+	// set the controller-runtime logger so its internal components (e.g. the
+	// priority queue) do not emit a "log.SetLogger(...) was never called" warning.
+	ctrlruntimelog.SetLogger(zapr.NewLogger(rawLog.WithOptions(zap.AddCallerSkip(1))))
 	outerCfg, err := clientcmd.BuildConfigFromFlags("", kubeconfigOuterFile)
 	if err != nil {
-		return fmt.Errorf("unable to set up client config for outer cluster %v", err)
+		return fmt.Errorf("unable to set up client config for outer cluster: %w", err)
 	}
 
 	// Get a config to talk to the apiserver
 	innerCfg, err := clientcmd.BuildConfigFromFlags("", kubeconfigInnerFile)
 	if err != nil {
-		return fmt.Errorf("unable to set up client config for user cluster %v", err)
+		return fmt.Errorf("unable to set up client config for user cluster: %w", err)
 	}
 
 	log.Info("Setting up outer manager")
 	outerManager, err := manager.New(outerCfg, manager.Options{
-		MetricsBindAddress: "0",
-		Port:               0,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+		WebhookServer: &webhook.DefaultServer{
+			Options: webhook.Options{
+				Port: 0,
+			},
+		},
 	})
 	if err != nil {
-		return fmt.Errorf("failed to set up outer manager: %v", err)
+		return fmt.Errorf("failed to set up outer manager: %w", err)
 	}
 
 	// Create a new Cmd to provide shared dependencies and start components
 	log.Info("Setting up inner manager")
 	mgr, err := manager.New(innerCfg, manager.Options{
-		MetricsBindAddress: "127.0.0.1:2047",
-		Port:               0,
+		Metrics: metricsserver.Options{BindAddress: "127.0.0.1:2047"},
+		WebhookServer: &webhook.DefaultServer{
+			Options: webhook.Options{
+				Port: 0,
+			},
+		},
 	})
 	if err != nil {
-		return fmt.Errorf("unable to set up inner manager %v", err)
+		return fmt.Errorf("unable to set up inner manager: %w", err)
 	}
 	if err := mgr.Add(outerManager); err != nil {
-		return fmt.Errorf("failed to add outer manager: %v", err)
+		return fmt.Errorf("failed to add outer manager: %w", err)
 	}
 
 	// Setup all Controllers
 	log.Info("Setting up controller")
 	if err := controller.Add(log, outerManager, mgr, buildID); err != nil {
-		return fmt.Errorf("failed to register controller: %v", err)
+		return fmt.Errorf("failed to register controller: %w", err)
 	}
 	log.Info("Registered controller")
 	log.Info("Starting manager")
 	if err := mgr.Start(signals.SetupSignalHandler()); err != nil {
-		return fmt.Errorf("unable to run the manager %v", err)
+		return fmt.Errorf("unable to run the manager: %w", err)
 	}
 	log.Info("Finished")
 	return nil

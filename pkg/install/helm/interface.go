@@ -17,8 +17,6 @@ limitations under the License.
 package helm
 
 import (
-	"github.com/Masterminds/semver/v3"
-
 	"k8c.io/kubermatic/v2/pkg/util/yamled"
 )
 
@@ -26,11 +24,14 @@ import (
 // the installer. This is the minimum set of operations required to
 // perform a Kubermatic installation.
 type Client interface {
-	Version() (*semver.Version, error)
+	BuildChartDependencies(chartDirectory string, flags []string) error
 	InstallChart(namespace string, releaseName string, chartDirectory string, valuesFile string, values map[string]string, flags []string) error
 	GetRelease(namespace string, name string) (*Release, error)
+	// GetReleaseMaintainerEmails returns the e-mail addresses of the maintainers listed in the
+	// Chart.yaml of the chart a release was installed from.
+	GetReleaseMaintainerEmails(namespace string, name string) ([]string, error)
 	ListReleases(namespace string) ([]Release, error)
 	UninstallRelease(namespace string, name string) error
-	RenderChart(namespace string, releaseName string, chartDirectory string, valuesFile string, values map[string]string) ([]byte, error)
+	RenderChart(namespace string, releaseName string, chartDirectory string, valuesFile string, values map[string]string, flags []string) ([]byte, error)
 	GetValues(namespace string, releaseName string) (*yamled.Document, error)
 }

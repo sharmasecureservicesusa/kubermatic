@@ -17,29 +17,29 @@ limitations under the License.
 package main
 
 import (
-	"crypto/tls"
 	"flag"
-	"fmt"
 	"net/http"
 	"os"
-	"strings"
 
-	"github.com/minio/minio-go"
+	"github.com/go-logr/zapr"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 
-	kubermaticclientset "k8c.io/kubermatic/v2/pkg/crd/client/clientset/versioned"
-	"k8c.io/kubermatic/v2/pkg/exporters/s3"
+	"k8c.io/kubermatic/v2/pkg/collectors"
 	"k8c.io/kubermatic/v2/pkg/log"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates"
+	"k8c.io/kubermatic/v2/pkg/util/s3"
 
 	"k8s.io/client-go/tools/clientcmd"
+	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlruntimelog "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 func main() {
 	logOpts := log.NewDefaultOptions()
 	logOpts.AddFlags(flag.CommandLine)
 
-	endpointWithProto := flag.String("endpoint", "", "The s3 endpoint, e.G. https://my-s3.com:9000")
+	endpoint := flag.String("endpoint", "", "The s3 endpoint, e.G. https://my-s3.com:9000")
 	accessKeyID := flag.String("access-key-id", "", "S3 Access key, defaults to the ACCESS_KEY_ID environment variable")
 	secretAccessKey := flag.String("secret-access-key", "", "S3 Secret Access Key, defaults to the SECRET_ACCESS_KEY evnironment variable")
 	bucket := flag.String("bucket", "kubermatic-etcd-backups", "The bucket to monitor")
@@ -51,11 +51,9 @@ func main() {
 	// setup logging
 	rawLog := log.New(logOpts.Debug, logOpts.Format)
 	logger := rawLog.Sugar()
-	defer func() {
-		if err := logger.Sync(); err != nil {
-			fmt.Println(err)
-		}
-	}()
+
+	// set the logger used by sigs.k8s.io/controller-runtime
+	ctrlruntimelog.SetLogger(zapr.NewLogger(rawLog.WithOptions(zap.AddCallerSkip(1))))
 
 	if *accessKeyID == "" {
 		*accessKeyID = os.Getenv("ACCESS_KEY_ID")
@@ -64,7 +62,7 @@ func main() {
 		*secretAccessKey = os.Getenv("SECRET_ACCESS_KEY")
 	}
 
-	if *endpointWithProto == "" || *accessKeyID == "" || *secretAccessKey == "" {
+	if *endpoint == "" || *accessKeyID == "" || *secretAccessKey == "" {
 		logger.Fatal("All of 'endpoint', 'access-key-id' and 'secret-access-key' must be set!")
 	}
 
@@ -72,37 +70,37 @@ func main() {
 	if err != nil {
 		logger.Fatalw("Failed to load kubeconfig", zap.Error(err))
 	}
-	kubermaticClient := kubermaticclientset.NewForConfigOrDie(config)
 
-	secure := true
-	if strings.HasPrefix(*endpointWithProto, "http://") {
-		logger.Info("Disabling TLS due to http:// prefix in endpoint")
-		secure = false
-	}
-	endpoint := strings.TrimPrefix(*endpointWithProto, "http://")
-	endpoint = strings.TrimPrefix(endpoint, "https://")
-
-	stopChannel := make(chan struct{})
-	minioClient, err := minio.New(endpoint, *accessKeyID, *secretAccessKey, secure)
+	client, err := ctrlruntimeclient.New(config, ctrlruntimeclient.Options{})
 	if err != nil {
-		logger.Fatalw("Failed to get S3 client", zap.Error(err))
+		logger.Fatalw("Failed to create kube client", zap.Error(err))
 	}
 
-	minioClient.SetAppInfo("kubermatic-exporter", "v0.1")
-
+	var bundleData string
 	if *caBundleFile != "" {
 		bundle, err := certificates.NewCABundleFromFile(*caBundleFile)
 		if err != nil {
 			logger.Fatalw("Failed to load CA bundle", zap.Error(err))
 		}
 
-		minioClient.SetCustomTransport(&http.Transport{
-			TLSClientConfig:    &tls.Config{RootCAs: bundle.CertPool()},
-			DisableCompression: true,
-		})
+		bundleData = bundle.String()
 	}
 
-	s3.MustRun(minioClient, kubermaticClient, *bucket, *listenAddress, logger)
+	stopChannel := make(chan struct{})
+	minioClient, err := s3.NewClient(*endpoint, *accessKeyID, *secretAccessKey, bundleData)
+	if err != nil {
+		logger.Fatalw("Failed to get S3 client", zap.Error(err))
+	}
+	minioClient.SetAppInfo("kubermatic-exporter", "v0.2")
+
+	collectors.MustRegisterS3Collector(minioClient, client, *bucket, logger)
+
+	http.Handle("/", promhttp.Handler())
+	go func() {
+		if err := http.ListenAndServe(*listenAddress, nil); err != nil {
+			logger.Fatalw("Failed to listen", zap.Error(err))
+		}
+	}()
 
 	logger.Infof("Successfully started, listening on %s", *listenAddress)
 	<-stopChannel

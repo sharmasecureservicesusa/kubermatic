@@ -19,76 +19,69 @@ package masterconstraintsynchronizer
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"go.uber.org/zap"
 
-	kubermaticapiv1 "k8c.io/kubermatic/v2/pkg/api/v1"
-	controllerutil "k8c.io/kubermatic/v2/pkg/controller/util"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/controller/util/predicate"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
 	kuberneteshelper "k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
 	// This controller syncs the kubermatic constraints on the master cluster to the seed clusters.
-	ControllerName = "master_constraint_syncing_controller"
+	ControllerName = "kkp-master-constraint-synchronizer"
+
+	// cleanupFinalizer indicates that synced gatekeeper Constraint on seed clusters need cleanup.
+	cleanupFinalizer = "kubermatic.k8c.io/cleanup-gatekeeper-seed-constraint"
 )
 
 type reconciler struct {
 	log          *zap.SugaredLogger
 	masterClient ctrlruntimeclient.Client
 	namespace    string
-	seedClients  map[string]ctrlruntimeclient.Client
-	recorder     record.EventRecorder
+	seedClients  kuberneteshelper.SeedClientMap
+	recorder     events.EventRecorder
 }
 
-func Add(ctx context.Context,
+func Add(
 	masterMgr manager.Manager,
 	namespace string,
 	seedManagers map[string]manager.Manager,
-	log *zap.SugaredLogger) error {
-
+	log *zap.SugaredLogger,
+) error {
 	log = log.Named(ControllerName)
 	r := &reconciler{
 		log:          log,
 		masterClient: masterMgr.GetClient(),
 		namespace:    namespace,
-		seedClients:  map[string]ctrlruntimeclient.Client{},
-		recorder:     masterMgr.GetEventRecorderFor(ControllerName),
-	}
-
-	c, err := controller.New(ControllerName, masterMgr, controller.Options{
-		Reconciler: r,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to construct controller: %v", err)
+		seedClients:  kuberneteshelper.SeedClientMap{},
+		recorder:     masterMgr.GetEventRecorder(ControllerName),
 	}
 
 	for seedName, seedManager := range seedManagers {
 		r.seedClients[seedName] = seedManager.GetClient()
 	}
 
-	// Watch for changes to Constraints
-	if err := c.Watch(&source.Kind{Type: &kubermaticv1.Constraint{}}, &handler.EnqueueRequestForObject{}, predicate.ByNamespace(namespace)); err != nil {
-		return fmt.Errorf("failed to watch constraints: %v", err)
-	}
+	_, err := builder.ControllerManagedBy(masterMgr).
+		Named(ControllerName).
+		For(&kubermaticv1.Constraint{}, builder.WithPredicates(predicate.ByNamespace(namespace))).
+		Build(r)
 
-	return nil
+	return err
 }
 
-func constraintCreatorGetter(constraint *kubermaticv1.Constraint) reconciling.NamedKubermaticV1ConstraintCreatorGetter {
-	return func() (string, reconciling.KubermaticV1ConstraintCreator) {
+func constraintReconcilerFactory(constraint *kubermaticv1.Constraint) reconciling.NamedConstraintReconcilerFactory {
+	return func() (string, reconciling.ConstraintReconciler) {
 		return constraint.Name, func(c *kubermaticv1.Constraint) (*kubermaticv1.Constraint, error) {
 			c.Name = constraint.Name
 			c.Spec = constraint.Spec
@@ -98,83 +91,67 @@ func constraintCreatorGetter(constraint *kubermaticv1.Constraint) reconciling.Na
 	}
 }
 
-// Reconcile reconciles the kubermatic constraints in the master cluster and syncs them to all seeds
+// Reconcile reconciles the kubermatic constraints in the master cluster and syncs them to all seeds.
 func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
-	log := r.log.With("resource", request.Name)
+	log := r.log.With("constraint", request.Name)
 	log.Debug("Processing")
 
-	err := r.reconcile(ctx, log, request)
-	if controllerutil.IsCacheNotStarted(err) {
-		return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
+	constraint := &kubermaticv1.Constraint{}
+	if err := r.masterClient.Get(ctx, request.NamespacedName, constraint); err != nil {
+		return reconcile.Result{}, ctrlruntimeclient.IgnoreNotFound(err)
 	}
+
+	err := r.reconcile(ctx, log, constraint)
 	if err != nil {
-		log.Errorw("ReconcilingError", zap.Error(err))
+		r.recorder.Eventf(constraint, nil, corev1.EventTypeWarning, "ReconcilingError", "Reconciling", err.Error())
 	}
 
 	return reconcile.Result{}, err
 }
 
-func (r *reconciler) syncAllSeeds(ctx context.Context, log *zap.SugaredLogger, constraint *kubermaticv1.Constraint, action func(seedClient ctrlruntimeclient.Client, constraint *kubermaticv1.Constraint) error) error {
-	for seedName, seedClient := range r.seedClients {
-
-		log := log.With("seed", seedName)
-
-		log.Debug("Reconciling constraint with seed")
-
-		err := action(seedClient, constraint)
-		if err != nil {
-			return fmt.Errorf("failed syncing constraint %s for seed %s: %w", constraint.Name, seedName, err)
-		}
-		log.Debug("Reconciled constraint with seed")
-	}
-	return nil
-}
-
-func (r *reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, request reconcile.Request) error {
-
-	constraint := &kubermaticv1.Constraint{}
-	if err := r.masterClient.Get(ctx, request.NamespacedName, constraint); err != nil {
-		if controllerutil.IsCacheNotStarted(err) {
-			return err
-		}
-
-		return ctrlruntimeclient.IgnoreNotFound(err)
-	}
-
+func (r *reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, constraint *kubermaticv1.Constraint) error {
 	// handling deletion
 	if !constraint.DeletionTimestamp.IsZero() {
-
 		if err := r.handleDeletion(ctx, log, constraint); err != nil {
-			return fmt.Errorf("handling deletion of constraint: %v", err)
+			return fmt.Errorf("handling deletion of constraint: %w", err)
 		}
 		return nil
 	}
 
-	if !kuberneteshelper.HasFinalizer(constraint, kubermaticapiv1.GatekeeperSeedConstraintCleanupFinalizer) {
-		oldconstraint := constraint.DeepCopy()
-		kuberneteshelper.AddFinalizer(constraint, kubermaticapiv1.GatekeeperSeedConstraintCleanupFinalizer)
-		if err := r.masterClient.Patch(ctx, constraint, ctrlruntimeclient.MergeFrom(oldconstraint)); err != nil {
-			return fmt.Errorf("failed to set constraint finalizer %s: %v", constraint.Name, err)
+	if err := kuberneteshelper.TryAddFinalizer(ctx, r.masterClient, constraint, cleanupFinalizer); err != nil {
+		return fmt.Errorf("failed to add finalizer: %w", err)
+	}
+
+	constraintReconcilerFactories := []reconciling.NamedConstraintReconcilerFactory{
+		constraintReconcilerFactory(constraint),
+	}
+
+	return r.seedClients.Each(ctx, log, func(_ string, seedClient ctrlruntimeclient.Client, log *zap.SugaredLogger) error {
+		log.Debug("Reconciling constraint with seed")
+
+		seedConst := &kubermaticv1.Constraint{}
+		if err := seedClient.Get(ctx, ctrlruntimeclient.ObjectKeyFromObject(constraint), seedConst); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("failed to fetch Constraint on seed cluster: %w", err)
 		}
-	}
 
-	constraintCreatorGetters := []reconciling.NamedKubermaticV1ConstraintCreatorGetter{
-		constraintCreatorGetter(constraint),
-	}
+		// see project-synchronizer's syncAllSeeds comment
+		if seedConst.UID != "" && seedConst.UID == constraint.UID {
+			return nil
+		}
 
-	return r.syncAllSeeds(ctx, log, constraint, func(seedClient ctrlruntimeclient.Client, constraint *kubermaticv1.Constraint) error {
-		return reconciling.ReconcileKubermaticV1Constraints(ctx, constraintCreatorGetters, r.namespace, seedClient)
+		return reconciling.ReconcileConstraints(ctx, constraintReconcilerFactories, r.namespace, seedClient)
 	})
 }
 
 func (r *reconciler) handleDeletion(ctx context.Context, log *zap.SugaredLogger, constraint *kubermaticv1.Constraint) error {
-
 	// if finalizer not set to master Constraint then return
-	if !kuberneteshelper.HasFinalizer(constraint, kubermaticapiv1.GatekeeperSeedConstraintCleanupFinalizer) {
+	if !kuberneteshelper.HasFinalizer(constraint, cleanupFinalizer) {
 		return nil
 	}
 
-	err := r.syncAllSeeds(ctx, log, constraint, func(seedClient ctrlruntimeclient.Client, constraint *kubermaticv1.Constraint) error {
+	err := r.seedClients.Each(ctx, log, func(_ string, seedClient ctrlruntimeclient.Client, log *zap.SugaredLogger) error {
+		log.Debug("Deleting Constraint on Seed")
+
 		err := seedClient.Delete(ctx, &kubermaticv1.Constraint{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      constraint.Name,
@@ -188,10 +165,5 @@ func (r *reconciler) handleDeletion(ctx context.Context, log *zap.SugaredLogger,
 		return err
 	}
 
-	oldconstraint := constraint.DeepCopy()
-	kuberneteshelper.RemoveFinalizer(constraint, kubermaticapiv1.GatekeeperSeedConstraintCleanupFinalizer)
-	if err := r.masterClient.Patch(ctx, constraint, ctrlruntimeclient.MergeFrom(oldconstraint)); err != nil {
-		return fmt.Errorf("failed to remove constraint finalizer %s: %v", constraint.Name, err)
-	}
-	return nil
+	return kuberneteshelper.TryRemoveFinalizer(ctx, r.masterClient, constraint, cleanupFinalizer)
 }

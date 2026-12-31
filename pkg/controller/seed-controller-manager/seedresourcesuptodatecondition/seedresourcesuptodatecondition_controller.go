@@ -19,33 +19,30 @@ package seedresourcesuptodatecondition
 import (
 	"context"
 	"fmt"
-	"reflect"
 
 	"go.uber.org/zap"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	controllerutil "k8c.io/kubermatic/v2/pkg/controller/util"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	kubermaticv1helper "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1/helper"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/client-go/tools/record"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
-const ControllerName = "seed_resources_up_to_date_condition_controller"
+const ControllerName = "kkp-seed-up-to-date-synchronizer"
 
 type reconciler struct {
 	log        *zap.SugaredLogger
 	client     ctrlruntimeclient.Client
-	recorder   record.EventRecorder
+	recorder   events.EventRecorder
 	workerName string
 	versions   kubermatic.Versions
 }
@@ -61,48 +58,45 @@ func Add(
 	r := &reconciler{
 		log:        log.Named(ControllerName),
 		client:     mgr.GetClient(),
-		recorder:   mgr.GetEventRecorderFor(ControllerName),
+		recorder:   mgr.GetEventRecorder(ControllerName),
 		workerName: workerName,
 		versions:   versions,
 	}
 
-	ctrlOptions := controller.Options{
-		Reconciler:              r,
-		MaxConcurrentReconciles: numWorkers,
-	}
-	c, err := controller.New(ControllerName, mgr, ctrlOptions)
-	if err != nil {
-		return err
-	}
+	bldr := builder.ControllerManagedBy(mgr).
+		Named(ControllerName).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: numWorkers,
+		}).
+		For(&kubermaticv1.Cluster{})
 
-	typesToWatch := []ctrlruntimeclient.Object{
+	for _, t := range []ctrlruntimeclient.Object{
 		&appsv1.Deployment{},
 		&appsv1.StatefulSet{},
-	}
-	for _, t := range typesToWatch {
-		if err := c.Watch(&source.Kind{Type: t}, controllerutil.EnqueueClusterForNamespacedObject(mgr.GetClient())); err != nil {
-			return fmt.Errorf("failed to create watch for %T: %v", t, err)
-		}
+	} {
+		bldr.Watches(t, controllerutil.EnqueueClusterForNamespacedObject(mgr.GetClient()))
 	}
 
-	return c.Watch(&source.Kind{Type: &kubermaticv1.Cluster{}}, &handler.EnqueueRequestForObject{})
+	_, err := bldr.Build(r)
+
+	return err
 }
 
 func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
 	cluster := &kubermaticv1.Cluster{}
 	if err := r.client.Get(ctx, request.NamespacedName, cluster); err != nil {
-		if kerrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return reconcile.Result{}, nil
 		}
-		return reconcile.Result{}, fmt.Errorf("failed to get cluster %q: %v", request.Name, err)
+		return reconcile.Result{}, fmt.Errorf("failed to get cluster %q: %w", request.Name, err)
 	}
 
 	// Add a wrapping here so we can emit an event on error
 	err := r.reconcile(ctx, cluster)
 	if err != nil {
-		r.log.With("cluster", request.Name).Errorw("Failed to reconcile cluster", zap.Error(err))
-		r.recorder.Event(cluster, corev1.EventTypeWarning, "ReconcilingError", err.Error())
+		r.recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ReconcilingError", "Reconciling", err.Error())
 	}
+
 	return reconcile.Result{}, err
 }
 
@@ -111,7 +105,7 @@ func (r *reconciler) reconcile(ctx context.Context, cluster *kubermaticv1.Cluste
 		return nil
 	}
 
-	if cluster.Spec.Pause {
+	if cluster.Spec.Pause || cluster.Status.NamespaceName == "" {
 		return nil
 	}
 
@@ -120,31 +114,18 @@ func (r *reconciler) reconcile(ctx context.Context, cluster *kubermaticv1.Cluste
 		return err
 	}
 
-	oldCluster := cluster.DeepCopy()
-	if !upToDate {
-		kubermaticv1helper.SetClusterCondition(
-			cluster,
-			r.versions,
-			kubermaticv1.ClusterConditionSeedResourcesUpToDate,
-			corev1.ConditionFalse,
-			kubermaticv1.ReasonClusterUpdateSuccessful,
-			"Some control plane components did not finish updating",
-		)
-	} else {
-		kubermaticv1helper.SetClusterCondition(
-			cluster,
-			r.versions,
-			kubermaticv1.ClusterConditionSeedResourcesUpToDate,
-			corev1.ConditionTrue,
-			kubermaticv1.ReasonClusterUpdateSuccessful,
-			"All control plane components are up to date",
-		)
-	}
-	if reflect.DeepEqual(oldCluster, cluster) {
-		return nil
-	}
+	return controllerutil.UpdateClusterStatus(ctx, r.client, cluster, func(c *kubermaticv1.Cluster) {
+		conditionType := kubermaticv1.ClusterConditionSeedResourcesUpToDate
+		value := corev1.ConditionFalse
+		message := "Some control plane components did not finish updating"
 
-	return r.client.Patch(ctx, cluster, ctrlruntimeclient.MergeFrom(oldCluster))
+		if upToDate {
+			value = corev1.ConditionTrue
+			message = "All control plane components are up to date"
+		}
+
+		controllerutil.SetClusterCondition(c, r.versions, conditionType, value, kubermaticv1.ReasonClusterUpdateSuccessful, message)
+	})
 }
 
 func (r *reconciler) seedResourcesUpToDate(ctx context.Context, cluster *kubermaticv1.Cluster) (bool, error) {
@@ -152,7 +133,7 @@ func (r *reconciler) seedResourcesUpToDate(ctx context.Context, cluster *kuberma
 
 	statefulSets := &appsv1.StatefulSetList{}
 	if err := r.client.List(ctx, statefulSets, listOpts); err != nil {
-		return false, fmt.Errorf("failed to list statefulSets: %v", err)
+		return false, fmt.Errorf("failed to list statefulSets: %w", err)
 	}
 	for _, statefulSet := range statefulSets.Items {
 		if statefulSet.Spec.Replicas == nil {
@@ -167,7 +148,7 @@ func (r *reconciler) seedResourcesUpToDate(ctx context.Context, cluster *kuberma
 
 	deployments := &appsv1.DeploymentList{}
 	if err := r.client.List(ctx, deployments, listOpts); err != nil {
-		return false, fmt.Errorf("failed to list deployments: %v", err)
+		return false, fmt.Errorf("failed to list deployments: %w", err)
 	}
 
 	for _, deployment := range deployments.Items {

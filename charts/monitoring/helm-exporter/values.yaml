@@ -12,22 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-helmExporter:
-  replicas: 1
-  tillerNamespace: kubermatic-installer
+helm-exporter:
+  namespacesIgnore: cluster-.*,kubeone-.*
+  # many of the charts in the KKP distribution are not from public registries,
+  # making these scans pointless
+  latestChartVersion: false
+  intervalDuration: 5m
+
   image:
-    repository: docker.io/sstarcher/helm-exporter
-    tag: 0.4.3
     pullPolicy: IfNotPresent
-  nameOverride: ''
+
+  # the seed Prometheus discovers pods only, the upstream chart annotates just
+  # the Service
+  podAnnotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9571"
 
   resources:
     requests:
       cpu: 50m
-      memory: 32Mi
-    limits:
-      cpu: 250m
       memory: 64Mi
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}
+    limits:
+      cpu: 500m
+      memory: 128Mi

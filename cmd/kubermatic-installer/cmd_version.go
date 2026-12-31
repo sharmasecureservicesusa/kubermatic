@@ -24,54 +24,59 @@ import (
 	"strings"
 
 	"github.com/sirupsen/logrus"
-	"github.com/urfave/cli"
+	"github.com/spf13/cobra"
 
 	"k8c.io/kubermatic/v2/pkg/install/helm"
-	"k8c.io/kubermatic/v2/pkg/util/edition"
-	kubermaticversion "k8c.io/kubermatic/v2/pkg/version/kubermatic"
+	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 )
 
-var (
-	versionShortFlag = cli.BoolFlag{
-		Name:  "short",
-		Usage: "Omit git and chart information",
-	}
-)
+type VersionOptions struct {
+	Options
 
-func VersionCommand(logger *logrus.Logger, versions kubermaticversion.Versions) cli.Command {
-	return cli.Command{
-		Name:   "version",
-		Usage:  "Prints the installer's version",
-		Action: VersionAction(logger, versions),
-		Flags: []cli.Flag{
-			versionShortFlag,
-		},
-	}
+	Short bool
 }
 
-func VersionAction(logger *logrus.Logger, versions kubermaticversion.Versions) cli.ActionFunc {
-	return handleErrors(logger, setupLogger(logger, func(ctx *cli.Context) error {
-		name := fmt.Sprintf("Kubermatic %s Installer", edition.KubermaticEdition)
+func VersionCommand(logger *logrus.Logger, versions kubermatic.Versions) *cobra.Command {
+	opt := VersionOptions{}
 
-		if ctx.Bool(versionShortFlag.Name) {
-			fmt.Printf("%s %s\n", name, versions.Kubermatic)
+	cmd := &cobra.Command{
+		Use:   "version",
+		Short: "Print the installer version",
+		RunE:  VersionFunc(logger, versions, &opt),
+		PreRun: func(cmd *cobra.Command, args []string) {
+			options.CopyInto(&opt.Options)
+		},
+		SilenceUsage: true,
+	}
+
+	cmd.PersistentFlags().BoolVarP(&opt.Short, "short", "s", false, "omit git and chart information")
+
+	return cmd
+}
+
+func VersionFunc(logger *logrus.Logger, versions kubermatic.Versions, opt *VersionOptions) cobraFuncE {
+	return handleErrors(logger, func(cmd *cobra.Command, args []string) error {
+		name := fmt.Sprintf("Kubermatic %s Installer", versions.KubermaticEdition)
+
+		if opt.Short {
+			fmt.Printf("%s %s\n", name, versions.GitVersion)
 			return nil
 		}
 
-		charts, err := loadCharts(ctx.GlobalString(chartsDirectoryFlag.Name))
+		charts, err := loadCharts(opt.ChartsDirectory)
 		if err != nil {
-			return fmt.Errorf("failed to determine installer chart state: %v", err)
+			return fmt.Errorf("failed to determine installer chart state: %w", err)
 		}
 
 		nameWidth := len(name)
 		versionWidth := len("Version")
 		appVersionWidth := len("App Version")
 
-		if l := len(versions.KubermaticCommit); l > versionWidth {
+		if l := len(versions.GitVersion); l > versionWidth {
 			versionWidth = l
 		}
 
-		if l := len(versions.Kubermatic); l > appVersionWidth {
+		if l := len(versions.GitVersion); l > appVersionWidth {
 			appVersionWidth = l
 		}
 
@@ -93,14 +98,14 @@ func VersionAction(logger *logrus.Logger, versions kubermaticversion.Versions) c
 
 		fmt.Printf(format, "Component", "Version", "App Version")
 		fmt.Printf("%s-+-%s-+-%s-\n", strings.Repeat("-", nameWidth), strings.Repeat("-", versionWidth), strings.Repeat("-", appVersionWidth))
-		fmt.Printf(format, name, versions.KubermaticCommit, versions.Kubermatic)
+		fmt.Printf(format, name, versions.GitVersion, versions.GitVersion)
 
 		for _, chart := range charts {
 			fmt.Printf(format, chart.Name, chart.Version, chart.AppVersion)
 		}
 
 		return nil
-	}))
+	})
 }
 
 // HelmCharts is used to sort Helm charts by their name.
@@ -126,7 +131,7 @@ func loadCharts(chartDirectory string) ([]helm.Chart, error) {
 			if _, err := os.Stat(chartFile); err == nil {
 				chart, err := helm.LoadChart(path)
 				if err != nil {
-					return fmt.Errorf("failed to read %s: %v", chartFile, err)
+					return fmt.Errorf("failed to read %s: %w", chartFile, err)
 				}
 
 				charts = append(charts, *chart)

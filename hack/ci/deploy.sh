@@ -33,7 +33,6 @@ if [[ ! -f "$2" ]]; then
 fi
 
 VALUES_FILE="$(realpath "$2")"
-DEPLOY_MINIO=${DEPLOY_MINIO:-true}
 DEPLOY_STACK=${DEPLOY_STACK:-kubermatic}
 
 cd $(dirname "$0")/../..
@@ -75,10 +74,14 @@ function deploy {
     echodate "Deployment has been manually disabled on this cluster. Skipping this chart."
   else
     echodate "Upgrading $name..."
-
-    # Do not set --force, as this will cause problems when upgrading a Helm release.
-    # See Helm issue #7956 and the upstream k8s bug #91459, which was fixed in 1.22+.
-    retry 5 helm3 --namespace "$namespace" upgrade --install --atomic --timeout "$timeout" --values "$VALUES_FILE" "$name" "$path"
+    retry 5 helm upgrade \
+      --namespace "$namespace" \
+      --create-namespace \
+      --install \
+      --atomic \
+      --timeout "$timeout" \
+      --values "$VALUES_FILE" \
+      "$name" "$path"
   fi
 
   unset TEST_NAME
@@ -87,64 +90,64 @@ function deploy {
 # silence complaints by Helm
 chmod 600 "$KUBECONFIG"
 
+set_helm_charts_version "9.9.9-${GIT_HEAD_HASH}" "${GIT_HEAD_HASH}"
+copy_crds_to_chart
+set_crds_version_annotation
+
 echodate "Deploying ${DEPLOY_STACK} stack..."
 case "${DEPLOY_STACK}" in
-monitoring)
-  deploy "node-exporter" "monitoring" charts/monitoring/node-exporter/
-  deploy "kube-state-metrics" "monitoring" charts/monitoring/kube-state-metrics/
-  deploy "grafana" "monitoring" charts/monitoring/grafana/
-  deploy "helm-exporter" "monitoring" charts/monitoring/helm-exporter/
-  deploy "alertmanager" "monitoring" charts/monitoring/alertmanager/
-
-  if [[ "${1}" = "master" ]]; then
-    deploy "karma" "monitoring" charts/monitoring/karma/
+usercluster-mla)
+  echodate "Running Kubermatic Installer for UserCluster MLA..."
+  # deploy iap only when it is set in values file
+  if $(yq '.iap.deployments != null' ${VALUES_FILE}); then
+    ./_build/kubermatic-installer deploy usercluster-mla \
+      --config "$KUBERMATIC_CONFIG" \
+      --helm-values "$VALUES_FILE" \
+      --mla-include-iap \
+      --helm-timeout=30m
+  else
+    ./_build/kubermatic-installer deploy usercluster-mla \
+      --config "$KUBERMATIC_CONFIG" \
+      --helm-values "$VALUES_FILE" \
+      --helm-timeout=30m
   fi
-
-  # Prometheus can take a long time to become ready, depending on the WAL size.
-  # We try to accommodate by waiting for 15 instead of 5 minutes.
-  deploy "prometheus" "monitoring" charts/monitoring/prometheus/ 15m
   ;;
 
-logging)
-  deploy "loki" "logging" charts/logging/loki/
-  deploy "promtail" "logging" charts/logging/promtail/
+seed-mla)
+  echodate "Running Kubermatic Installer for Master/Seed MLA..."
+  # deploy iap only when it is set in values file
+  if $(yq '.iap.deployments != null' ${VALUES_FILE}); then
+    ./_build/kubermatic-installer deploy seed-mla \
+      --config "$KUBERMATIC_CONFIG" \
+      --helm-values "$VALUES_FILE" \
+      --mla-include-iap \
+      --helm-timeout=30m
+  else
+    ./_build/kubermatic-installer deploy seed-mla \
+      --config "$KUBERMATIC_CONFIG" \
+      --helm-values "$VALUES_FILE" \
+      --helm-timeout=30m
+  fi
   ;;
 
 kubermatic)
-  sed -i "s/__KUBERMATIC_TAG__/${GIT_HEAD_HASH}/g" charts/kubermatic-operator/*.yaml
-
-  if [ -n "${DOCKER_CONFIG:-}" ]; then
-    yq write --inplace charts/kubermatic-operator/values.yaml 'kubermaticOperator.imagePullSecret' "$(cat $DOCKER_CONFIG)"
+  if [ -n "${IMAGE_PULL_SECRET:-}" ]; then
+    export IMAGE_PULL_SECRET_CONTENT="$(cat $IMAGE_PULL_SECRET)"
+    yq --inplace ".kubermaticOperator.imagePullSecret = strenv(IMAGE_PULL_SECRET_CONTENT)" charts/kubermatic-operator/values.yaml
   fi
 
   # Kubermatic
-  if [[ "${1}" = "master" ]]; then
-    echodate "Running Kubermatic Installer..."
+  clusterType="$1"
 
-    # --force must be given because the Chart versions have not necessarily changed.
-    ./_build/kubermatic-installer deploy \
-      --storageclass copy-default \
-      --config "$KUBERMATIC_CONFIG" \
-      --helm-values "$VALUES_FILE" \
-      --helm-binary "helm3" \
-      --force
+  echodate "Running Kubermatic Installer..."
 
-    # We might have not configured IAP which results in nothing being deployed. This triggers https://github.com/helm/helm/issues/4295 and marks this as failed
-    # We hack around this by grepping for a string that is mandatory in the values file of IAP
-    # to determine if its configured, because am empty chart leads to Helm doing weird things
-    if grep -q discovery_url ${VALUES_FILE}; then
-      deploy "iap" "iap" charts/iap/
-    else
-      echodate "Skipping IAP deployment because discovery_url is unset in values file"
-    fi
-  else
-    echodate "Installing Kubermatic CRDs into seed cluster..."
-    retry 3 kubectl apply --filename charts/kubermatic-operator/crd/
-  fi
+  # --force must be given because the Chart versions have not necessarily changed.
+  ./_build/kubermatic-installer deploy "kubermatic-$clusterType" \
+    --storageclass copy-default \
+    --config "$KUBERMATIC_CONFIG" \
+    --helm-values "$VALUES_FILE" \
+    --migrate-upstream-cert-manager \
+    --force
 
-  if [[ "${DEPLOY_MINIO}" = true ]]; then
-    deploy "minio" "minio" charts/minio/
-    deploy "s3-exporter" "kube-system" charts/s3-exporter/
-  fi
   ;;
 esac

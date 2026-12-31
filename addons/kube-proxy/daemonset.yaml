@@ -31,11 +31,12 @@ spec:
         k8s-app: kube-proxy
       annotations:
         scheduler.alpha.kubernetes.io/critical-pod: ""
+        checksum/config: '{{ .Cluster.Network.ConfigHash }}'
     spec:
       priorityClassName: system-node-critical
       containers:
       - name: kube-proxy
-        image: '{{ Registry "k8s.gcr.io" }}/kube-proxy:v{{ .Cluster.Version }}'
+        image: '{{ Image (print "registry.k8s.io/kube-proxy:v" .Cluster.Version) }}'
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/kube-proxy

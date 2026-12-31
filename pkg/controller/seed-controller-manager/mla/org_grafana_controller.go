@@ -18,32 +18,27 @@ package mla
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"reflect"
-	"strconv"
 	"strings"
 
-	"github.com/grafana/grafana/pkg/models"
 	"go.uber.org/zap"
 
 	grafanasdk "github.com/kubermatic/grafanasdk"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/client-go/tools/record"
-	"k8s.io/utils/pointer"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
-	grafanaOrgAnnotationKey = "mla.k8c.io/organization"
+	GrafanaOrgAnnotationKey = "mla.k8c.io/organization"
 )
 
 // orgGrafanaReconciler stores necessary components that are required to manage MLA(Monitoring, Logging, and Alerting) setup.
@@ -52,7 +47,7 @@ type orgGrafanaReconciler struct {
 
 	log                  *zap.SugaredLogger
 	workerName           string
-	recorder             record.EventRecorder
+	recorder             events.EventRecorder
 	versions             kubermatic.Versions
 	orgGrafanaController *orgGrafanaController
 }
@@ -68,29 +63,26 @@ func newOrgGrafanaReconciler(
 	orgGrafanaController *orgGrafanaController,
 ) error {
 	client := mgr.GetClient()
+	subname := "grafana-org"
 
 	reconciler := &orgGrafanaReconciler{
 		Client: client,
 
-		log:                  log,
+		log:                  log.Named(subname),
 		workerName:           workerName,
-		recorder:             mgr.GetEventRecorderFor(ControllerName),
+		recorder:             mgr.GetEventRecorder(controllerName(subname)),
 		versions:             versions,
 		orgGrafanaController: orgGrafanaController,
 	}
 
-	ctrlOptions := controller.Options{
-		Reconciler:              reconciler,
-		MaxConcurrentReconciles: numWorkers,
-	}
-	c, err := controller.New(ControllerName, mgr, ctrlOptions)
-	if err != nil {
-		return err
-	}
+	_, err := builder.ControllerManagedBy(mgr).
+		Named(controllerName(subname)).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: numWorkers,
+		}).
+		For(&kubermaticv1.Project{}).
+		Build(reconciler)
 
-	if err := c.Watch(&source.Kind{Type: &kubermaticv1.Project{}}, &handler.EnqueueRequestForObject{}); err != nil {
-		return fmt.Errorf("failed to watch Projects: %w", err)
-	}
 	return err
 }
 
@@ -103,30 +95,31 @@ func (r *orgGrafanaReconciler) Reconcile(ctx context.Context, request reconcile.
 		return reconcile.Result{}, ctrlruntimeclient.IgnoreNotFound(err)
 	}
 
+	grafanaClient, err := r.orgGrafanaController.clientProvider(ctx)
+	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to create Grafana client: %w", err)
+	}
+
 	if !project.DeletionTimestamp.IsZero() {
-		if err := r.orgGrafanaController.handleDeletion(ctx, project); err != nil {
+		if err := r.orgGrafanaController.handleDeletion(ctx, project, grafanaClient); err != nil {
 			return reconcile.Result{}, fmt.Errorf("handling deletion: %w", err)
 		}
 		return reconcile.Result{}, nil
 	}
 
-	if !kubernetes.HasFinalizer(project, mlaFinalizer) {
-		kubernetes.AddFinalizer(project, mlaFinalizer)
-		if err := r.Update(ctx, project); err != nil {
-			return reconcile.Result{}, fmt.Errorf("updating finalizers: %w", err)
-		}
+	if grafanaClient == nil {
+		return reconcile.Result{}, nil
 	}
 
-	org := grafanasdk.Org{
-		Name: getOrgNameForProject(project),
+	if err := kubernetes.TryAddFinalizer(ctx, r, project, mlaFinalizer); err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to add finalizer: %w", err)
 	}
-	orgID, err := r.orgGrafanaController.ensureOrganization(ctx, log, project, org, grafanaOrgAnnotationKey)
-	if err != nil {
+
+	// dashboards for a new org are added by the grafana-dashboard controller,
+	// which watches the org annotation; a second writer here could re-add a
+	// dashboard after its ConfigMap was deleted
+	if _, err := r.orgGrafanaController.ensureOrganization(ctx, log, grafanaClient, project); err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to ensure Grafana Organization: %w", err)
-	}
-
-	if err := r.orgGrafanaController.ensureDashboards(ctx, log, orgID); err != nil {
-		return reconcile.Result{}, fmt.Errorf("failed to ensure Grafana Dashboards: %w", err)
 	}
 
 	return reconcile.Result{}, nil
@@ -134,8 +127,7 @@ func (r *orgGrafanaReconciler) Reconcile(ctx context.Context, request reconcile.
 
 type orgGrafanaController struct {
 	ctrlruntimeclient.Client
-	grafanaClient *grafanasdk.Client
-	mlaNamespace  string
+	clientProvider grafanaClientProvider
 
 	log *zap.SugaredLogger
 }
@@ -143,175 +135,195 @@ type orgGrafanaController struct {
 func newOrgGrafanaController(
 	client ctrlruntimeclient.Client,
 	log *zap.SugaredLogger,
-	mlaNamespace string,
-	grafanaClient *grafanasdk.Client,
+	clientProvider grafanaClientProvider,
 ) *orgGrafanaController {
 	return &orgGrafanaController{
-		Client:        client,
-		grafanaClient: grafanaClient,
-		mlaNamespace:  mlaNamespace,
+		Client:         client,
+		clientProvider: clientProvider,
 
 		log: log,
 	}
 }
 
-func (r *orgGrafanaController) cleanUp(ctx context.Context) error {
+func (r *orgGrafanaController) CleanUp(ctx context.Context) error {
 	projectList := &kubermaticv1.ProjectList{}
 	if err := r.List(ctx, projectList); err != nil {
 		return err
 	}
+	grafanaClient, err := r.clientProvider(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to create Grafana client: %w", err)
+	}
 	for _, project := range projectList.Items {
-		if err := r.handleDeletion(ctx, &project); err != nil {
-			return err
+		if err := r.handleDeletion(ctx, &project, grafanaClient); err != nil {
+			return fmt.Errorf("failed to handle Grafana org cleanup for Project %s: %w", project.Name, err)
 		}
 	}
 	return nil
 }
 
-func (r *orgGrafanaController) handleDeletion(ctx context.Context, project *kubermaticv1.Project) error {
+func (r *orgGrafanaController) handleDeletion(ctx context.Context, project *kubermaticv1.Project, grafanaClient *grafanasdk.Client) error {
+	oldProject := project.DeepCopy()
 	update := false
-	orgID, ok := project.GetAnnotations()[grafanaOrgAnnotationKey]
+
+	orgID, ok := getOrgIDForProject(project)
 	if ok {
 		update = true
-		delete(project.Annotations, grafanaOrgAnnotationKey)
-		id, err := strconv.ParseUint(orgID, 10, 32)
-		if err != nil {
-			return err
-		}
-		_, err = r.grafanaClient.DeleteOrg(ctx, uint(id))
-		if err != nil {
-			return err
+		delete(project.Annotations, GrafanaOrgAnnotationKey)
+
+		if grafanaClient != nil {
+			if _, err := grafanaClient.DeleteOrg(ctx, orgID); err != nil && !errors.As(err, &grafanasdk.ErrNotFound{}) {
+				return err
+			}
+
+			// verify the org is really gone before dropping the annotation and
+			// finalizer; otherwise the cleanup would never be retried
+			if _, err := grafanaClient.GetOrgById(ctx, orgID); !errors.As(err, &grafanasdk.ErrNotFound{}) {
+				if err == nil {
+					return fmt.Errorf("grafana org %d still exists after deletion", orgID)
+				}
+				return fmt.Errorf("failed to verify deletion of grafana org %d: %w", orgID, err)
+			}
 		}
 	}
+
 	if kubernetes.HasFinalizer(project, mlaFinalizer) {
 		update = true
 		kubernetes.RemoveFinalizer(project, mlaFinalizer)
 	}
+
 	if update {
-		if err := r.Update(ctx, project); err != nil {
-			return fmt.Errorf("updating Project: %w", err)
+		if err := r.Patch(ctx, project, ctrlruntimeclient.MergeFrom(oldProject)); err != nil {
+			return fmt.Errorf("failed to update Project: %w", err)
 		}
 	}
+
 	return nil
 }
 
-func (r *orgGrafanaController) createGrafanaOrg(ctx context.Context, expected grafanasdk.Org) (grafanasdk.Org, error) {
-	status, err := r.grafanaClient.CreateOrg(ctx, expected)
-	if err != nil {
-		return expected, fmt.Errorf("unable to add organization: %w (status: %s, message: %s)",
-			err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
-	}
-	if status.OrgID == nil {
-		// possibly organization already exists
-		org, err := r.grafanaClient.GetOrgByOrgName(ctx, expected.Name)
-		if err != nil {
-			return org, fmt.Errorf("unable to get organization by name %+v %w", expected, err)
-		}
-		return org, nil
-	}
-	expected.ID = *status.OrgID
+func (r *orgGrafanaController) ensureOrganization(ctx context.Context, log *zap.SugaredLogger, grafanaClient *grafanasdk.Client, project *kubermaticv1.Project) (uint, error) {
+	desiredOrgName := getOrgNameForProject(project)
 
+	adoptOrCreateOrg := func() (uint, error) {
+		org, err := r.createGrafanaOrg(ctx, grafanaClient, desiredOrgName)
+		if err != nil {
+			return 0, fmt.Errorf("unable to create Grafana org: %w", err)
+		}
+
+		if err := r.setOrgAnnotation(ctx, project, org.ID); err != nil {
+			// Leave the org in Grafana and during the next reconciliation createGrafanaOrg() will
+			// adopt it and then we can try again to set the annotation.
+			return 0, fmt.Errorf("failed to update Project's org annotation: %w", err)
+		}
+
+		return org.ID, nil
+	}
+
+	// If the project has no org attached yet, try to create a new one;
+	// org names in Grafana are *unique* and createGrafanaOrg() will try
+	// to adopt an existing org if possible.
+	orgID, ok := getOrgIDForProject(project)
+	if !ok {
+		return adoptOrCreateOrg()
+	}
+
+	// We have an org ID, which might be stale. Fetch the associated org.
+	org, err := grafanaClient.GetOrgById(ctx, orgID)
+	if err != nil {
+		return adoptOrCreateOrg()
+	}
+
+	// Now we know that we point to an org and that org exists; however
+	// in case of catastrophic storage failure, it's possible that the Grafana
+	// PVC was removed and all annotations suddenly point to non-existing orgs.
+	// Once this controller begins to reconcile and fix the first (random)
+	// project, it will most likely create a new org with an ID that *another*
+	// project was already using previously. Now 2 projects would point to the
+	// same org.
+	// To prevent this, all we can do is rely on the org name, which will always
+	// be suffixed with the unchanging (!) project name (not the human readable
+	// name, which can easily change at any time).
+	if !orgNameMatchesProject(project, org.Name) {
+		return adoptOrCreateOrg()
+	}
+
+	// Lastly, check if the org name is still using the correct human readable
+	// project name; if not, update the organization.
+	if org.Name != desiredOrgName {
+		org.Name = desiredOrgName
+
+		if _, err := grafanaClient.UpdateOrg(ctx, org, orgID); err != nil {
+			return 0, fmt.Errorf("unable to update organization: %w", err)
+		}
+	}
+
+	// All good!
+	return orgID, nil
+}
+
+func (r *orgGrafanaController) createGrafanaOrg(ctx context.Context, grafanaClient *grafanasdk.Client, orgName string) (*grafanasdk.Org, error) {
+	org := grafanasdk.Org{
+		Name: orgName,
+	}
+
+	// Note that Grafana org names are unique, but a DuplicateName error is *not* returned as an error here.
+	status, err := grafanaClient.CreateOrg(ctx, org)
+	if err != nil {
+		return nil, fmt.Errorf("unable to add organization: %w", err)
+	}
+
+	// possibly organization already exists
+	if status.OrgID == nil {
+		org, err := grafanaClient.GetOrgByOrgName(ctx, orgName)
+		if err != nil {
+			return nil, fmt.Errorf("unable to get organization by name: %w", err)
+		}
+
+		return &org, nil
+	}
+
+	org.ID = *status.OrgID
+
+	// initially assign users; updating these relations is done by the user-grafana-controller.
 	userList := &kubermaticv1.UserList{}
 	if err := r.List(ctx, userList); err != nil {
-		return expected, err
+		return nil, fmt.Errorf("failed to list KKP users: %w", err)
 	}
+
 	for _, user := range userList.Items {
 		if !user.Spec.IsAdmin {
 			continue
 		}
-		grafanaUser, err := r.grafanaClient.LookupUser(ctx, user.Spec.Email)
+
+		grafanaUser, err := grafanaClient.LookupUser(ctx, user.Spec.Email)
 		if err != nil {
-			return expected, err
-		}
-		if err := addUserToOrg(ctx, r.grafanaClient, expected, &grafanaUser, models.ROLE_EDITOR); err != nil {
-			return expected, err
+			return nil, fmt.Errorf("failed to lookup Grafana user %q: %w", user.Spec.Email, err)
 		}
 
+		if err := addUserToOrg(ctx, grafanaClient, org, &grafanaUser, grafanasdk.ROLE_EDITOR); err != nil {
+			return nil, err
+		}
 	}
 
-	return expected, nil
+	return &org, nil
 }
 
-func (r *orgGrafanaController) ensureDashboards(ctx context.Context, log *zap.SugaredLogger, orgID uint) error {
-	configMapList := &corev1.ConfigMapList{}
-	if err := r.List(ctx, configMapList, ctrlruntimeclient.InNamespace(r.mlaNamespace)); err != nil {
-		return fmt.Errorf("Failed to list configmaps: %w", err)
-	}
-	for _, configMap := range configMapList.Items {
-		if !strings.HasPrefix(configMap.GetName(), grafanaDashboardsConfigmapNamePrefix) {
-			continue
-		}
-		if err := addDashboards(ctx, log, r.grafanaClient.WithOrgIDHeader(orgID), &configMap); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (r *orgGrafanaController) ensureOrganization(ctx context.Context, log *zap.SugaredLogger, project *kubermaticv1.Project, expected grafanasdk.Org, annotationKey string) (uint, error) {
-	orgID, ok := project.GetAnnotations()[annotationKey]
-	if !ok {
-		org, err := r.createGrafanaOrg(ctx, expected)
-		if err != nil {
-			return 0, fmt.Errorf("unable to create grafana org: %w", err)
-		}
-		if err := r.setAnnotation(ctx, project, annotationKey, strconv.FormatUint(uint64(org.ID), 10)); err != nil {
-			// revert org creation, if deletion failed, we can't do much about it
-			// if we failed at this moment and the project would be renamed quickly, that organization will be orphaned and we will never remove it.
-			if status, err := r.grafanaClient.DeleteOrg(ctx, org.ID); err != nil {
-				log.Debugf("unable to delete organization: %w (status: %s, message: %s)",
-					err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
-			}
-			return 0, err
-		}
-		return org.ID, nil
-	}
-	id, err := strconv.ParseUint(orgID, 10, 32)
-	if err != nil {
-		return 0, err
-	}
-
-	org, err := r.grafanaClient.GetOrgById(ctx, uint(id))
-	if err != nil {
-		// possibly not found
-		org, err := r.createGrafanaOrg(ctx, expected)
-		if err != nil {
-			return 0, fmt.Errorf("unable to create grafana org: %w", err)
-		}
-		if err := r.setAnnotation(ctx, project, annotationKey, strconv.FormatUint(uint64(org.ID), 10)); err != nil {
-			// revert org creation, if deletion failed, we can't do much about it
-			if status, err := r.grafanaClient.DeleteOrg(ctx, org.ID); err != nil {
-				log.Debugf("unable to delete organization: %w (status: %s, message: %s)",
-					err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
-			}
-			return 0, err
-		}
-		return org.ID, nil
-	}
-	expected.ID = uint(id)
-	if !reflect.DeepEqual(org, expected) {
-		if status, err := r.grafanaClient.UpdateOrg(ctx, expected, uint(id)); err != nil {
-			return 0, fmt.Errorf("unable to update organization: %w (status: %s, message: %s)",
-				err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
-		}
-	}
-	return org.ID, nil
-
-}
-
-func (r *orgGrafanaController) setAnnotation(ctx context.Context, project *kubermaticv1.Project, key, value string) error {
+func (r *orgGrafanaController) setOrgAnnotation(ctx context.Context, project *kubermaticv1.Project, orgID uint) error {
 	annotations := project.GetAnnotations()
 	if annotations == nil {
 		annotations = map[string]string{}
 	}
-	annotations[key] = value
+
+	annotations[GrafanaOrgAnnotationKey] = fmt.Sprintf("%d", orgID)
 	project.SetAnnotations(annotations)
-	if err := r.Update(ctx, project); err != nil {
-		return fmt.Errorf("updating Project: %w", err)
-	}
-	return nil
+
+	return r.Update(ctx, project)
 }
 
 func getOrgNameForProject(project *kubermaticv1.Project) string {
 	return fmt.Sprintf("%s-%s", project.Spec.Name, project.Name)
+}
+
+func orgNameMatchesProject(project *kubermaticv1.Project, orgName string) bool {
+	return strings.HasSuffix(orgName, fmt.Sprintf("-%s", project.Name))
 }

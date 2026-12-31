@@ -13,17 +13,20 @@ Create a changelog since last release, commit and create a new release tag
 
 Generate test coverage statistics for Go packages.
 
-Works around the fact that `go test -coverprofile` currently does not work  
-with multiple packages, see https://code.google.com/p/go/issues/detail?id=6909
-
-    Usage: cover.sh [--html]
+    Usage: coverage.sh [--html]
 
     --html      Additionally create HTML report and open it in browser
 
-## gen-api-client.sh
+## fmt-grafana-dashboard.sh
 
-Generates the KKP API Swagger spec and client. The generated client is then
-used in the api-e2e tests and published into https://github.com/kubermatic/go-kubermatic
+TBD
+
+## generate-helmchart-sbom.sh
+
+Generates an SBOM covering this repository's Helm chart dependencies (charts/*/Chart.lock),
+for supply-chain-security visibility.
+
+Usage: hack/generate-helmchart-sbom.sh <release-name> <output-dir>
 
 ## lib.sh
 
@@ -35,29 +38,31 @@ This README.md generator
 
 That generates README.md with all scripts from this directory described.
 
-## publish-s3-exporter.sh
+## release-images.sh
 
-Releases a new quay.io/kubermatic/s3-exporter Docker image; must be
-run manually whenever the s3-exporter is updated.
-
-## release-docker-images.sh
-
-Builds and pushes all KKP Docker images:
+Builds and pushes all KKP container images:
 
 * quay.io/kubermatic/kubermatic[-ee]
 * quay.io/kubermatic/addons
-* quay.io/kubermatic/openshift-addons
 * quay.io/kubermatic/nodeport-proxy
 * quay.io/kubermatic/kubeletdnat-controller
 * quay.io/kubermatic/user-ssh-keys-agent
 * quay.io/kubermatic/etcd-launcher
+* quay.io/kubermatic/network-interface-manager
 
 The images are tagged with all arguments given to the script, i.e
-`./release-docker-images.sh foo bar` will tag `kubermatic:foo` and
+`./release-images.sh foo bar` will tag `kubermatic:foo` and
 `kubermatic:bar`.
 
 Before running this script, all binaries in `cmd/` must have been
 built already by running `make build`.
+
+## release-utility-images.sh
+
+This script builds all the utility container images required by or provided
+in KKP, like the http-prober, S3 exporter, util etc.
+These utilities are not versioned together with KKP and so this script will
+only build and push images if they are not yet present in the target registry.
 
 ## retag-images.sh
 
@@ -68,10 +73,6 @@ registry.
 
 The purpose of this is to mirror all images used in a KKP setup
 to prewarm a local Docker registry, for example in offline setups.
-
-## run-api.sh
-
-TBD
 
 ## run-conformance-tests.sh
 
@@ -99,7 +100,17 @@ In this mode, you need to have the kube-test binaries and all other
 dependencies installed locally on your machine, but it makes testing
 against a local KKP setup much easier.
 
-## run-dashboard-and-api.sh
+## run-expose-strategy-e2e-test-in-kind.sh
+
+This script sets up a local KKP installation in kind, deploys a
+couple of test Presets and Users and then runs the e2e tests for the
+nodeport-proxy.
+
+## run-integration-tests.sh
+
+TBD
+
+## run-kubermatic-webhook.sh
 
 TBD
 
@@ -125,9 +136,20 @@ TBD
 
 TBD
 
+## run-tests.sh
+
+TBD
+
 ## run-user-cluster-controller-manager.sh
 
 TBD
+
+## test-chart-rendering.sh
+
+Used for "golden master" testing.
+Symlink this script to a directory called "test" in the root directory of a chart.
+Prepared test fixtures should end with .yaml, results will end with .yaml.out.
+Script exits with 1 if the output of rendering is different than what is stored the .yaml.out file
 
 ## update-cert-manager-crds.sh
 
@@ -145,40 +167,35 @@ TBD
 
 TBD
 
+## update-gatekeeper-crds.sh
+
+TBD
+
+## update-gateway-api-crds.sh
+
+TBD
+
 ## update-grafana-dashboards.sh
 
 TBD
 
 ## update-kubermatic-ca-bundle.sh
 
-Takes the newest CA bundle from Mozilla and updates it in the Kubermatic Operator chart.
+TBD
 
-## update-kubermatic-chart.sh
+## update-kyverno-crds.sh
 
 TBD
 
-## update-openshift-version-codegen.sh
+## update-policy-catalog.sh
 
-This script can be used to update the generated image names for Openshift.  
-The desired versions msut be configured first in  
-codegen/openshift_versions/main.go and a const for each version must be  
-added to pkg/controller/openshift/resources/const.go
-
-Also, executing this script requires access to the ocp quay repo.
+TBD
 
 ## update-prometheus-rules.sh
 
 TBD
 
-## update-swagger.sh
-
-TBD
-
 ## update-velero-crds.sh
-
-TBD
-
-## verify-api-client.sh
 
 TBD
 
@@ -202,13 +219,18 @@ TBD
 
 TBD
 
-## verify-kubermatic-chart.sh
+## verify-import-order.sh
 
 TBD
 
 ## verify-licenses.sh
 
 TBD
+
+## verify-links.sh
+
+This script runs the lychee link checker against all Markdown, HTML,
+Go and YAML files. This script is not part of the pre-verify Prowjob.
 
 ## verify-prometheus-rules.sh
 
@@ -218,7 +240,7 @@ TBD
 
 TBD
 
-## verify-swagger.sh
+## versions-gen.sh
 
 TBD
 

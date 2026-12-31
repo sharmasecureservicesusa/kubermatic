@@ -21,35 +21,35 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/kubermatic/machine-controller/pkg/apis/cluster/common"
-	"github.com/kubermatic/machine-controller/pkg/apis/cluster/v1alpha1"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	"k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1/helper"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
+	"k8c.io/machine-controller/sdk/apis/cluster/common"
+	clusterv1alpha1 "k8c.io/machine-controller/sdk/apis/cluster/v1alpha1"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 const defaultNamespace = "default"
 
 func TestReconcile(t *testing.T) {
+	conditionType := kubermaticv1.ClusterConditionCSIKubeletMigrationCompleted
 	testCases := []struct {
 		name                     string
 		clusterName              string
-		machines                 []*v1alpha1.Machine
+		machines                 []*clusterv1alpha1.Machine
 		userCluster              *kubermaticv1.Cluster
 		expectedClusterCondition *kubermaticv1.ClusterCondition
 	}{
 		{
 			name:        "Machines not migrate",
 			clusterName: "clusterNotToMigrate",
-			machines: []*v1alpha1.Machine{
+			machines: []*clusterv1alpha1.Machine{
 				{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "Machine",
@@ -63,14 +63,13 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 			expectedClusterCondition: &kubermaticv1.ClusterCondition{
-				Type:   kubermaticv1.ClusterConditionCSIKubeletMigrationCompleted,
 				Status: "False",
 			},
 		},
 		{
 			name:        "Some machines migrated",
 			clusterName: "clusterToMigrate",
-			machines: []*v1alpha1.Machine{
+			machines: []*clusterv1alpha1.Machine{
 				{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "migratedMachine",
@@ -93,14 +92,13 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 			expectedClusterCondition: &kubermaticv1.ClusterCondition{
-				Type:   kubermaticv1.ClusterConditionCSIKubeletMigrationCompleted,
 				Status: "False",
 			},
 		},
 		{
 			name:        "All machines migrated",
 			clusterName: "clusterToMigrate",
-			machines: []*v1alpha1.Machine{
+			machines: []*clusterv1alpha1.Machine{
 				{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "migratedMachine1",
@@ -126,25 +124,23 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 			expectedClusterCondition: &kubermaticv1.ClusterCondition{
-				Type:   kubermaticv1.ClusterConditionCSIKubeletMigrationCompleted,
 				Status: "True",
 			},
 		},
 	}
+
+	scheme := fake.NewScheme()
+	utilruntime.Must(clusterv1alpha1.AddToScheme(scheme))
 
 	for idx := range testCases {
 		tc := testCases[idx]
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			scheme := runtime.NewScheme()
-			_ = kubermaticv1.AddToScheme(scheme)
-			_ = v1alpha1.AddToScheme(scheme)
-
-			seedClientBuilder := fakectrlruntimeclient.NewClientBuilder().WithScheme(scheme)
+			seedClientBuilder := fake.NewClientBuilder().WithScheme(scheme)
 			seedClientBuilder.WithObjects(tc.userCluster)
 
-			userClientBuilder := fakectrlruntimeclient.NewClientBuilder().WithScheme(scheme)
+			userClientBuilder := fake.NewClientBuilder().WithScheme(scheme)
 			for _, m := range tc.machines {
 				userClientBuilder.WithObjects(m)
 			}
@@ -156,7 +152,7 @@ func TestReconcile(t *testing.T) {
 				log:          kubermaticlog.Logger,
 				seedClient:   seedClient,
 				userClient:   userClient,
-				seedRecorder: record.NewFakeRecorder(10),
+				seedRecorder: events.NewFakeRecorder(10),
 				versions:     kubermatic.Versions{},
 				clusterName:  tc.userCluster.Name,
 				clusterIsPaused: func(c context.Context) (bool, error) {
@@ -176,7 +172,7 @@ func TestReconcile(t *testing.T) {
 				t.Fatalf("failed to get cluster: %v", err)
 			}
 
-			if !helper.ClusterConditionHasStatus(cluster, tc.expectedClusterCondition.Type, tc.expectedClusterCondition.Status) {
+			if cluster.Status.Conditions[conditionType].Status != tc.expectedClusterCondition.Status {
 				t.Errorf("cluster doesn't have the expected status %v", tc.expectedClusterCondition.Status)
 			}
 		})

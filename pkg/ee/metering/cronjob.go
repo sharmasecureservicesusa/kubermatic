@@ -1,9 +1,9 @@
-// +build ee
+//go:build ee
 
 /*
                   Kubermatic Enterprise Read-Only License
                          Version 1.0 ("KERO-1.0”)
-                     Copyright © 2021 Loodse GmbH
+                     Copyright © 2021 Kubermatic GmbH
 
    1.	You may only view, read and display for studying purposes the source
       code of the software licensed under this license, and, to the extent
@@ -25,139 +25,74 @@
 package metering
 
 import (
-	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"fmt"
 
-	batchv1beta1 "k8s.io/api/batch/v1beta1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/controller/operator/common"
+	"k8c.io/kubermatic/v2/pkg/ee/metering/prometheus"
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
+	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
+
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/utils/pointer"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/utils/ptr"
 )
 
-// cronJobCreator returns the func to create/update the etcd defragger cronjob
-func cronJobCreator(seedName string) reconciling.NamedCronJobCreatorGetter {
-	return func() (string, reconciling.CronJobCreator) {
-		return meteringCronJobWeeklyName, func(job *batchv1beta1.CronJob) (*batchv1beta1.CronJob, error) {
+func cronJobName(reportName string) string {
+	return "metering-" + reportName
+}
 
-			job.Spec.Schedule = "0 6 * * 1"
-			job.Spec.JobTemplate.Spec.Parallelism = pointer.Int32Ptr(1)
-			job.Spec.JobTemplate.Spec.Template.Spec.ServiceAccountName = meteringToolName
+// CronJobReconciler returns the func to create/update the metering report cronjob.
+func CronJobReconciler(reportName string, mrc kubermaticv1.MeteringReportConfiguration, caBundleName string, getRegistry registry.ImageRewriter, seed *kubermaticv1.Seed) reconciling.NamedCronJobReconcilerFactory {
+	return func() (string, reconciling.CronJobReconciler) {
+		return cronJobName(reportName), func(job *batchv1.CronJob) (*batchv1.CronJob, error) {
+			var args []string
+			args = append(args, fmt.Sprintf("--ca-bundle=%s", "/opt/ca-bundle/ca-bundle.pem"))
+			args = append(args, fmt.Sprintf("--prometheus-api=http://%s.%s.svc", prometheus.Name, seed.Namespace))
+			args = append(args, fmt.Sprintf("--output-dir=%s", reportName))
+			args = append(args, fmt.Sprintf("--output-prefix=%s", seed.Name))
+
+			if mrc.Format != "" {
+				args = append(args, fmt.Sprintf("--output-format=%s", mrc.Format))
+			}
+
+			if mrc.Monthly {
+				args = append(args, "--last-month")
+			} else {
+				args = append(args, fmt.Sprintf("--last-number-of-days=%d", mrc.Interval))
+			}
+
+			// needs to be last
+			args = append(args, mrc.Types...)
+
+			kubernetes.EnsureLabels(job, map[string]string{
+				common.NameLabel:      reportName,
+				common.ComponentLabel: meteringName,
+			})
+
+			job.Spec.Schedule = mrc.Schedule
+			job.Spec.JobTemplate.Spec.Parallelism = ptr.To[int32](1)
+			job.Spec.JobTemplate.Spec.Template.Spec.ServiceAccountName = ""
+			job.Spec.JobTemplate.Spec.Template.Spec.DeprecatedServiceAccount = ""
 			job.Spec.JobTemplate.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyOnFailure
 			job.Spec.JobTemplate.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: resources.ImagePullSecretName}}
-
-			job.Spec.JobTemplate.Spec.Template.Spec.InitContainers = []corev1.Container{
-				{
-					Name:  "s3fetch",
-					Image: "docker.io/minio/mc:RELEASE.2021-07-27T06-46-19Z",
-					Command: []string{
-						"/bin/sh",
-					},
-					Args: []string{
-						"-c",
-						`mc config host add s3 $S3_ENDPOINT $ACCESS_KEY_ID $SECRET_ACCESS_KEY
-mc mirror --newer-than "65d0h0m" s3/$S3_BUCKET /metering-data || true`,
-					},
-					VolumeMounts: []corev1.VolumeMount{
-						{
-							Name:      "workdir",
-							MountPath: "/" + meteringDataName,
-							ReadOnly:  false,
-						},
-					},
-					Env: []corev1.EnvVar{
-						{
-							Name: "S3_ENDPOINT",
-							ValueFrom: &corev1.EnvVarSource{
-								SecretKeyRef: &corev1.SecretKeySelector{
-									LocalObjectReference: corev1.LocalObjectReference{
-										Name: SecretName,
-									},
-									Key: Endpoint,
-								},
-							},
-						},
-						{
-							Name: "S3_BUCKET",
-							ValueFrom: &corev1.EnvVarSource{
-								SecretKeyRef: &corev1.SecretKeySelector{
-									LocalObjectReference: corev1.LocalObjectReference{
-										Name: SecretName,
-									},
-									Key: Bucket,
-								},
-							},
-						},
-						{
-							Name: "ACCESS_KEY_ID",
-							ValueFrom: &corev1.EnvVarSource{
-								SecretKeyRef: &corev1.SecretKeySelector{
-									LocalObjectReference: corev1.LocalObjectReference{
-										Name: SecretName,
-									},
-									Key: AccessKey,
-								},
-							},
-						},
-						{
-							Name: "SECRET_ACCESS_KEY",
-							ValueFrom: &corev1.EnvVarSource{
-								SecretKeyRef: &corev1.SecretKeySelector{
-									LocalObjectReference: corev1.LocalObjectReference{
-										Name: SecretName,
-									},
-									Key: SecretKey,
-								},
-							},
-						},
-					},
+			job.Spec.JobTemplate.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
+				RunAsNonRoot: ptr.To(true),
+				RunAsUser:    ptr.To[int64](65532),
+				SeccompProfile: &corev1.SeccompProfile{
+					Type: corev1.SeccompProfileTypeRuntimeDefault,
 				},
 			}
 
 			job.Spec.JobTemplate.Spec.Template.Spec.Containers = []corev1.Container{
 				{
-					Name:            "kubermatic-metering-report",
-					Image:           "quay.io/kubermatic/metering:v0.5",
-					ImagePullPolicy: corev1.PullAlways,
-					Command: []string{
-						"/bin/sh",
-					},
-					Args: []string{
-						"-c",
-						`/usr/local/bin/kubermatic-metering-report -workdir=/metering-data \
-                                                          -reportdir=/report \
-                                                          -last-week \
-                                                          -seed=` + seedName + ` \
-                                                          -scrape-interval=300
-                        touch /report/finished`,
-					},
-					VolumeMounts: []corev1.VolumeMount{
-						{
-							Name:      "workdir",
-							MountPath: "/" + meteringDataName,
-							ReadOnly:  true,
-						},
-						{
-							Name:      "report-output",
-							MountPath: "/report",
-							ReadOnly:  false,
-						},
-					},
-				},
-				{
-					Name:  "s3upload",
-					Image: "docker.io/minio/mc:RELEASE.2021-07-27T06-46-19Z",
-					Command: []string{
-						"/bin/sh",
-					},
-					Args: []string{
-						"-c",
-						`while [ ! -f /report/finished ]
-do
-  sleep 10
-done
-rm /report/finished
-mc config host add s3 $S3_ENDPOINT $ACCESS_KEY_ID $SECRET_ACCESS_KEY
-mc mirror /report s3/$S3_BUCKET`,
-					},
+					Name:            reportName,
+					Image:           getMeteringImage(getRegistry),
+					ImagePullPolicy: corev1.PullIfNotPresent,
+					Args:            args,
 					Env: []corev1.EnvVar{
 						{
 							Name: "S3_ENDPOINT",
@@ -206,31 +141,29 @@ mc mirror /report s3/$S3_BUCKET`,
 					},
 					VolumeMounts: []corev1.VolumeMount{
 						{
-							Name:      "report-output",
-							MountPath: "/report",
-							ReadOnly:  false,
+							Name:      "ca-bundle",
+							MountPath: "/opt/ca-bundle/",
+							ReadOnly:  true,
 						},
 					},
-				},
-			}
-			job.Spec.JobTemplate.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyOnFailure
-			job.Spec.JobTemplate.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{
-				{
-					Name: resources.ImagePullSecretName,
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("100m"),
+							corev1.ResourceMemory: resource.MustParse("64Mi"),
+						},
+					},
 				},
 			}
 
 			job.Spec.JobTemplate.Spec.Template.Spec.Volumes = []corev1.Volume{
 				{
-					Name: "workdir",
+					Name: "ca-bundle",
 					VolumeSource: corev1.VolumeSource{
-						EmptyDir: &corev1.EmptyDirVolumeSource{},
-					},
-				},
-				{
-					Name: "report-output",
-					VolumeSource: corev1.VolumeSource{
-						EmptyDir: &corev1.EmptyDirVolumeSource{},
+						ConfigMap: &corev1.ConfigMapVolumeSource{
+							LocalObjectReference: corev1.LocalObjectReference{
+								Name: caBundleName,
+							},
+						},
 					},
 				},
 			}

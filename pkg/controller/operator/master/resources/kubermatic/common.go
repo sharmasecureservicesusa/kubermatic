@@ -19,10 +19,11 @@ package kubermatic
 import (
 	"fmt"
 
-	certmanagerv1 "github.com/jetstack/cert-manager/pkg/apis/certmanager/v1"
+	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/defaulting"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -31,21 +32,22 @@ import (
 
 const (
 	serviceAccountName    = "kubermatic-master"
+	apiServiceAccountName = "kubermatic-api"
 	uiConfigConfigMapName = "ui-config"
-	ingressName           = "kubermatic"
-	apiDeploymentName     = "kubermatic-api"
-	uiDeploymentName      = "kubermatic-dashboard"
+	ingressName           = defaulting.DefaultIngressName
+	APIDeploymentName     = "kubermatic-api"
+	UIDeploymentName      = "kubermatic-dashboard"
 	apiServiceName        = "kubermatic-api"
 	uiServiceName         = "kubermatic-dashboard"
 	certificateSecretName = "kubermatic-tls"
 )
 
-func ClusterRoleBindingName(cfg *operatorv1alpha1.KubermaticConfiguration) string {
+func ClusterRoleBindingName(cfg *kubermaticv1.KubermaticConfiguration) string {
 	return fmt.Sprintf("%s:%s-master:cluster-admin", cfg.Namespace, cfg.Name)
 }
 
-func UIConfigConfigMapCreator(cfg *operatorv1alpha1.KubermaticConfiguration) reconciling.NamedConfigMapCreatorGetter {
-	return func() (string, reconciling.ConfigMapCreator) {
+func UIConfigConfigMapReconciler(cfg *kubermaticv1.KubermaticConfiguration) reconciling.NamedConfigMapReconcilerFactory {
+	return func() (string, reconciling.ConfigMapReconciler) {
 		return uiConfigConfigMapName, func(c *corev1.ConfigMap) (*corev1.ConfigMap, error) {
 			if c.Data == nil {
 				c.Data = make(map[string]string)
@@ -58,18 +60,18 @@ func UIConfigConfigMapCreator(cfg *operatorv1alpha1.KubermaticConfiguration) rec
 	}
 }
 
-func ServiceAccountCreator(cfg *operatorv1alpha1.KubermaticConfiguration) reconciling.NamedServiceAccountCreatorGetter {
-	return func() (string, reconciling.ServiceAccountCreator) {
+func ServiceAccountReconciler(cfg *kubermaticv1.KubermaticConfiguration) reconciling.NamedServiceAccountReconcilerFactory {
+	return func() (string, reconciling.ServiceAccountReconciler) {
 		return serviceAccountName, func(sa *corev1.ServiceAccount) (*corev1.ServiceAccount, error) {
 			return sa, nil
 		}
 	}
 }
 
-func ClusterRoleBindingCreator(cfg *operatorv1alpha1.KubermaticConfiguration) reconciling.NamedClusterRoleBindingCreatorGetter {
+func ClusterRoleBindingReconciler(cfg *kubermaticv1.KubermaticConfiguration) reconciling.NamedClusterRoleBindingReconcilerFactory {
 	name := ClusterRoleBindingName(cfg)
 
-	return func() (string, reconciling.ClusterRoleBindingCreator) {
+	return func() (string, reconciling.ClusterRoleBindingReconciler) {
 		return name, func(crb *rbacv1.ClusterRoleBinding) (*rbacv1.ClusterRoleBinding, error) {
 			crb.RoleRef = rbacv1.RoleRef{
 				APIGroup: rbacv1.GroupName,
@@ -90,16 +92,22 @@ func ClusterRoleBindingCreator(cfg *operatorv1alpha1.KubermaticConfiguration) re
 	}
 }
 
-func IngressCreator(cfg *operatorv1alpha1.KubermaticConfiguration) reconciling.NamedIngressCreatorGetter {
-	return func() (string, reconciling.IngressCreator) {
+func IngressReconciler(cfg *kubermaticv1.KubermaticConfiguration) reconciling.NamedIngressReconcilerFactory {
+	return func() (string, reconciling.IngressReconciler) {
 		return ingressName, func(i *networkingv1.Ingress) (*networkingv1.Ingress, error) {
+			i.Spec.IngressClassName = &cfg.Spec.Ingress.ClassName
+
 			if i.Annotations == nil {
 				i.Annotations = make(map[string]string)
 			}
-			i.Annotations["kubernetes.io/ingress.class"] = cfg.Spec.Ingress.ClassName
+
+			// NGINX ingress annotations to avoid timeout of websocket connections after 1 minute.
+			// Needed for Web Terminal feature, for example.
+			i.Annotations["nginx.ingress.kubernetes.io/proxy-read-timeout"] = "3600" // 1 hour
+			i.Annotations["nginx.ingress.kubernetes.io/proxy-send-timeout"] = "3600" // 1 hour
 
 			// If a Certificate is being issued, configure cert-manager by
-			// setting up the required annoations.
+			// setting up the required annotations.
 			issuer := cfg.Spec.Ingress.CertificateIssuer
 
 			if issuer.Name != "" {
@@ -121,15 +129,6 @@ func IngressCreator(cfg *operatorv1alpha1.KubermaticConfiguration) reconciling.N
 						SecretName: certificateSecretName,
 					},
 				}
-			}
-
-			i.Spec.DefaultBackend = &networkingv1.IngressBackend{
-				Service: &networkingv1.IngressServiceBackend{
-					Name: uiServiceName,
-					Port: networkingv1.ServiceBackendPort{
-						Number: 80,
-					},
-				},
 			}
 
 			pathType := networkingv1.PathTypePrefix
@@ -155,7 +154,14 @@ func IngressCreator(cfg *operatorv1alpha1.KubermaticConfiguration) reconciling.N
 								{
 									Path:     "/",
 									PathType: &pathType,
-									Backend:  *i.Spec.DefaultBackend,
+									Backend: networkingv1.IngressBackend{
+										Service: &networkingv1.IngressServiceBackend{
+											Name: uiServiceName,
+											Port: networkingv1.ServiceBackendPort{
+												Number: 80,
+											},
+										},
+									},
 								},
 							},
 						},

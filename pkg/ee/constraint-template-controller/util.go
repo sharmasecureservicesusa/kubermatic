@@ -1,9 +1,9 @@
-// +build ee
+//go:build ee
 
 /*
                   Kubermatic Enterprise Read-Only License
                          Version 1.0 ("KERO-1.0”)
-                     Copyright © 2021 Loodse GmbH
+                     Copyright © 2021 Kubermatic GmbH
 
    1.	You may only view, read and display for studying purposes the source
       code of the software licensed under this license, and, to the extent
@@ -28,22 +28,22 @@ import (
 	"context"
 	"fmt"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	"k8c.io/kubermatic/v2/pkg/provider"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	kubermaticv1helper "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1/helper"
 
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// GetClustersForConstraintTemplate gets clusters for the CT by using the CT selector to filter out unselected clusters
+// GetClustersForConstraintTemplate gets clusters for the CT by using the CT selector to filter out unselected clusters.
 func GetClustersForConstraintTemplate(ctx context.Context, client ctrlruntimeclient.Client,
-	ct *kubermaticv1.ConstraintTemplate, workerNamesLabelSelector labels.Selector) (*kubermaticv1.ClusterList, error) {
-
-	ctLabelSelector, err := v1.LabelSelectorAsSelector(&ct.Spec.Selector.LabelSelector)
+	ct *kubermaticv1.ConstraintTemplate, workerNamesLabelSelector labels.Selector,
+) (*kubermaticv1.ClusterList, error) {
+	ctLabelSelector, err := metav1.LabelSelectorAsSelector(&ct.Spec.Selector.LabelSelector)
 	if err != nil {
-		return nil, fmt.Errorf("error converting Constraint Template label selector (%v) to a kubernetes selector: %v", ct.Spec.Selector.LabelSelector, err)
+		return nil, fmt.Errorf("error converting Constraint Template label selector (%v) to a kubernetes selector: %w", ct.Spec.Selector.LabelSelector, err)
 	}
 
 	var selector labels.Selector
@@ -65,10 +65,10 @@ func filterProvider(ct *kubermaticv1.ConstraintTemplate, ctList []kubermaticv1.C
 	}
 	var filteredList []kubermaticv1.Cluster
 
-	providersSet := sets.NewString(ct.Spec.Selector.Providers...)
+	providersSet := sets.New[string](ct.Spec.Selector.Providers...)
 
 	for _, cluster := range ctList {
-		name, err := provider.ClusterCloudProviderName(cluster.Spec.Cloud)
+		name, err := kubermaticv1helper.ClusterCloudProviderName(cluster.Spec.Cloud)
 		if err == nil && providersSet.Has(name) {
 			filteredList = append(filteredList, cluster)
 		}

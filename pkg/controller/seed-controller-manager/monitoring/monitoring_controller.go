@@ -23,74 +23,66 @@ import (
 
 	"go.uber.org/zap"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	k8cuserclusterclient "k8c.io/kubermatic/v2/pkg/cluster/client"
 	controllerutil "k8c.io/kubermatic/v2/pkg/controller/util"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	kubermaticv1helper "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1/helper"
+	predicateutil "k8c.io/kubermatic/v2/pkg/controller/util/predicate"
 	"k8c.io/kubermatic/v2/pkg/provider"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
-	kubeapierrors "k8s.io/apimachinery/pkg/api/errors"
-	autoscalingv1beta2 "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1beta2"
-	"k8s.io/client-go/tools/record"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	autoscalingv1 "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
 	// The monitoring controller waits for the cluster to become healthy,
-	// before adding the monitoring components to the clusters
+	// before adding the monitoring components to the clusters.
 	healthCheckPeriod = 5 * time.Second
 
-	ControllerName = "kubermatic_monitoring_controller"
+	ControllerName = "kkp-monitoring-controller"
 )
 
-// userClusterConnectionProvider offers functions to retrieve clients for the given user clusters
+// userClusterConnectionProvider offers functions to retrieve clients for the given user clusters.
 type userClusterConnectionProvider interface {
 	GetClient(context.Context, *kubermaticv1.Cluster, ...k8cuserclusterclient.ConfigOption) (ctrlruntimeclient.Client, error)
 }
 
-// Features describes the enabled features for the monitoring controller
+// Features describes the enabled features for the monitoring controller.
 type Features struct {
 	VPA bool
 }
 
-// Reconciler stores all components required for monitoring
+// Reconciler stores all components required for monitoring.
 type Reconciler struct {
 	ctrlruntimeclient.Client
 
 	userClusterConnProvider userClusterConnectionProvider
 	workerName              string
 	log                     *zap.SugaredLogger
-	recorder                record.EventRecorder
+	recorder                events.EventRecorder
 
-	seedGetter                                       provider.SeedGetter
-	overwriteRegistry                                string
-	nodePortRange                                    string
-	nodeAccessNetwork                                string
-	inClusterPrometheusRulesFile                     string
-	inClusterPrometheusDisableDefaultRules           bool
-	inClusterPrometheusDisableDefaultScrapingConfigs bool
-	inClusterPrometheusScrapingConfigsFile           string
-	dockerPullConfigJSON                             []byte
-	// Annotation prefix to discover user cluster resources
-	// example: kubermatic.io -> kubermatic.io/path,kubermatic.io/port
-	monitoringScrapeAnnotationPrefix string
-	concurrentClusterUpdates         int
+	seedGetter               provider.SeedGetter
+	configGetter             provider.KubermaticConfigurationGetter
+	overwriteRegistry        string
+	nodeAccessNetwork        string
+	dockerPullConfigJSON     []byte
+	concurrentClusterUpdates int
 
 	features Features
 	versions kubermatic.Versions
 }
 
 // Add creates a new Monitoring controller that is responsible for
-// operating the monitoring components for all managed user clusters
+// operating the monitoring components for all managed user clusters.
 func Add(
 	mgr manager.Manager,
 	log *zap.SugaredLogger,
@@ -99,14 +91,9 @@ func Add(
 
 	userClusterConnProvider userClusterConnectionProvider,
 	seedGetter provider.SeedGetter,
+	configGetter provider.KubermaticConfigurationGetter,
 	overwriteRegistry string,
-	nodePortRange string,
 	nodeAccessNetwork string,
-	monitoringScrapeAnnotationPrefix string,
-	inClusterPrometheusRulesFile string,
-	inClusterPrometheusDisableDefaultRules bool,
-	inClusterPrometheusDisableDefaultScrapingConfigs bool,
-	inClusterPrometheusScrapingConfigsFile string,
 	dockerPullConfigJSON []byte,
 	concurrentClusterUpdates int,
 
@@ -116,36 +103,31 @@ func Add(
 	log = log.Named(ControllerName)
 
 	reconciler := &Reconciler{
-		Client: mgr.GetClient(),
-
+		Client:                  mgr.GetClient(),
 		userClusterConnProvider: userClusterConnProvider,
 		workerName:              workerName,
 		log:                     log,
-		recorder:                mgr.GetEventRecorderFor(ControllerName),
+		recorder:                mgr.GetEventRecorder(ControllerName),
 
-		overwriteRegistry:                                overwriteRegistry,
-		nodePortRange:                                    nodePortRange,
-		nodeAccessNetwork:                                nodeAccessNetwork,
-		monitoringScrapeAnnotationPrefix:                 monitoringScrapeAnnotationPrefix,
-		inClusterPrometheusRulesFile:                     inClusterPrometheusRulesFile,
-		inClusterPrometheusDisableDefaultRules:           inClusterPrometheusDisableDefaultRules,
-		inClusterPrometheusDisableDefaultScrapingConfigs: inClusterPrometheusDisableDefaultScrapingConfigs,
-		inClusterPrometheusScrapingConfigsFile:           inClusterPrometheusScrapingConfigsFile,
-		dockerPullConfigJSON:                             dockerPullConfigJSON,
-		concurrentClusterUpdates:                         concurrentClusterUpdates,
-		seedGetter:                                       seedGetter,
+		overwriteRegistry:        overwriteRegistry,
+		nodeAccessNetwork:        nodeAccessNetwork,
+		dockerPullConfigJSON:     dockerPullConfigJSON,
+		concurrentClusterUpdates: concurrentClusterUpdates,
+		seedGetter:               seedGetter,
+		configGetter:             configGetter,
 
 		features: features,
 		versions: versions,
 	}
 
-	ctrlOptions := controller.Options{Reconciler: reconciler, MaxConcurrentReconciles: numWorkers}
-	c, err := controller.New(ControllerName, mgr, ctrlOptions)
-	if err != nil {
-		return err
-	}
+	bldr := builder.ControllerManagedBy(mgr).
+		Named(ControllerName).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: numWorkers,
+		}).
+		For(&kubermaticv1.Cluster{})
 
-	typesToWatch := []ctrlruntimeclient.Object{
+	for _, t := range []ctrlruntimeclient.Object{
 		&corev1.ServiceAccount{},
 		&rbacv1.Role{},
 		&rbacv1.RoleBinding{},
@@ -153,17 +135,15 @@ func Add(
 		&corev1.ConfigMap{},
 		&appsv1.Deployment{},
 		&appsv1.StatefulSet{},
-		&autoscalingv1beta2.VerticalPodAutoscaler{},
+		&autoscalingv1.VerticalPodAutoscaler{},
 		&corev1.Service{},
+	} {
+		bldr.Watches(t, controllerutil.EnqueueClusterForNamespacedObject(mgr.GetClient()), builder.WithPredicates(predicateutil.SkipCreateEvents()))
 	}
 
-	for _, t := range typesToWatch {
-		if err := c.Watch(&source.Kind{Type: t}, controllerutil.EnqueueClusterForNamespacedObject(mgr.GetClient())); err != nil {
-			return fmt.Errorf("failed to create watcher for %T: %v", t, err)
-		}
-	}
+	_, err := bldr.Build(reconciler)
 
-	return c.Watch(&source.Kind{Type: &kubermaticv1.Cluster{}}, &handler.EnqueueRequestForObject{})
+	return err
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
@@ -172,10 +152,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 
 	cluster := &kubermaticv1.Cluster{}
 	if err := r.Get(ctx, request.NamespacedName, cluster); err != nil {
-		if kubeapierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return reconcile.Result{}, nil
 		}
-		return reconcile.Result{}, fmt.Errorf("failed to get cluster: %v", err)
+		return reconcile.Result{}, fmt.Errorf("failed to get cluster: %w", err)
 	}
 
 	log = log.With("cluster", cluster.Name)
@@ -197,31 +177,35 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	}
 
 	// Add a wrapping here so we can emit an event on error
-	result, err := kubermaticv1helper.ClusterReconcileWrapper(
+	result, err := controllerutil.ClusterReconcileWrapper(
 		ctx,
-		r.Client,
+		r,
 		r.workerName,
 		cluster,
 		r.versions,
 		kubermaticv1.ClusterConditionMonitoringControllerReconcilingSuccess,
 		func() (*reconcile.Result, error) {
 			// only reconcile this cluster if there are not yet too many updates running
-			if available, err := controllerutil.ClusterAvailableForReconciling(ctx, r, cluster, r.concurrentClusterUpdates); !available || err != nil {
-				log.Infow("Concurrency limit reached, checking again in 10 seconds", "concurrency-limit", r.concurrentClusterUpdates)
-				return &reconcile.Result{
-					RequeueAfter: 10 * time.Second,
-				}, err
+			available, err := controllerutil.ClusterAvailableForReconciling(ctx, r, cluster, r.concurrentClusterUpdates)
+			if err != nil {
+				return &reconcile.Result{}, err
 			}
+
+			if !available {
+				log.Infow("Concurrency limit reached, checking again in 10 seconds", "concurrency-limit", r.concurrentClusterUpdates)
+				return &reconcile.Result{RequeueAfter: 10 * time.Second}, nil
+			}
+
 			return r.reconcile(ctx, log, cluster)
 		},
 	)
-	if err != nil {
-		log.Errorw("Failed to reconcile cluster", zap.Error(err))
-		r.recorder.Event(cluster, corev1.EventTypeWarning, "ReconcilingError", err.Error())
+
+	if result == nil || err != nil {
+		result = &reconcile.Result{}
 	}
 
-	if result == nil {
-		result = &reconcile.Result{}
+	if err != nil {
+		r.recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ReconcilingError", "Reconciling", err.Error())
 	}
 
 	return *result, err
@@ -230,7 +214,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 func (r *Reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, cluster *kubermaticv1.Cluster) (*reconcile.Result, error) {
 	log.Debug("Reconciling cluster now")
 
-	data, err := r.getClusterTemplateData(context.Background(), r.Client, cluster)
+	data, err := r.getClusterTemplateData(ctx, r, cluster)
 	if err != nil {
 		return nil, err
 	}

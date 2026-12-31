@@ -21,12 +21,14 @@ import (
 	"fmt"
 	"time"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates"
 	"k8c.io/kubermatic/v2/pkg/resources/kubestatemetrics"
 	"k8c.io/kubermatic/v2/pkg/resources/prometheus"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	kkpreconciling "k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/reconciling/modifier"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,11 +39,17 @@ func (r *Reconciler) getClusterTemplateData(ctx context.Context, client ctrlrunt
 	if err != nil {
 		return nil, err
 	}
+	config, err := r.configGetter(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	datacenter, found := seed.Spec.Datacenters[cluster.Spec.Cloud.DatacenterName]
 	if !found {
 		return nil, fmt.Errorf("failed to get datacenter %s", cluster.Spec.Cloud.DatacenterName)
 	}
+
+	konnectivityEnabled := cluster.Spec.ClusterNetwork.KonnectivityEnabled != nil && *cluster.Spec.ClusterNetwork.KonnectivityEnabled
 
 	return resources.NewTemplateDataBuilder().
 		WithContext(ctx).
@@ -49,102 +57,112 @@ func (r *Reconciler) getClusterTemplateData(ctx context.Context, client ctrlrunt
 		WithCluster(cluster).
 		WithDatacenter(&datacenter).
 		WithSeed(seed.DeepCopy()).
+		WithKubermaticConfiguration(config.DeepCopy()).
 		WithOverwriteRegistry(r.overwriteRegistry).
-		WithNodePortRange(r.nodePortRange).
+		WithNodePortRange(config.Spec.UserCluster.NodePortRange).
 		WithNodeAccessNetwork(r.nodeAccessNetwork).
 		WithEtcdDiskSize(resource.Quantity{}).
-		WithMonitoringScrapeAnnotationPrefix(r.monitoringScrapeAnnotationPrefix).
-		WithInClusterPrometheusRulesFile(r.inClusterPrometheusRulesFile).
-		WithInClusterPrometheusDefaultRulesDisabled(r.inClusterPrometheusDisableDefaultRules).
-		WithInClusterPrometheusDefaultScrapingConfigsDisabled(r.inClusterPrometheusDisableDefaultScrapingConfigs).
-		WithInClusterPrometheusScrapingConfigsFile(r.inClusterPrometheusScrapingConfigsFile).
 		WithBackupPeriod(20 * time.Minute).
 		WithVersions(r.versions).
+		WithKonnectivityEnabled(konnectivityEnabled).
 		Build(), nil
 }
 
 func (r *Reconciler) ensureRoles(ctx context.Context, cluster *kubermaticv1.Cluster) error {
-	getters := []reconciling.NamedRoleCreatorGetter{
-		prometheus.RoleCreator(),
+	getters := []reconciling.NamedRoleReconcilerFactory{
+		prometheus.RoleReconciler(),
 	}
 
-	return reconciling.ReconcileRoles(ctx, getters, cluster.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(cluster)))
+	return reconciling.ReconcileRoles(ctx, getters, cluster.Status.NamespaceName, r)
 }
 
 func (r *Reconciler) ensureRoleBindings(ctx context.Context, cluster *kubermaticv1.Cluster) error {
-	getters := []reconciling.NamedRoleBindingCreatorGetter{
-		prometheus.RoleBindingCreator(cluster.Status.NamespaceName),
+	getters := []reconciling.NamedRoleBindingReconcilerFactory{
+		prometheus.RoleBindingReconciler(cluster.Status.NamespaceName),
 	}
 
-	return reconciling.ReconcileRoleBindings(ctx, getters, cluster.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(cluster)))
+	return reconciling.ReconcileRoleBindings(ctx, getters, cluster.Status.NamespaceName, r)
 }
 
-// GetDeploymentCreators returns all DeploymentCreators that are currently in use
-func GetDeploymentCreators(data *resources.TemplateData) []reconciling.NamedDeploymentCreatorGetter {
-	creators := []reconciling.NamedDeploymentCreatorGetter{
-		kubestatemetrics.DeploymentCreator(data),
+// GetDeploymentReconcilers returns all DeploymentReconcilers that are currently in use.
+func GetDeploymentReconcilers(data *resources.TemplateData) []reconciling.NamedDeploymentReconcilerFactory {
+	creators := []reconciling.NamedDeploymentReconcilerFactory{
+		kubestatemetrics.DeploymentReconciler(data),
 	}
 
 	return creators
 }
 
 func (r *Reconciler) ensureDeployments(ctx context.Context, cluster *kubermaticv1.Cluster, data *resources.TemplateData) error {
-	creators := GetDeploymentCreators(data)
+	creators := GetDeploymentReconcilers(data)
 
-	return reconciling.ReconcileDeployments(ctx, creators, cluster.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(cluster)))
+	modifiers := []reconciling.ObjectModifier{
+		modifier.RelatedRevisionsLabels(ctx, r),
+		modifier.ControlplaneComponent(cluster),
+		modifier.RevisionHistoryLimit(2),
+	}
+
+	return reconciling.ReconcileDeployments(ctx, creators, cluster.Status.NamespaceName, r, modifiers...)
 }
 
-// GetSecretCreatorOperations returns all SecretCreators that are currently in use
-func GetSecretCreatorOperations(data *resources.TemplateData) []reconciling.NamedSecretCreatorGetter {
-	return []reconciling.NamedSecretCreatorGetter{
-		certificates.GetClientCertificateCreator(
+// GetSecretReconcilerOperations returns all SecretReconcilers that are currently in use.
+func GetSecretReconcilerOperations(data *resources.TemplateData) []reconciling.NamedSecretReconcilerFactory {
+	return []reconciling.NamedSecretReconcilerFactory{
+		certificates.GetClientCertificateReconciler(
 			resources.PrometheusApiserverClientCertificateSecretName,
 			resources.PrometheusCertUsername, nil,
 			resources.PrometheusClientCertificateCertSecretKey,
 			resources.PrometheusClientCertificateKeySecretKey,
 			data.GetRootCA,
+			certificates.ClusterCertificateKeyConfigGetter(data),
 		),
 	}
 }
 
 func (r *Reconciler) ensureSecrets(ctx context.Context, cluster *kubermaticv1.Cluster, data *resources.TemplateData) error {
-	namedSecretCreatorGetters := GetSecretCreatorOperations(data)
+	namedSecretReconcilerFactories := GetSecretReconcilerOperations(data)
 
-	if err := reconciling.ReconcileSecrets(ctx, namedSecretCreatorGetters, cluster.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(cluster))); err != nil {
-		return fmt.Errorf("failed to ensure that the Secret exists: %v", err)
+	if err := reconciling.ReconcileSecrets(ctx, namedSecretReconcilerFactories, cluster.Status.NamespaceName, r); err != nil {
+		return fmt.Errorf("failed to ensure that the Secret exists: %w", err)
 	}
 
 	return nil
 }
 
-// GetConfigMapCreators returns all ConfigMapCreators that are currently in use
-func GetConfigMapCreators(data *resources.TemplateData) []reconciling.NamedConfigMapCreatorGetter {
-	return []reconciling.NamedConfigMapCreatorGetter{
-		prometheus.ConfigMapCreator(data),
+// GetConfigMapReconcilers returns all ConfigMapReconcilers that are currently in use.
+func GetConfigMapReconcilers(data *resources.TemplateData) []reconciling.NamedConfigMapReconcilerFactory {
+	return []reconciling.NamedConfigMapReconcilerFactory{
+		prometheus.ConfigMapReconciler(data),
 	}
 }
 
 func (r *Reconciler) ensureConfigMaps(ctx context.Context, cluster *kubermaticv1.Cluster, data *resources.TemplateData) error {
-	creators := GetConfigMapCreators(data)
+	creators := GetConfigMapReconcilers(data)
 
-	if err := reconciling.ReconcileConfigMaps(ctx, creators, cluster.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(cluster))); err != nil {
-		return fmt.Errorf("failed to ensure that the ConfigMap exists: %v", err)
+	if err := reconciling.ReconcileConfigMaps(ctx, creators, cluster.Status.NamespaceName, r); err != nil {
+		return fmt.Errorf("failed to ensure that the ConfigMap exists: %w", err)
 	}
 
 	return nil
 }
 
-// GetStatefulSetCreators returns all StatefulSetCreators that are currently in use
-func GetStatefulSetCreators(data *resources.TemplateData) []reconciling.NamedStatefulSetCreatorGetter {
-	return []reconciling.NamedStatefulSetCreatorGetter{
-		prometheus.StatefulSetCreator(data),
+// GetStatefulSetReconcilers returns all StatefulSetReconcilers that are currently in use.
+func GetStatefulSetReconcilers(data *resources.TemplateData) []reconciling.NamedStatefulSetReconcilerFactory {
+	return []reconciling.NamedStatefulSetReconcilerFactory{
+		prometheus.StatefulSetReconciler(data),
 	}
 }
 
 func (r *Reconciler) ensureStatefulSets(ctx context.Context, cluster *kubermaticv1.Cluster, data *resources.TemplateData) error {
-	creators := GetStatefulSetCreators(data)
+	creators := GetStatefulSetReconcilers(data)
 
-	return reconciling.ReconcileStatefulSets(ctx, creators, cluster.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(cluster)))
+	modifiers := []reconciling.ObjectModifier{
+		modifier.RelatedRevisionsLabels(ctx, r),
+		modifier.ControlplaneComponent(cluster),
+		modifier.RevisionHistoryLimit(2),
+	}
+
+	return reconciling.ReconcileStatefulSets(ctx, creators, cluster.Status.NamespaceName, r, modifiers...)
 }
 
 func (r *Reconciler) ensureVerticalPodAutoscalers(ctx context.Context, cluster *kubermaticv1.Cluster) error {
@@ -157,39 +175,39 @@ func (r *Reconciler) ensureVerticalPodAutoscalers(ctx context.Context, cluster *
 
 	creators, err := resources.GetVerticalPodAutoscalersForAll(
 		ctx,
-		r.Client,
+		r,
 		deploymentNames,
 		statefulSetNames,
 		cluster.Status.NamespaceName,
 		r.features.VPA)
 	if err != nil {
-		return fmt.Errorf("failed to create the functions to handle VPA resources: %v", err)
+		return fmt.Errorf("failed to create the functions to handle VPA resources: %w", err)
 	}
-	return reconciling.ReconcileVerticalPodAutoscalers(ctx, creators, cluster.Status.NamespaceName, r.Client)
+	return kkpreconciling.ReconcileVerticalPodAutoscalers(ctx, creators, cluster.Status.NamespaceName, r)
 }
 
-// GetServiceCreators returns all service creators that are currently in use
-func GetServiceCreators(data *resources.TemplateData) []reconciling.NamedServiceCreatorGetter {
-	return []reconciling.NamedServiceCreatorGetter{
-		prometheus.ServiceCreator(data),
+// GetServiceReconcilers returns all service creators that are currently in use.
+func GetServiceReconcilers(data *resources.TemplateData) []reconciling.NamedServiceReconcilerFactory {
+	return []reconciling.NamedServiceReconcilerFactory{
+		prometheus.ServiceReconciler(data),
 	}
 }
 
 func (r *Reconciler) ensureServices(ctx context.Context, cluster *kubermaticv1.Cluster, data *resources.TemplateData) error {
-	creators := GetServiceCreators(data)
+	creators := GetServiceReconcilers(data)
 
-	return reconciling.ReconcileServices(ctx, creators, cluster.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(cluster)))
+	return reconciling.ReconcileServices(ctx, creators, cluster.Status.NamespaceName, r)
 }
 
-// GetServiceCreators returns all service creators that are currently in use
-func GetServiceAccountCreators() []reconciling.NamedServiceAccountCreatorGetter {
-	return []reconciling.NamedServiceAccountCreatorGetter{
-		prometheus.ServiceAccountCreator(),
+// GetServiceReconcilers returns all service creators that are currently in use.
+func GetServiceAccountReconcilers() []reconciling.NamedServiceAccountReconcilerFactory {
+	return []reconciling.NamedServiceAccountReconcilerFactory{
+		prometheus.ServiceAccountReconciler(),
 	}
 }
 
-func (r *Reconciler) ensureServiceAccounts(ctx context.Context, cluster *kubermaticv1.Cluster, data *resources.TemplateData) error {
-	creators := GetServiceAccountCreators()
+func (r *Reconciler) ensureServiceAccounts(ctx context.Context, cluster *kubermaticv1.Cluster, _ *resources.TemplateData) error {
+	creators := GetServiceAccountReconcilers()
 
-	return reconciling.ReconcileServiceAccounts(ctx, creators, cluster.Status.NamespaceName, r.Client, reconciling.OwnerRefWrapper(resources.GetClusterRef(cluster)))
+	return reconciling.ReconcileServiceAccounts(ctx, creators, cluster.Status.NamespaceName, r)
 }

@@ -18,8 +18,8 @@ package main
 
 import (
 	"flag"
-	"fmt"
 
+	"github.com/go-logr/zapr"
 	"go.uber.org/zap"
 
 	"k8c.io/kubermatic/v2/pkg/controller/nodeport-proxy/envoymanager"
@@ -27,12 +27,13 @@ import (
 	"k8c.io/kubermatic/v2/pkg/resources/nodeportproxy"
 	"k8c.io/kubermatic/v2/pkg/util/cli"
 
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrlruntimeconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
+	ctrlruntimelog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
 )
 
-//nolint:gocritic,exitAfterDefer
 func main() {
 	logOpts := kubermaticlog.NewDefaultOptions()
 	logOpts.AddFlags(flag.CommandLine)
@@ -45,6 +46,15 @@ func main() {
 	flag.IntVar(&ctrlOpts.EnvoyStatsPort, "envoy-stats-port", 8002, "Limited port which should be opened on envoy to expose metrics and the health check. Endpoints are: /healthz & /stats")
 	flag.IntVar(&ctrlOpts.EnvoySNIListenerPort, "envoy-sni-port", 0, "Port used for SNI entry point.")
 	flag.IntVar(&ctrlOpts.EnvoyTunnelingListenerPort, "envoy-tunneling-port", 0, "Port used for HTTP/2 CONNECT termination.")
+	flag.DurationVar(&ctrlOpts.SNIListenerIdleTimeout, "sni-listener-idle-timeout", 0, "Idle timeout for SNI listener downstream TCP connections. Set to 0 to keep Envoy default behavior.")
+	flag.DurationVar(&ctrlOpts.TunnelingConnectionIdleTimeout, "tunneling-connection-idle-timeout", 0, "Idle timeout for tunneling listener downstream connections. Set to 0 to keep Envoy default behavior.")
+	flag.DurationVar(&ctrlOpts.TunnelingConnectionStreamTimeout, "tunneling-stream-idle-timeout", 0, "Idle timeout for tunneling listener CONNECT streams. Set to 0 to keep Envoy default behavior.")
+	flag.DurationVar(&ctrlOpts.DownstreamTCPKeepaliveTime, "downstream-tcp-keepalive-time", 0, "Idle time before sending TCP keepalive probes on downstream listener sockets. Set to 0 to leave unset; keepalive is configured only when at least one downstream keepalive option is set.")
+	flag.DurationVar(&ctrlOpts.DownstreamTCPKeepaliveInterval, "downstream-tcp-keepalive-interval", 0, "Interval between TCP keepalive probes on downstream listener sockets. Set to 0 to leave unset; keepalive is configured only when at least one downstream keepalive option is set.")
+	flag.IntVar(&ctrlOpts.DownstreamTCPKeepaliveProbes, "downstream-tcp-keepalive-probes", 0, "Maximum unanswered TCP keepalive probes on downstream listener sockets before considering a connection dead. Set to 0 to leave unset; keepalive is configured only when at least one downstream keepalive option is set.")
+	flag.DurationVar(&ctrlOpts.UpstreamTCPKeepaliveTime, "upstream-tcp-keepalive-time", 0, "Idle time before sending TCP keepalive probes on upstream cluster sockets. Set to 0 to leave unset; keepalive is configured only when at least one upstream keepalive option is set.")
+	flag.DurationVar(&ctrlOpts.UpstreamTCPKeepaliveProbeInterval, "upstream-tcp-keepalive-interval", 0, "Interval between TCP keepalive probes on upstream cluster sockets. Set to 0 to leave unset; keepalive is configured only when at least one upstream keepalive option is set.")
+	flag.IntVar(&ctrlOpts.UpstreamTCPKeepaliveProbeAttempts, "upstream-tcp-keepalive-probes", 0, "Maximum unanswered TCP keepalive probes on upstream cluster sockets before considering a connection dead. Set to 0 to leave unset; keepalive is configured only when at least one upstream keepalive option is set.")
 	flag.StringVar(&ctrlOpts.Namespace, "namespace", "", "The namespace we should use for pods and services. Leave empty for all namespaces.")
 	flag.StringVar(&ctrlOpts.ExposeAnnotationKey, "expose-annotation-key", nodeportproxy.DefaultExposeAnnotationKey, "The annotation key used to determine if a service should be exposed")
 	flag.Parse()
@@ -55,20 +65,28 @@ func main() {
 	// init logging
 	rawLog := kubermaticlog.New(logOpts.Debug, logOpts.Format)
 	log := rawLog.Sugar()
-	defer func() {
-		if err := log.Sync(); err != nil {
-			fmt.Println(err)
-		}
-	}()
 
-	cli.Hello(log, "Envoy-Manager", logOpts.Debug, nil)
+	// set the logger used by sigs.k8s.io/controller-runtime
+	ctrlruntimelog.SetLogger(zapr.NewLogger(rawLog.WithOptions(zap.AddCallerSkip(1))))
+
+	cli.Hello(log, "Envoy-Manager", nil)
 
 	config, err := ctrlruntimeconfig.GetConfig()
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	mgr, err := manager.New(config, manager.Options{Namespace: ctrlOpts.Namespace})
+	cacheOpts := cache.Options{
+		DefaultNamespaces: map[string]cache.Config{},
+	}
+
+	if ctrlOpts.Namespace != "" {
+		cacheOpts.DefaultNamespaces[ctrlOpts.Namespace] = cache.Config{}
+	}
+
+	mgr, err := manager.New(config, manager.Options{
+		Cache: cacheOpts,
+	})
 	if err != nil {
 		log.Fatalw("failed to build controller-runtime manager", zap.Error(err))
 	}

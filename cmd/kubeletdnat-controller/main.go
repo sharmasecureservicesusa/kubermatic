@@ -22,24 +22,28 @@ import (
 	"net"
 	"time"
 
+	"github.com/go-logr/zapr"
 	"go.uber.org/zap"
 
-	"k8c.io/kubermatic/v2/pkg/controller/kubeletdnat"
+	kubeletdnatcontroller "k8c.io/kubermatic/v2/pkg/controller/kubeletdnat-controller"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
-	"k8c.io/kubermatic/v2/pkg/pprof"
+	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
 	"k8c.io/kubermatic/v2/pkg/util/cli"
+	"k8c.io/kubermatic/v2/pkg/util/flagopts"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/clientcmd"
-	"k8s.io/klog"
+	"k8s.io/klog/v2"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlruntimelog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
 func main() {
-	pprofOpts := &pprof.Opts{}
+	pprofOpts := &flagopts.PProf{}
 	pprofOpts.AddFlags(flag.CommandLine)
 	logOpts := kubermaticlog.NewDefaultOptions()
 	logOpts.AddFlags(flag.CommandLine)
@@ -54,7 +58,12 @@ func main() {
 	rawLog := kubermaticlog.New(logOpts.Debug, logOpts.Format)
 	log := rawLog.Sugar()
 
-	cli.Hello(log, "Kubelet DNAT-Controller", logOpts.Debug, nil)
+	// set the logger used by sigs.k8s.io/controller-runtime
+	ctrlruntimelog.SetLogger(zapr.NewLogger(rawLog.WithOptions(zap.AddCallerSkip(1))))
+
+	reconciling.Configure(log)
+
+	cli.Hello(log, "Kubelet DNAT-Controller", nil)
 
 	_, network, err := net.ParseCIDR(*networkFlag)
 	if err != nil {
@@ -67,17 +76,19 @@ func main() {
 		log.Fatalw("Failed to build configs from flags", zap.Error(err))
 	}
 
+	ctx := signals.SetupSignalHandler()
+
 	// Wait until the API server is actually up & the corev1 api groups is available.
 	// This is a smallish hack to avoid dying instantly when running as sidecar to the kube API server
 	// The API server takes a few seconds to start which makes this sidecar die immediately
-	err = wait.PollImmediate(1*time.Second, 5*time.Minute, func() (bool, error) {
+	err = wait.PollUntilContextTimeout(ctx, 1*time.Second, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
 		client, err := ctrlruntimeclient.New(config, ctrlruntimeclient.Options{})
 		if err != nil {
 			return false, nil
 		}
 
 		nodeList := &corev1.NodeList{}
-		if err := client.List(context.Background(), nodeList); err != nil {
+		if err := client.List(ctx, nodeList); err != nil {
 			return false, nil
 		}
 
@@ -88,20 +99,24 @@ func main() {
 	}
 
 	// 8080 is already in use by the insecure port of the apiserver
-	mgr, err := manager.New(config, manager.Options{MetricsBindAddress: ":8090"})
+	mgr, err := manager.New(config, manager.Options{
+		BaseContext: func() context.Context {
+			return ctx
+		},
+		Metrics: metricsserver.Options{
+			BindAddress: ":8090",
+		},
+		PprofBindAddress: pprofOpts.ListenAddress,
+	})
 	if err != nil {
-		log.Fatalw("failed to create mgr", zap.Error(err))
+		log.Fatalw("Failed to create manager", zap.Error(err))
 	}
 
-	if err := kubeletdnat.Add(mgr, *chainNameFlag, nodeAccessNetwork, log, *vpnInterfaceFlag); err != nil {
-		log.Fatalw("failed to add the kubelet dnat controller", zap.Error(err))
+	if err := kubeletdnatcontroller.Add(mgr, *chainNameFlag, nodeAccessNetwork, log, *vpnInterfaceFlag); err != nil {
+		log.Fatalw("Failed to add the kubelet dnat controller", zap.Error(err))
 	}
 
-	if err := mgr.Add(pprofOpts); err != nil {
-		log.Fatalw("failed to add pprof endpoint", zap.Error(err))
-	}
-
-	if err := mgr.Start(signals.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		log.Fatalw("Failed to start kubeletdnat controller", zap.Error(err))
 	}
 }

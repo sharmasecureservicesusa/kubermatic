@@ -18,28 +18,29 @@ package seedproxy
 
 import (
 	"context"
-	"fmt"
 
 	"go.uber.org/zap"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	predicateutil "k8c.io/kubermatic/v2/pkg/controller/util/predicate"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/provider"
+	kubernetesprovider "k8c.io/kubermatic/v2/pkg/provider/kubernetes"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
-	// ControllerName is the name of this very controller.
-	ControllerName = "seed-proxy-controller"
+	// This controller is responsible for creating resources in master cluster required to proxy
+	// components like prometheus from seed clusters.
+	ControllerName = "kkp-seed-proxy-controller"
 
 	// MasterDeploymentName is the name used for deployments'
 	// NameLabel value.
@@ -61,6 +62,10 @@ const (
 	// inside the seed cluster.
 	SeedServiceAccountName = "seed-proxy"
 
+	// SeedSecretName is the name used for service accounts
+	// inside the seed cluster.
+	SeedSecretName = "seed-proxy-token"
+
 	// SeedMonitoringNamespace is the namespace inside the seed
 	// cluster where Prometheus, Grafana etc. are installed.
 	SeedMonitoringNamespace = "monitoring"
@@ -69,7 +74,7 @@ const (
 	SeedPrometheusService = "prometheus:web"
 
 	// SeedAlertmanagerService is the service exposed by Alertmanager.
-	SeedAlertmanagerService = "alertmanager:web"
+	SeedAlertmanagerService = "alertmanager:http"
 
 	// KubectlProxyPort is the port used by kubectl to provide the
 	// proxy connection on. This is not the port on which any of the
@@ -95,43 +100,41 @@ const (
 // pods to allow access to monitoring applications inside the seed
 // clusters, like Prometheus and Grafana.
 func Add(
-	ctx context.Context,
 	mgr manager.Manager,
 	numWorkers int,
 	log *zap.SugaredLogger,
 	namespace string,
 	seedsGetter provider.SeedsGetter,
 	seedKubeconfigGetter provider.SeedKubeconfigGetter,
+	configGetter provider.KubermaticConfigurationGetter,
 ) error {
 	log = log.Named(ControllerName)
 
 	reconciler := &Reconciler{
 		Client:               mgr.GetClient(),
-		recorder:             mgr.GetEventRecorderFor(ControllerName),
+		recorder:             mgr.GetEventRecorder(ControllerName),
 		log:                  log,
 		namespace:            namespace,
 		seedsGetter:          seedsGetter,
 		seedKubeconfigGetter: seedKubeconfigGetter,
-		seedClientGetter:     provider.SeedClientGetterFactory(seedKubeconfigGetter),
+		seedClientGetter:     kubernetesprovider.SeedClientGetterFactory(seedKubeconfigGetter),
+		configGetter:         configGetter,
 	}
 
-	ctrlOptions := controller.Options{Reconciler: reconciler, MaxConcurrentReconciles: numWorkers}
-	c, err := controller.New(ControllerName, mgr, ctrlOptions)
-	if err != nil {
-		return err
-	}
+	bldr := builder.ControllerManagedBy(mgr).
+		Named(ControllerName).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: numWorkers,
+		})
 
 	// watch seeds themselves
 	namespacePredicate := predicateutil.ByNamespace(namespace)
 	ownedPredicate := predicateutil.ByLabel(ManagedByLabel, ControllerName)
 
-	seed := &kubermaticv1.Seed{}
-	if err := c.Watch(&source.Kind{Type: seed}, &handler.EnqueueRequestForObject{}, namespacePredicate); err != nil {
-		return fmt.Errorf("failed to create watcher for %T: %v", seed, err)
-	}
+	bldr.For(&kubermaticv1.Seed{}, builder.WithPredicates(namespacePredicate))
 
 	// watch related resources
-	eventHandler := handler.EnqueueRequestsFromMapFunc(func(a ctrlruntimeclient.Object) []reconcile.Request {
+	eventHandler := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, a ctrlruntimeclient.Object) []reconcile.Request {
 		seeds, err := seedsGetter()
 		if err != nil {
 			log.Errorw("failed to get seeds", zap.Error(err))
@@ -156,10 +159,10 @@ func Add(
 	}
 
 	for _, t := range typesToWatch {
-		if err := c.Watch(&source.Kind{Type: t}, eventHandler, namespacePredicate, ownedPredicate); err != nil {
-			return fmt.Errorf("failed to create watcher for %T: %v", t, err)
-		}
+		bldr.Watches(t, eventHandler, builder.WithPredicates(namespacePredicate, ownedPredicate))
 	}
 
-	return nil
+	_, err := bldr.Build(reconciler)
+
+	return err
 }

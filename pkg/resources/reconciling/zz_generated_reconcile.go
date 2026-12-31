@@ -1,1173 +1,1518 @@
-// This file is generated. DO NOT EDIT.
+/*
+Copyright 2026 The Kubermatic Kubernetes Platform contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package reconciling
 
 import (
 	"context"
 	"fmt"
 
+	"k8c.io/reconciler/pkg/reconciling"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	gatekeeperv1beta1 "github.com/open-policy-agent/frameworks/constraint/pkg/apis/templates/v1beta1"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
+	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
+	gatekeeperv1 "github.com/open-policy-agent/frameworks/constraint/pkg/apis/templates/v1"
+	velerov1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
+	appskubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/apps.kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	osmv1alpha1 "k8c.io/operating-system-manager/pkg/crd/osm/v1alpha1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
-	appsv1 "k8s.io/api/apps/v1"
-	batchv1beta1 "k8s.io/api/batch/v1beta1"
-	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
-	policyv1beta1 "k8s.io/api/policy/v1beta1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	autoscalingv1beta2 "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1beta2"
+	autoscalingk8siov1 "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	apiregistrationv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
+	instancetypev1beta1 "kubevirt.io/api/instancetype/v1beta1"
+	cdiv1beta1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
-// NamespaceCreator defines an interface to create/update Namespaces
-type NamespaceCreator = func(existing *corev1.Namespace) (*corev1.Namespace, error)
+// ValidatingAdmissionPolicyReconciler defines an interface to create/update ValidatingAdmissionPolicies.
+type ValidatingAdmissionPolicyReconciler = func(existing *admissionregistrationv1.ValidatingAdmissionPolicy) (*admissionregistrationv1.ValidatingAdmissionPolicy, error)
 
-// NamedNamespaceCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedNamespaceCreatorGetter = func() (name string, create NamespaceCreator)
+// NamedValidatingAdmissionPolicyReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedValidatingAdmissionPolicyReconcilerFactory = func() (name string, reconciler ValidatingAdmissionPolicyReconciler)
 
-// NamespaceObjectWrapper adds a wrapper so the NamespaceCreator matches ObjectCreator.
+// ValidatingAdmissionPolicyObjectWrapper adds a wrapper so the ValidatingAdmissionPolicyReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func NamespaceObjectWrapper(create NamespaceCreator) ObjectCreator {
+func ValidatingAdmissionPolicyObjectWrapper(reconciler ValidatingAdmissionPolicyReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*corev1.Namespace))
+			return reconciler(existing.(*admissionregistrationv1.ValidatingAdmissionPolicy))
 		}
-		return create(&corev1.Namespace{})
+		return reconciler(&admissionregistrationv1.ValidatingAdmissionPolicy{})
 	}
 }
 
-// ReconcileNamespaces will create and update the Namespaces coming from the passed NamespaceCreator slice
-func ReconcileNamespaces(ctx context.Context, namedGetters []NamedNamespaceCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := NamespaceObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileValidatingAdmissionPolicies will create and update the ValidatingAdmissionPolicies coming from the passed ValidatingAdmissionPolicyReconciler slice.
+func ReconcileValidatingAdmissionPolicies(ctx context.Context, namedFactories []NamedValidatingAdmissionPolicyReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := ValidatingAdmissionPolicyObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &corev1.Namespace{}, false); err != nil {
-			return fmt.Errorf("failed to ensure Namespace %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &admissionregistrationv1.ValidatingAdmissionPolicy{}, false); err != nil {
+			return fmt.Errorf("failed to ensure ValidatingAdmissionPolicy %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// ServiceCreator defines an interface to create/update Services
-type ServiceCreator = func(existing *corev1.Service) (*corev1.Service, error)
+// ValidatingAdmissionPolicyBindingReconciler defines an interface to create/update ValidatingAdmissionPolicyBindings.
+type ValidatingAdmissionPolicyBindingReconciler = func(existing *admissionregistrationv1.ValidatingAdmissionPolicyBinding) (*admissionregistrationv1.ValidatingAdmissionPolicyBinding, error)
 
-// NamedServiceCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedServiceCreatorGetter = func() (name string, create ServiceCreator)
+// NamedValidatingAdmissionPolicyBindingReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedValidatingAdmissionPolicyBindingReconcilerFactory = func() (name string, reconciler ValidatingAdmissionPolicyBindingReconciler)
 
-// ServiceObjectWrapper adds a wrapper so the ServiceCreator matches ObjectCreator.
+// ValidatingAdmissionPolicyBindingObjectWrapper adds a wrapper so the ValidatingAdmissionPolicyBindingReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func ServiceObjectWrapper(create ServiceCreator) ObjectCreator {
+func ValidatingAdmissionPolicyBindingObjectWrapper(reconciler ValidatingAdmissionPolicyBindingReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*corev1.Service))
+			return reconciler(existing.(*admissionregistrationv1.ValidatingAdmissionPolicyBinding))
 		}
-		return create(&corev1.Service{})
+		return reconciler(&admissionregistrationv1.ValidatingAdmissionPolicyBinding{})
 	}
 }
 
-// ReconcileServices will create and update the Services coming from the passed ServiceCreator slice
-func ReconcileServices(ctx context.Context, namedGetters []NamedServiceCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := ServiceObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileValidatingAdmissionPolicyBindings will create and update the ValidatingAdmissionPolicyBindings coming from the passed ValidatingAdmissionPolicyBindingReconciler slice.
+func ReconcileValidatingAdmissionPolicyBindings(ctx context.Context, namedFactories []NamedValidatingAdmissionPolicyBindingReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := ValidatingAdmissionPolicyBindingObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &corev1.Service{}, false); err != nil {
-			return fmt.Errorf("failed to ensure Service %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}, false); err != nil {
+			return fmt.Errorf("failed to ensure ValidatingAdmissionPolicyBinding %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// SecretCreator defines an interface to create/update Secrets
-type SecretCreator = func(existing *corev1.Secret) (*corev1.Secret, error)
+// VerticalPodAutoscalerReconciler defines an interface to create/update VerticalPodAutoscalers.
+type VerticalPodAutoscalerReconciler = func(existing *autoscalingk8siov1.VerticalPodAutoscaler) (*autoscalingk8siov1.VerticalPodAutoscaler, error)
 
-// NamedSecretCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedSecretCreatorGetter = func() (name string, create SecretCreator)
+// NamedVerticalPodAutoscalerReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedVerticalPodAutoscalerReconcilerFactory = func() (name string, reconciler VerticalPodAutoscalerReconciler)
 
-// SecretObjectWrapper adds a wrapper so the SecretCreator matches ObjectCreator.
+// VerticalPodAutoscalerObjectWrapper adds a wrapper so the VerticalPodAutoscalerReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func SecretObjectWrapper(create SecretCreator) ObjectCreator {
+func VerticalPodAutoscalerObjectWrapper(reconciler VerticalPodAutoscalerReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*corev1.Secret))
+			return reconciler(existing.(*autoscalingk8siov1.VerticalPodAutoscaler))
 		}
-		return create(&corev1.Secret{})
+		return reconciler(&autoscalingk8siov1.VerticalPodAutoscaler{})
 	}
 }
 
-// ReconcileSecrets will create and update the Secrets coming from the passed SecretCreator slice
-func ReconcileSecrets(ctx context.Context, namedGetters []NamedSecretCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := SecretObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileVerticalPodAutoscalers will create and update the VerticalPodAutoscalers coming from the passed VerticalPodAutoscalerReconciler slice.
+func ReconcileVerticalPodAutoscalers(ctx context.Context, namedFactories []NamedVerticalPodAutoscalerReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := VerticalPodAutoscalerObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &corev1.Secret{}, false); err != nil {
-			return fmt.Errorf("failed to ensure Secret %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &autoscalingk8siov1.VerticalPodAutoscaler{}, false); err != nil {
+			return fmt.Errorf("failed to ensure VerticalPodAutoscaler %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// ConfigMapCreator defines an interface to create/update ConfigMaps
-type ConfigMapCreator = func(existing *corev1.ConfigMap) (*corev1.ConfigMap, error)
+// CustomResourceDefinitionReconciler defines an interface to create/update CustomResourceDefinitions.
+type CustomResourceDefinitionReconciler = func(existing *apiextensionsv1.CustomResourceDefinition) (*apiextensionsv1.CustomResourceDefinition, error)
 
-// NamedConfigMapCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedConfigMapCreatorGetter = func() (name string, create ConfigMapCreator)
+// NamedCustomResourceDefinitionReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedCustomResourceDefinitionReconcilerFactory = func() (name string, reconciler CustomResourceDefinitionReconciler)
 
-// ConfigMapObjectWrapper adds a wrapper so the ConfigMapCreator matches ObjectCreator.
+// CustomResourceDefinitionObjectWrapper adds a wrapper so the CustomResourceDefinitionReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func ConfigMapObjectWrapper(create ConfigMapCreator) ObjectCreator {
+func CustomResourceDefinitionObjectWrapper(reconciler CustomResourceDefinitionReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*corev1.ConfigMap))
+			return reconciler(existing.(*apiextensionsv1.CustomResourceDefinition))
 		}
-		return create(&corev1.ConfigMap{})
+		return reconciler(&apiextensionsv1.CustomResourceDefinition{})
 	}
 }
 
-// ReconcileConfigMaps will create and update the ConfigMaps coming from the passed ConfigMapCreator slice
-func ReconcileConfigMaps(ctx context.Context, namedGetters []NamedConfigMapCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := ConfigMapObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileCustomResourceDefinitions will create and update the CustomResourceDefinitions coming from the passed CustomResourceDefinitionReconciler slice.
+func ReconcileCustomResourceDefinitions(ctx context.Context, namedFactories []NamedCustomResourceDefinitionReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := CustomResourceDefinitionObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &corev1.ConfigMap{}, false); err != nil {
-			return fmt.Errorf("failed to ensure ConfigMap %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &apiextensionsv1.CustomResourceDefinition{}, false); err != nil {
+			return fmt.Errorf("failed to ensure CustomResourceDefinition %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// ServiceAccountCreator defines an interface to create/update ServiceAccounts
-type ServiceAccountCreator = func(existing *corev1.ServiceAccount) (*corev1.ServiceAccount, error)
+// APIServiceReconciler defines an interface to create/update APIServices.
+type APIServiceReconciler = func(existing *apiregistrationv1.APIService) (*apiregistrationv1.APIService, error)
 
-// NamedServiceAccountCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedServiceAccountCreatorGetter = func() (name string, create ServiceAccountCreator)
+// NamedAPIServiceReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedAPIServiceReconcilerFactory = func() (name string, reconciler APIServiceReconciler)
 
-// ServiceAccountObjectWrapper adds a wrapper so the ServiceAccountCreator matches ObjectCreator.
+// APIServiceObjectWrapper adds a wrapper so the APIServiceReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func ServiceAccountObjectWrapper(create ServiceAccountCreator) ObjectCreator {
+func APIServiceObjectWrapper(reconciler APIServiceReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*corev1.ServiceAccount))
+			return reconciler(existing.(*apiregistrationv1.APIService))
 		}
-		return create(&corev1.ServiceAccount{})
+		return reconciler(&apiregistrationv1.APIService{})
 	}
 }
 
-// ReconcileServiceAccounts will create and update the ServiceAccounts coming from the passed ServiceAccountCreator slice
-func ReconcileServiceAccounts(ctx context.Context, namedGetters []NamedServiceAccountCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := ServiceAccountObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileAPIServices will create and update the APIServices coming from the passed APIServiceReconciler slice.
+func ReconcileAPIServices(ctx context.Context, namedFactories []NamedAPIServiceReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := APIServiceObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &corev1.ServiceAccount{}, false); err != nil {
-			return fmt.Errorf("failed to ensure ServiceAccount %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &apiregistrationv1.APIService{}, false); err != nil {
+			return fmt.Errorf("failed to ensure APIService %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// StatefulSetCreator defines an interface to create/update StatefulSets
-type StatefulSetCreator = func(existing *appsv1.StatefulSet) (*appsv1.StatefulSet, error)
+// AddonReconciler defines an interface to create/update Addons.
+type AddonReconciler = func(existing *kubermaticv1.Addon) (*kubermaticv1.Addon, error)
 
-// NamedStatefulSetCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedStatefulSetCreatorGetter = func() (name string, create StatefulSetCreator)
+// NamedAddonReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedAddonReconcilerFactory = func() (name string, reconciler AddonReconciler)
 
-// StatefulSetObjectWrapper adds a wrapper so the StatefulSetCreator matches ObjectCreator.
+// AddonObjectWrapper adds a wrapper so the AddonReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func StatefulSetObjectWrapper(create StatefulSetCreator) ObjectCreator {
+func AddonObjectWrapper(reconciler AddonReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*appsv1.StatefulSet))
+			return reconciler(existing.(*kubermaticv1.Addon))
 		}
-		return create(&appsv1.StatefulSet{})
+		return reconciler(&kubermaticv1.Addon{})
 	}
 }
 
-// ReconcileStatefulSets will create and update the StatefulSets coming from the passed StatefulSetCreator slice
-func ReconcileStatefulSets(ctx context.Context, namedGetters []NamedStatefulSetCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		create = DefaultStatefulSet(create)
-		createObject := StatefulSetObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileAddons will create and update the Addons coming from the passed AddonReconciler slice.
+func ReconcileAddons(ctx context.Context, namedFactories []NamedAddonReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := AddonObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &appsv1.StatefulSet{}, false); err != nil {
-			return fmt.Errorf("failed to ensure StatefulSet %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.Addon{}, false); err != nil {
+			return fmt.Errorf("failed to ensure Addon %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// DeploymentCreator defines an interface to create/update Deployments
-type DeploymentCreator = func(existing *appsv1.Deployment) (*appsv1.Deployment, error)
+// AddonConfigReconciler defines an interface to create/update AddonConfigs.
+type AddonConfigReconciler = func(existing *kubermaticv1.AddonConfig) (*kubermaticv1.AddonConfig, error)
 
-// NamedDeploymentCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedDeploymentCreatorGetter = func() (name string, create DeploymentCreator)
+// NamedAddonConfigReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedAddonConfigReconcilerFactory = func() (name string, reconciler AddonConfigReconciler)
 
-// DeploymentObjectWrapper adds a wrapper so the DeploymentCreator matches ObjectCreator.
+// AddonConfigObjectWrapper adds a wrapper so the AddonConfigReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func DeploymentObjectWrapper(create DeploymentCreator) ObjectCreator {
+func AddonConfigObjectWrapper(reconciler AddonConfigReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*appsv1.Deployment))
+			return reconciler(existing.(*kubermaticv1.AddonConfig))
 		}
-		return create(&appsv1.Deployment{})
+		return reconciler(&kubermaticv1.AddonConfig{})
 	}
 }
 
-// ReconcileDeployments will create and update the Deployments coming from the passed DeploymentCreator slice
-func ReconcileDeployments(ctx context.Context, namedGetters []NamedDeploymentCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		create = DefaultDeployment(create)
-		createObject := DeploymentObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileAddonConfigs will create and update the AddonConfigs coming from the passed AddonConfigReconciler slice.
+func ReconcileAddonConfigs(ctx context.Context, namedFactories []NamedAddonConfigReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := AddonConfigObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &appsv1.Deployment{}, false); err != nil {
-			return fmt.Errorf("failed to ensure Deployment %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.AddonConfig{}, false); err != nil {
+			return fmt.Errorf("failed to ensure AddonConfig %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// DaemonSetCreator defines an interface to create/update DaemonSets
-type DaemonSetCreator = func(existing *appsv1.DaemonSet) (*appsv1.DaemonSet, error)
+// ClusterReconciler defines an interface to create/update Clusters.
+type ClusterReconciler = func(existing *kubermaticv1.Cluster) (*kubermaticv1.Cluster, error)
 
-// NamedDaemonSetCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedDaemonSetCreatorGetter = func() (name string, create DaemonSetCreator)
+// NamedClusterReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedClusterReconcilerFactory = func() (name string, reconciler ClusterReconciler)
 
-// DaemonSetObjectWrapper adds a wrapper so the DaemonSetCreator matches ObjectCreator.
+// ClusterObjectWrapper adds a wrapper so the ClusterReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func DaemonSetObjectWrapper(create DaemonSetCreator) ObjectCreator {
+func ClusterObjectWrapper(reconciler ClusterReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*appsv1.DaemonSet))
+			return reconciler(existing.(*kubermaticv1.Cluster))
 		}
-		return create(&appsv1.DaemonSet{})
+		return reconciler(&kubermaticv1.Cluster{})
 	}
 }
 
-// ReconcileDaemonSets will create and update the DaemonSets coming from the passed DaemonSetCreator slice
-func ReconcileDaemonSets(ctx context.Context, namedGetters []NamedDaemonSetCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		create = DefaultDaemonSet(create)
-		createObject := DaemonSetObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileClusters will create and update the Clusters coming from the passed ClusterReconciler slice.
+func ReconcileClusters(ctx context.Context, namedFactories []NamedClusterReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := ClusterObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &appsv1.DaemonSet{}, false); err != nil {
-			return fmt.Errorf("failed to ensure DaemonSet %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.Cluster{}, false); err != nil {
+			return fmt.Errorf("failed to ensure Cluster %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// PodDisruptionBudgetCreator defines an interface to create/update PodDisruptionBudgets
-type PodDisruptionBudgetCreator = func(existing *policyv1beta1.PodDisruptionBudget) (*policyv1beta1.PodDisruptionBudget, error)
+// ClusterBackupStorageLocationReconciler defines an interface to create/update ClusterBackupStorageLocations.
+type ClusterBackupStorageLocationReconciler = func(existing *kubermaticv1.ClusterBackupStorageLocation) (*kubermaticv1.ClusterBackupStorageLocation, error)
 
-// NamedPodDisruptionBudgetCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedPodDisruptionBudgetCreatorGetter = func() (name string, create PodDisruptionBudgetCreator)
+// NamedClusterBackupStorageLocationReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedClusterBackupStorageLocationReconcilerFactory = func() (name string, reconciler ClusterBackupStorageLocationReconciler)
 
-// PodDisruptionBudgetObjectWrapper adds a wrapper so the PodDisruptionBudgetCreator matches ObjectCreator.
+// ClusterBackupStorageLocationObjectWrapper adds a wrapper so the ClusterBackupStorageLocationReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func PodDisruptionBudgetObjectWrapper(create PodDisruptionBudgetCreator) ObjectCreator {
+func ClusterBackupStorageLocationObjectWrapper(reconciler ClusterBackupStorageLocationReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*policyv1beta1.PodDisruptionBudget))
+			return reconciler(existing.(*kubermaticv1.ClusterBackupStorageLocation))
 		}
-		return create(&policyv1beta1.PodDisruptionBudget{})
+		return reconciler(&kubermaticv1.ClusterBackupStorageLocation{})
 	}
 }
 
-// ReconcilePodDisruptionBudgets will create and update the PodDisruptionBudgets coming from the passed PodDisruptionBudgetCreator slice
-func ReconcilePodDisruptionBudgets(ctx context.Context, namedGetters []NamedPodDisruptionBudgetCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := PodDisruptionBudgetObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileClusterBackupStorageLocations will create and update the ClusterBackupStorageLocations coming from the passed ClusterBackupStorageLocationReconciler slice.
+func ReconcileClusterBackupStorageLocations(ctx context.Context, namedFactories []NamedClusterBackupStorageLocationReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := ClusterBackupStorageLocationObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &policyv1beta1.PodDisruptionBudget{}, true); err != nil {
-			return fmt.Errorf("failed to ensure PodDisruptionBudget %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.ClusterBackupStorageLocation{}, false); err != nil {
+			return fmt.Errorf("failed to ensure ClusterBackupStorageLocation %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// VerticalPodAutoscalerCreator defines an interface to create/update VerticalPodAutoscalers
-type VerticalPodAutoscalerCreator = func(existing *autoscalingv1beta2.VerticalPodAutoscaler) (*autoscalingv1beta2.VerticalPodAutoscaler, error)
+// ClusterTemplateReconciler defines an interface to create/update ClusterTemplates.
+type ClusterTemplateReconciler = func(existing *kubermaticv1.ClusterTemplate) (*kubermaticv1.ClusterTemplate, error)
 
-// NamedVerticalPodAutoscalerCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedVerticalPodAutoscalerCreatorGetter = func() (name string, create VerticalPodAutoscalerCreator)
+// NamedClusterTemplateReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedClusterTemplateReconcilerFactory = func() (name string, reconciler ClusterTemplateReconciler)
 
-// VerticalPodAutoscalerObjectWrapper adds a wrapper so the VerticalPodAutoscalerCreator matches ObjectCreator.
+// ClusterTemplateObjectWrapper adds a wrapper so the ClusterTemplateReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func VerticalPodAutoscalerObjectWrapper(create VerticalPodAutoscalerCreator) ObjectCreator {
+func ClusterTemplateObjectWrapper(reconciler ClusterTemplateReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*autoscalingv1beta2.VerticalPodAutoscaler))
+			return reconciler(existing.(*kubermaticv1.ClusterTemplate))
 		}
-		return create(&autoscalingv1beta2.VerticalPodAutoscaler{})
+		return reconciler(&kubermaticv1.ClusterTemplate{})
 	}
 }
 
-// ReconcileVerticalPodAutoscalers will create and update the VerticalPodAutoscalers coming from the passed VerticalPodAutoscalerCreator slice
-func ReconcileVerticalPodAutoscalers(ctx context.Context, namedGetters []NamedVerticalPodAutoscalerCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := VerticalPodAutoscalerObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileClusterTemplates will create and update the ClusterTemplates coming from the passed ClusterTemplateReconciler slice.
+func ReconcileClusterTemplates(ctx context.Context, namedFactories []NamedClusterTemplateReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := ClusterTemplateObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &autoscalingv1beta2.VerticalPodAutoscaler{}, false); err != nil {
-			return fmt.Errorf("failed to ensure VerticalPodAutoscaler %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.ClusterTemplate{}, false); err != nil {
+			return fmt.Errorf("failed to ensure ClusterTemplate %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// ClusterRoleBindingCreator defines an interface to create/update ClusterRoleBindings
-type ClusterRoleBindingCreator = func(existing *rbacv1.ClusterRoleBinding) (*rbacv1.ClusterRoleBinding, error)
+// ConstraintReconciler defines an interface to create/update Constraints.
+type ConstraintReconciler = func(existing *kubermaticv1.Constraint) (*kubermaticv1.Constraint, error)
 
-// NamedClusterRoleBindingCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedClusterRoleBindingCreatorGetter = func() (name string, create ClusterRoleBindingCreator)
+// NamedConstraintReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedConstraintReconcilerFactory = func() (name string, reconciler ConstraintReconciler)
 
-// ClusterRoleBindingObjectWrapper adds a wrapper so the ClusterRoleBindingCreator matches ObjectCreator.
+// ConstraintObjectWrapper adds a wrapper so the ConstraintReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func ClusterRoleBindingObjectWrapper(create ClusterRoleBindingCreator) ObjectCreator {
+func ConstraintObjectWrapper(reconciler ConstraintReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*rbacv1.ClusterRoleBinding))
+			return reconciler(existing.(*kubermaticv1.Constraint))
 		}
-		return create(&rbacv1.ClusterRoleBinding{})
+		return reconciler(&kubermaticv1.Constraint{})
 	}
 }
 
-// ReconcileClusterRoleBindings will create and update the ClusterRoleBindings coming from the passed ClusterRoleBindingCreator slice
-func ReconcileClusterRoleBindings(ctx context.Context, namedGetters []NamedClusterRoleBindingCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := ClusterRoleBindingObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileConstraints will create and update the Constraints coming from the passed ConstraintReconciler slice.
+func ReconcileConstraints(ctx context.Context, namedFactories []NamedConstraintReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := ConstraintObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &rbacv1.ClusterRoleBinding{}, false); err != nil {
-			return fmt.Errorf("failed to ensure ClusterRoleBinding %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.Constraint{}, false); err != nil {
+			return fmt.Errorf("failed to ensure Constraint %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// ClusterRoleCreator defines an interface to create/update ClusterRoles
-type ClusterRoleCreator = func(existing *rbacv1.ClusterRole) (*rbacv1.ClusterRole, error)
+// ConstraintTemplateReconciler defines an interface to create/update ConstraintTemplates.
+type ConstraintTemplateReconciler = func(existing *kubermaticv1.ConstraintTemplate) (*kubermaticv1.ConstraintTemplate, error)
 
-// NamedClusterRoleCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedClusterRoleCreatorGetter = func() (name string, create ClusterRoleCreator)
+// NamedConstraintTemplateReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedConstraintTemplateReconcilerFactory = func() (name string, reconciler ConstraintTemplateReconciler)
 
-// ClusterRoleObjectWrapper adds a wrapper so the ClusterRoleCreator matches ObjectCreator.
+// ConstraintTemplateObjectWrapper adds a wrapper so the ConstraintTemplateReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func ClusterRoleObjectWrapper(create ClusterRoleCreator) ObjectCreator {
+func ConstraintTemplateObjectWrapper(reconciler ConstraintTemplateReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*rbacv1.ClusterRole))
+			return reconciler(existing.(*kubermaticv1.ConstraintTemplate))
 		}
-		return create(&rbacv1.ClusterRole{})
+		return reconciler(&kubermaticv1.ConstraintTemplate{})
 	}
 }
 
-// ReconcileClusterRoles will create and update the ClusterRoles coming from the passed ClusterRoleCreator slice
-func ReconcileClusterRoles(ctx context.Context, namedGetters []NamedClusterRoleCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := ClusterRoleObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileConstraintTemplates will create and update the ConstraintTemplates coming from the passed ConstraintTemplateReconciler slice.
+func ReconcileConstraintTemplates(ctx context.Context, namedFactories []NamedConstraintTemplateReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := ConstraintTemplateObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &rbacv1.ClusterRole{}, false); err != nil {
-			return fmt.Errorf("failed to ensure ClusterRole %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.ConstraintTemplate{}, false); err != nil {
+			return fmt.Errorf("failed to ensure ConstraintTemplate %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// RoleCreator defines an interface to create/update Roles
-type RoleCreator = func(existing *rbacv1.Role) (*rbacv1.Role, error)
+// EtcdBackupConfigReconciler defines an interface to create/update EtcdBackupConfigs.
+type EtcdBackupConfigReconciler = func(existing *kubermaticv1.EtcdBackupConfig) (*kubermaticv1.EtcdBackupConfig, error)
 
-// NamedRoleCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedRoleCreatorGetter = func() (name string, create RoleCreator)
+// NamedEtcdBackupConfigReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedEtcdBackupConfigReconcilerFactory = func() (name string, reconciler EtcdBackupConfigReconciler)
 
-// RoleObjectWrapper adds a wrapper so the RoleCreator matches ObjectCreator.
+// EtcdBackupConfigObjectWrapper adds a wrapper so the EtcdBackupConfigReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func RoleObjectWrapper(create RoleCreator) ObjectCreator {
+func EtcdBackupConfigObjectWrapper(reconciler EtcdBackupConfigReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*rbacv1.Role))
+			return reconciler(existing.(*kubermaticv1.EtcdBackupConfig))
 		}
-		return create(&rbacv1.Role{})
+		return reconciler(&kubermaticv1.EtcdBackupConfig{})
 	}
 }
 
-// ReconcileRoles will create and update the Roles coming from the passed RoleCreator slice
-func ReconcileRoles(ctx context.Context, namedGetters []NamedRoleCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := RoleObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileEtcdBackupConfigs will create and update the EtcdBackupConfigs coming from the passed EtcdBackupConfigReconciler slice.
+func ReconcileEtcdBackupConfigs(ctx context.Context, namedFactories []NamedEtcdBackupConfigReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := EtcdBackupConfigObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &rbacv1.Role{}, false); err != nil {
-			return fmt.Errorf("failed to ensure Role %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.EtcdBackupConfig{}, false); err != nil {
+			return fmt.Errorf("failed to ensure EtcdBackupConfig %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// RoleBindingCreator defines an interface to create/update RoleBindings
-type RoleBindingCreator = func(existing *rbacv1.RoleBinding) (*rbacv1.RoleBinding, error)
+// GroupProjectBindingReconciler defines an interface to create/update GroupProjectBindings.
+type GroupProjectBindingReconciler = func(existing *kubermaticv1.GroupProjectBinding) (*kubermaticv1.GroupProjectBinding, error)
 
-// NamedRoleBindingCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedRoleBindingCreatorGetter = func() (name string, create RoleBindingCreator)
+// NamedGroupProjectBindingReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedGroupProjectBindingReconcilerFactory = func() (name string, reconciler GroupProjectBindingReconciler)
 
-// RoleBindingObjectWrapper adds a wrapper so the RoleBindingCreator matches ObjectCreator.
+// GroupProjectBindingObjectWrapper adds a wrapper so the GroupProjectBindingReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func RoleBindingObjectWrapper(create RoleBindingCreator) ObjectCreator {
+func GroupProjectBindingObjectWrapper(reconciler GroupProjectBindingReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*rbacv1.RoleBinding))
+			return reconciler(existing.(*kubermaticv1.GroupProjectBinding))
 		}
-		return create(&rbacv1.RoleBinding{})
+		return reconciler(&kubermaticv1.GroupProjectBinding{})
 	}
 }
 
-// ReconcileRoleBindings will create and update the RoleBindings coming from the passed RoleBindingCreator slice
-func ReconcileRoleBindings(ctx context.Context, namedGetters []NamedRoleBindingCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := RoleBindingObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileGroupProjectBindings will create and update the GroupProjectBindings coming from the passed GroupProjectBindingReconciler slice.
+func ReconcileGroupProjectBindings(ctx context.Context, namedFactories []NamedGroupProjectBindingReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := GroupProjectBindingObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &rbacv1.RoleBinding{}, false); err != nil {
-			return fmt.Errorf("failed to ensure RoleBinding %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.GroupProjectBinding{}, false); err != nil {
+			return fmt.Errorf("failed to ensure GroupProjectBinding %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// CustomResourceDefinitionCreator defines an interface to create/update CustomResourceDefinitions
-type CustomResourceDefinitionCreator = func(existing *apiextensionsv1.CustomResourceDefinition) (*apiextensionsv1.CustomResourceDefinition, error)
+// IPAMAllocationReconciler defines an interface to create/update IPAMAllocations.
+type IPAMAllocationReconciler = func(existing *kubermaticv1.IPAMAllocation) (*kubermaticv1.IPAMAllocation, error)
 
-// NamedCustomResourceDefinitionCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedCustomResourceDefinitionCreatorGetter = func() (name string, create CustomResourceDefinitionCreator)
+// NamedIPAMAllocationReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedIPAMAllocationReconcilerFactory = func() (name string, reconciler IPAMAllocationReconciler)
 
-// CustomResourceDefinitionObjectWrapper adds a wrapper so the CustomResourceDefinitionCreator matches ObjectCreator.
+// IPAMAllocationObjectWrapper adds a wrapper so the IPAMAllocationReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func CustomResourceDefinitionObjectWrapper(create CustomResourceDefinitionCreator) ObjectCreator {
+func IPAMAllocationObjectWrapper(reconciler IPAMAllocationReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*apiextensionsv1.CustomResourceDefinition))
+			return reconciler(existing.(*kubermaticv1.IPAMAllocation))
 		}
-		return create(&apiextensionsv1.CustomResourceDefinition{})
+		return reconciler(&kubermaticv1.IPAMAllocation{})
 	}
 }
 
-// ReconcileCustomResourceDefinitions will create and update the CustomResourceDefinitions coming from the passed CustomResourceDefinitionCreator slice
-func ReconcileCustomResourceDefinitions(ctx context.Context, namedGetters []NamedCustomResourceDefinitionCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := CustomResourceDefinitionObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileIPAMAllocations will create and update the IPAMAllocations coming from the passed IPAMAllocationReconciler slice.
+func ReconcileIPAMAllocations(ctx context.Context, namedFactories []NamedIPAMAllocationReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := IPAMAllocationObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &apiextensionsv1.CustomResourceDefinition{}, false); err != nil {
-			return fmt.Errorf("failed to ensure CustomResourceDefinition %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.IPAMAllocation{}, false); err != nil {
+			return fmt.Errorf("failed to ensure IPAMAllocation %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// CronJobCreator defines an interface to create/update CronJobs
-type CronJobCreator = func(existing *batchv1beta1.CronJob) (*batchv1beta1.CronJob, error)
+// KubermaticConfigurationReconciler defines an interface to create/update KubermaticConfigurations.
+type KubermaticConfigurationReconciler = func(existing *kubermaticv1.KubermaticConfiguration) (*kubermaticv1.KubermaticConfiguration, error)
 
-// NamedCronJobCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedCronJobCreatorGetter = func() (name string, create CronJobCreator)
+// NamedKubermaticConfigurationReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedKubermaticConfigurationReconcilerFactory = func() (name string, reconciler KubermaticConfigurationReconciler)
 
-// CronJobObjectWrapper adds a wrapper so the CronJobCreator matches ObjectCreator.
+// KubermaticConfigurationObjectWrapper adds a wrapper so the KubermaticConfigurationReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func CronJobObjectWrapper(create CronJobCreator) ObjectCreator {
+func KubermaticConfigurationObjectWrapper(reconciler KubermaticConfigurationReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*batchv1beta1.CronJob))
+			return reconciler(existing.(*kubermaticv1.KubermaticConfiguration))
 		}
-		return create(&batchv1beta1.CronJob{})
+		return reconciler(&kubermaticv1.KubermaticConfiguration{})
 	}
 }
 
-// ReconcileCronJobs will create and update the CronJobs coming from the passed CronJobCreator slice
-func ReconcileCronJobs(ctx context.Context, namedGetters []NamedCronJobCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		create = DefaultCronJob(create)
-		createObject := CronJobObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileKubermaticConfigurations will create and update the KubermaticConfigurations coming from the passed KubermaticConfigurationReconciler slice.
+func ReconcileKubermaticConfigurations(ctx context.Context, namedFactories []NamedKubermaticConfigurationReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := KubermaticConfigurationObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &batchv1beta1.CronJob{}, false); err != nil {
-			return fmt.Errorf("failed to ensure CronJob %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.KubermaticConfiguration{}, false); err != nil {
+			return fmt.Errorf("failed to ensure KubermaticConfiguration %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// MutatingWebhookConfigurationCreator defines an interface to create/update MutatingWebhookConfigurations
-type MutatingWebhookConfigurationCreator = func(existing *admissionregistrationv1.MutatingWebhookConfiguration) (*admissionregistrationv1.MutatingWebhookConfiguration, error)
+// PolicyBindingReconciler defines an interface to create/update PolicyBindings.
+type PolicyBindingReconciler = func(existing *kubermaticv1.PolicyBinding) (*kubermaticv1.PolicyBinding, error)
 
-// NamedMutatingWebhookConfigurationCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedMutatingWebhookConfigurationCreatorGetter = func() (name string, create MutatingWebhookConfigurationCreator)
+// NamedPolicyBindingReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedPolicyBindingReconcilerFactory = func() (name string, reconciler PolicyBindingReconciler)
 
-// MutatingWebhookConfigurationObjectWrapper adds a wrapper so the MutatingWebhookConfigurationCreator matches ObjectCreator.
+// PolicyBindingObjectWrapper adds a wrapper so the PolicyBindingReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func MutatingWebhookConfigurationObjectWrapper(create MutatingWebhookConfigurationCreator) ObjectCreator {
+func PolicyBindingObjectWrapper(reconciler PolicyBindingReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*admissionregistrationv1.MutatingWebhookConfiguration))
+			return reconciler(existing.(*kubermaticv1.PolicyBinding))
 		}
-		return create(&admissionregistrationv1.MutatingWebhookConfiguration{})
+		return reconciler(&kubermaticv1.PolicyBinding{})
 	}
 }
 
-// ReconcileMutatingWebhookConfigurations will create and update the MutatingWebhookConfigurations coming from the passed MutatingWebhookConfigurationCreator slice
-func ReconcileMutatingWebhookConfigurations(ctx context.Context, namedGetters []NamedMutatingWebhookConfigurationCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := MutatingWebhookConfigurationObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcilePolicyBindings will create and update the PolicyBindings coming from the passed PolicyBindingReconciler slice.
+func ReconcilePolicyBindings(ctx context.Context, namedFactories []NamedPolicyBindingReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := PolicyBindingObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &admissionregistrationv1.MutatingWebhookConfiguration{}, false); err != nil {
-			return fmt.Errorf("failed to ensure MutatingWebhookConfiguration %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.PolicyBinding{}, false); err != nil {
+			return fmt.Errorf("failed to ensure PolicyBinding %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// ValidatingWebhookConfigurationCreator defines an interface to create/update ValidatingWebhookConfigurations
-type ValidatingWebhookConfigurationCreator = func(existing *admissionregistrationv1.ValidatingWebhookConfiguration) (*admissionregistrationv1.ValidatingWebhookConfiguration, error)
+// PolicyTemplateReconciler defines an interface to create/update PolicyTemplates.
+type PolicyTemplateReconciler = func(existing *kubermaticv1.PolicyTemplate) (*kubermaticv1.PolicyTemplate, error)
 
-// NamedValidatingWebhookConfigurationCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedValidatingWebhookConfigurationCreatorGetter = func() (name string, create ValidatingWebhookConfigurationCreator)
+// NamedPolicyTemplateReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedPolicyTemplateReconcilerFactory = func() (name string, reconciler PolicyTemplateReconciler)
 
-// ValidatingWebhookConfigurationObjectWrapper adds a wrapper so the ValidatingWebhookConfigurationCreator matches ObjectCreator.
+// PolicyTemplateObjectWrapper adds a wrapper so the PolicyTemplateReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func ValidatingWebhookConfigurationObjectWrapper(create ValidatingWebhookConfigurationCreator) ObjectCreator {
+func PolicyTemplateObjectWrapper(reconciler PolicyTemplateReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*admissionregistrationv1.ValidatingWebhookConfiguration))
+			return reconciler(existing.(*kubermaticv1.PolicyTemplate))
 		}
-		return create(&admissionregistrationv1.ValidatingWebhookConfiguration{})
+		return reconciler(&kubermaticv1.PolicyTemplate{})
 	}
 }
 
-// ReconcileValidatingWebhookConfigurations will create and update the ValidatingWebhookConfigurations coming from the passed ValidatingWebhookConfigurationCreator slice
-func ReconcileValidatingWebhookConfigurations(ctx context.Context, namedGetters []NamedValidatingWebhookConfigurationCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := ValidatingWebhookConfigurationObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcilePolicyTemplates will create and update the PolicyTemplates coming from the passed PolicyTemplateReconciler slice.
+func ReconcilePolicyTemplates(ctx context.Context, namedFactories []NamedPolicyTemplateReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := PolicyTemplateObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &admissionregistrationv1.ValidatingWebhookConfiguration{}, false); err != nil {
-			return fmt.Errorf("failed to ensure ValidatingWebhookConfiguration %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.PolicyTemplate{}, false); err != nil {
+			return fmt.Errorf("failed to ensure PolicyTemplate %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// APIServiceCreator defines an interface to create/update APIServices
-type APIServiceCreator = func(existing *apiregistrationv1.APIService) (*apiregistrationv1.APIService, error)
+// PresetReconciler defines an interface to create/update Presets.
+type PresetReconciler = func(existing *kubermaticv1.Preset) (*kubermaticv1.Preset, error)
 
-// NamedAPIServiceCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedAPIServiceCreatorGetter = func() (name string, create APIServiceCreator)
+// NamedPresetReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedPresetReconcilerFactory = func() (name string, reconciler PresetReconciler)
 
-// APIServiceObjectWrapper adds a wrapper so the APIServiceCreator matches ObjectCreator.
+// PresetObjectWrapper adds a wrapper so the PresetReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func APIServiceObjectWrapper(create APIServiceCreator) ObjectCreator {
+func PresetObjectWrapper(reconciler PresetReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*apiregistrationv1.APIService))
+			return reconciler(existing.(*kubermaticv1.Preset))
 		}
-		return create(&apiregistrationv1.APIService{})
+		return reconciler(&kubermaticv1.Preset{})
 	}
 }
 
-// ReconcileAPIServices will create and update the APIServices coming from the passed APIServiceCreator slice
-func ReconcileAPIServices(ctx context.Context, namedGetters []NamedAPIServiceCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := APIServiceObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcilePresets will create and update the Presets coming from the passed PresetReconciler slice.
+func ReconcilePresets(ctx context.Context, namedFactories []NamedPresetReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := PresetObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &apiregistrationv1.APIService{}, false); err != nil {
-			return fmt.Errorf("failed to ensure APIService %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.Preset{}, false); err != nil {
+			return fmt.Errorf("failed to ensure Preset %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// IngressCreator defines an interface to create/update Ingresss
-type IngressCreator = func(existing *networkingv1.Ingress) (*networkingv1.Ingress, error)
+// ProjectReconciler defines an interface to create/update Projects.
+type ProjectReconciler = func(existing *kubermaticv1.Project) (*kubermaticv1.Project, error)
 
-// NamedIngressCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedIngressCreatorGetter = func() (name string, create IngressCreator)
+// NamedProjectReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedProjectReconcilerFactory = func() (name string, reconciler ProjectReconciler)
 
-// IngressObjectWrapper adds a wrapper so the IngressCreator matches ObjectCreator.
+// ProjectObjectWrapper adds a wrapper so the ProjectReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func IngressObjectWrapper(create IngressCreator) ObjectCreator {
+func ProjectObjectWrapper(reconciler ProjectReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*networkingv1.Ingress))
+			return reconciler(existing.(*kubermaticv1.Project))
 		}
-		return create(&networkingv1.Ingress{})
+		return reconciler(&kubermaticv1.Project{})
 	}
 }
 
-// ReconcileIngresses will create and update the Ingresses coming from the passed IngressCreator slice
-func ReconcileIngresses(ctx context.Context, namedGetters []NamedIngressCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := IngressObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileProjects will create and update the Projects coming from the passed ProjectReconciler slice.
+func ReconcileProjects(ctx context.Context, namedFactories []NamedProjectReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := ProjectObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &networkingv1.Ingress{}, false); err != nil {
-			return fmt.Errorf("failed to ensure Ingress %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.Project{}, false); err != nil {
+			return fmt.Errorf("failed to ensure Project %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// KubermaticConfigurationCreator defines an interface to create/update KubermaticConfigurations
-type KubermaticConfigurationCreator = func(existing *operatorv1alpha1.KubermaticConfiguration) (*operatorv1alpha1.KubermaticConfiguration, error)
+// ResourceQuotaReconciler defines an interface to create/update ResourceQuotas.
+type ResourceQuotaReconciler = func(existing *kubermaticv1.ResourceQuota) (*kubermaticv1.ResourceQuota, error)
 
-// NamedKubermaticConfigurationCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedKubermaticConfigurationCreatorGetter = func() (name string, create KubermaticConfigurationCreator)
+// NamedResourceQuotaReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedResourceQuotaReconcilerFactory = func() (name string, reconciler ResourceQuotaReconciler)
 
-// KubermaticConfigurationObjectWrapper adds a wrapper so the KubermaticConfigurationCreator matches ObjectCreator.
+// ResourceQuotaObjectWrapper adds a wrapper so the ResourceQuotaReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func KubermaticConfigurationObjectWrapper(create KubermaticConfigurationCreator) ObjectCreator {
+func ResourceQuotaObjectWrapper(reconciler ResourceQuotaReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*operatorv1alpha1.KubermaticConfiguration))
+			return reconciler(existing.(*kubermaticv1.ResourceQuota))
 		}
-		return create(&operatorv1alpha1.KubermaticConfiguration{})
+		return reconciler(&kubermaticv1.ResourceQuota{})
 	}
 }
 
-// ReconcileKubermaticConfigurations will create and update the KubermaticConfigurations coming from the passed KubermaticConfigurationCreator slice
-func ReconcileKubermaticConfigurations(ctx context.Context, namedGetters []NamedKubermaticConfigurationCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := KubermaticConfigurationObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileResourceQuotas will create and update the ResourceQuotas coming from the passed ResourceQuotaReconciler slice.
+func ReconcileResourceQuotas(ctx context.Context, namedFactories []NamedResourceQuotaReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := ResourceQuotaObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &operatorv1alpha1.KubermaticConfiguration{}, false); err != nil {
-			return fmt.Errorf("failed to ensure KubermaticConfiguration %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.ResourceQuota{}, false); err != nil {
+			return fmt.Errorf("failed to ensure ResourceQuota %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// SeedCreator defines an interface to create/update Seeds
-type SeedCreator = func(existing *kubermaticv1.Seed) (*kubermaticv1.Seed, error)
+// RuleGroupReconciler defines an interface to create/update RuleGroups.
+type RuleGroupReconciler = func(existing *kubermaticv1.RuleGroup) (*kubermaticv1.RuleGroup, error)
 
-// NamedSeedCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedSeedCreatorGetter = func() (name string, create SeedCreator)
+// NamedRuleGroupReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedRuleGroupReconcilerFactory = func() (name string, reconciler RuleGroupReconciler)
 
-// SeedObjectWrapper adds a wrapper so the SeedCreator matches ObjectCreator.
+// RuleGroupObjectWrapper adds a wrapper so the RuleGroupReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func SeedObjectWrapper(create SeedCreator) ObjectCreator {
+func RuleGroupObjectWrapper(reconciler RuleGroupReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*kubermaticv1.Seed))
+			return reconciler(existing.(*kubermaticv1.RuleGroup))
 		}
-		return create(&kubermaticv1.Seed{})
+		return reconciler(&kubermaticv1.RuleGroup{})
 	}
 }
 
-// ReconcileSeeds will create and update the Seeds coming from the passed SeedCreator slice
-func ReconcileSeeds(ctx context.Context, namedGetters []NamedSeedCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := SeedObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileRuleGroups will create and update the RuleGroups coming from the passed RuleGroupReconciler slice.
+func ReconcileRuleGroups(ctx context.Context, namedFactories []NamedRuleGroupReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := RuleGroupObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &kubermaticv1.Seed{}, false); err != nil {
-			return fmt.Errorf("failed to ensure Seed %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.RuleGroup{}, false); err != nil {
+			return fmt.Errorf("failed to ensure RuleGroup %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// EtcdBackupConfigCreator defines an interface to create/update EtcdBackupConfigs
-type EtcdBackupConfigCreator = func(existing *kubermaticv1.EtcdBackupConfig) (*kubermaticv1.EtcdBackupConfig, error)
+// SeedReconciler defines an interface to create/update Seeds.
+type SeedReconciler = func(existing *kubermaticv1.Seed) (*kubermaticv1.Seed, error)
 
-// NamedEtcdBackupConfigCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedEtcdBackupConfigCreatorGetter = func() (name string, create EtcdBackupConfigCreator)
+// NamedSeedReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedSeedReconcilerFactory = func() (name string, reconciler SeedReconciler)
 
-// EtcdBackupConfigObjectWrapper adds a wrapper so the EtcdBackupConfigCreator matches ObjectCreator.
+// SeedObjectWrapper adds a wrapper so the SeedReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func EtcdBackupConfigObjectWrapper(create EtcdBackupConfigCreator) ObjectCreator {
+func SeedObjectWrapper(reconciler SeedReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*kubermaticv1.EtcdBackupConfig))
+			return reconciler(existing.(*kubermaticv1.Seed))
 		}
-		return create(&kubermaticv1.EtcdBackupConfig{})
+		return reconciler(&kubermaticv1.Seed{})
 	}
 }
 
-// ReconcileEtcdBackupConfigs will create and update the EtcdBackupConfigs coming from the passed EtcdBackupConfigCreator slice
-func ReconcileEtcdBackupConfigs(ctx context.Context, namedGetters []NamedEtcdBackupConfigCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := EtcdBackupConfigObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileSeeds will create and update the Seeds coming from the passed SeedReconciler slice.
+func ReconcileSeeds(ctx context.Context, namedFactories []NamedSeedReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := SeedObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &kubermaticv1.EtcdBackupConfig{}, false); err != nil {
-			return fmt.Errorf("failed to ensure EtcdBackupConfig %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.Seed{}, false); err != nil {
+			return fmt.Errorf("failed to ensure Seed %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// ConstraintTemplateCreator defines an interface to create/update ConstraintTemplates
-type ConstraintTemplateCreator = func(existing *gatekeeperv1beta1.ConstraintTemplate) (*gatekeeperv1beta1.ConstraintTemplate, error)
+// UserReconciler defines an interface to create/update Users.
+type UserReconciler = func(existing *kubermaticv1.User) (*kubermaticv1.User, error)
 
-// NamedConstraintTemplateCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedConstraintTemplateCreatorGetter = func() (name string, create ConstraintTemplateCreator)
+// NamedUserReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedUserReconcilerFactory = func() (name string, reconciler UserReconciler)
 
-// ConstraintTemplateObjectWrapper adds a wrapper so the ConstraintTemplateCreator matches ObjectCreator.
+// UserObjectWrapper adds a wrapper so the UserReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func ConstraintTemplateObjectWrapper(create ConstraintTemplateCreator) ObjectCreator {
+func UserObjectWrapper(reconciler UserReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*gatekeeperv1beta1.ConstraintTemplate))
+			return reconciler(existing.(*kubermaticv1.User))
 		}
-		return create(&gatekeeperv1beta1.ConstraintTemplate{})
+		return reconciler(&kubermaticv1.User{})
 	}
 }
 
-// ReconcileConstraintTemplates will create and update the ConstraintTemplates coming from the passed ConstraintTemplateCreator slice
-func ReconcileConstraintTemplates(ctx context.Context, namedGetters []NamedConstraintTemplateCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := ConstraintTemplateObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileUsers will create and update the Users coming from the passed UserReconciler slice.
+func ReconcileUsers(ctx context.Context, namedFactories []NamedUserReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := UserObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &gatekeeperv1beta1.ConstraintTemplate{}, false); err != nil {
-			return fmt.Errorf("failed to ensure ConstraintTemplate %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.User{}, false); err != nil {
+			return fmt.Errorf("failed to ensure User %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// KubermaticV1ConstraintTemplateCreator defines an interface to create/update ConstraintTemplates
-type KubermaticV1ConstraintTemplateCreator = func(existing *kubermaticv1.ConstraintTemplate) (*kubermaticv1.ConstraintTemplate, error)
+// UserProjectBindingReconciler defines an interface to create/update UserProjectBindings.
+type UserProjectBindingReconciler = func(existing *kubermaticv1.UserProjectBinding) (*kubermaticv1.UserProjectBinding, error)
 
-// NamedKubermaticV1ConstraintTemplateCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedKubermaticV1ConstraintTemplateCreatorGetter = func() (name string, create KubermaticV1ConstraintTemplateCreator)
+// NamedUserProjectBindingReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedUserProjectBindingReconcilerFactory = func() (name string, reconciler UserProjectBindingReconciler)
 
-// KubermaticV1ConstraintTemplateObjectWrapper adds a wrapper so the KubermaticV1ConstraintTemplateCreator matches ObjectCreator.
+// UserProjectBindingObjectWrapper adds a wrapper so the UserProjectBindingReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func KubermaticV1ConstraintTemplateObjectWrapper(create KubermaticV1ConstraintTemplateCreator) ObjectCreator {
+func UserProjectBindingObjectWrapper(reconciler UserProjectBindingReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*kubermaticv1.ConstraintTemplate))
+			return reconciler(existing.(*kubermaticv1.UserProjectBinding))
 		}
-		return create(&kubermaticv1.ConstraintTemplate{})
+		return reconciler(&kubermaticv1.UserProjectBinding{})
 	}
 }
 
-// ReconcileKubermaticV1ConstraintTemplates will create and update the KubermaticV1ConstraintTemplates coming from the passed KubermaticV1ConstraintTemplateCreator slice
-func ReconcileKubermaticV1ConstraintTemplates(ctx context.Context, namedGetters []NamedKubermaticV1ConstraintTemplateCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := KubermaticV1ConstraintTemplateObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileUserProjectBindings will create and update the UserProjectBindings coming from the passed UserProjectBindingReconciler slice.
+func ReconcileUserProjectBindings(ctx context.Context, namedFactories []NamedUserProjectBindingReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := UserProjectBindingObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &kubermaticv1.ConstraintTemplate{}, false); err != nil {
-			return fmt.Errorf("failed to ensure ConstraintTemplate %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.UserProjectBinding{}, false); err != nil {
+			return fmt.Errorf("failed to ensure UserProjectBinding %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// KubermaticV1ProjectCreator defines an interface to create/update Projects
-type KubermaticV1ProjectCreator = func(existing *kubermaticv1.Project) (*kubermaticv1.Project, error)
+// UserSSHKeyReconciler defines an interface to create/update UserSSHKeys.
+type UserSSHKeyReconciler = func(existing *kubermaticv1.UserSSHKey) (*kubermaticv1.UserSSHKey, error)
 
-// NamedKubermaticV1ProjectCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedKubermaticV1ProjectCreatorGetter = func() (name string, create KubermaticV1ProjectCreator)
+// NamedUserSSHKeyReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedUserSSHKeyReconcilerFactory = func() (name string, reconciler UserSSHKeyReconciler)
 
-// KubermaticV1ProjectObjectWrapper adds a wrapper so the KubermaticV1ProjectCreator matches ObjectCreator.
+// UserSSHKeyObjectWrapper adds a wrapper so the UserSSHKeyReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func KubermaticV1ProjectObjectWrapper(create KubermaticV1ProjectCreator) ObjectCreator {
+func UserSSHKeyObjectWrapper(reconciler UserSSHKeyReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*kubermaticv1.Project))
+			return reconciler(existing.(*kubermaticv1.UserSSHKey))
 		}
-		return create(&kubermaticv1.Project{})
+		return reconciler(&kubermaticv1.UserSSHKey{})
 	}
 }
 
-// ReconcileKubermaticV1Projects will create and update the KubermaticV1Projects coming from the passed KubermaticV1ProjectCreator slice
-func ReconcileKubermaticV1Projects(ctx context.Context, namedGetters []NamedKubermaticV1ProjectCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := KubermaticV1ProjectObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileUserSSHKeys will create and update the UserSSHKeys coming from the passed UserSSHKeyReconciler slice.
+func ReconcileUserSSHKeys(ctx context.Context, namedFactories []NamedUserSSHKeyReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := UserSSHKeyObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &kubermaticv1.Project{}, false); err != nil {
-			return fmt.Errorf("failed to ensure Project %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kubermaticv1.UserSSHKey{}, false); err != nil {
+			return fmt.Errorf("failed to ensure UserSSHKey %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// KubermaticV1UserProjectBindingCreator defines an interface to create/update UserProjectBindings
-type KubermaticV1UserProjectBindingCreator = func(existing *kubermaticv1.UserProjectBinding) (*kubermaticv1.UserProjectBinding, error)
+// ApplicationDefinitionReconciler defines an interface to create/update ApplicationDefinitions.
+type ApplicationDefinitionReconciler = func(existing *appskubermaticv1.ApplicationDefinition) (*appskubermaticv1.ApplicationDefinition, error)
 
-// NamedKubermaticV1UserProjectBindingCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedKubermaticV1UserProjectBindingCreatorGetter = func() (name string, create KubermaticV1UserProjectBindingCreator)
+// NamedApplicationDefinitionReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedApplicationDefinitionReconcilerFactory = func() (name string, reconciler ApplicationDefinitionReconciler)
 
-// KubermaticV1UserProjectBindingObjectWrapper adds a wrapper so the KubermaticV1UserProjectBindingCreator matches ObjectCreator.
+// ApplicationDefinitionObjectWrapper adds a wrapper so the ApplicationDefinitionReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func KubermaticV1UserProjectBindingObjectWrapper(create KubermaticV1UserProjectBindingCreator) ObjectCreator {
+func ApplicationDefinitionObjectWrapper(reconciler ApplicationDefinitionReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*kubermaticv1.UserProjectBinding))
+			return reconciler(existing.(*appskubermaticv1.ApplicationDefinition))
 		}
-		return create(&kubermaticv1.UserProjectBinding{})
+		return reconciler(&appskubermaticv1.ApplicationDefinition{})
 	}
 }
 
-// ReconcileKubermaticV1UserProjectBindings will create and update the KubermaticV1UserProjectBindings coming from the passed KubermaticV1UserProjectBindingCreator slice
-func ReconcileKubermaticV1UserProjectBindings(ctx context.Context, namedGetters []NamedKubermaticV1UserProjectBindingCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := KubermaticV1UserProjectBindingObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileApplicationDefinitions will create and update the ApplicationDefinitions coming from the passed ApplicationDefinitionReconciler slice.
+func ReconcileApplicationDefinitions(ctx context.Context, namedFactories []NamedApplicationDefinitionReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := ApplicationDefinitionObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &kubermaticv1.UserProjectBinding{}, false); err != nil {
-			return fmt.Errorf("failed to ensure UserProjectBinding %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &appskubermaticv1.ApplicationDefinition{}, false); err != nil {
+			return fmt.Errorf("failed to ensure ApplicationDefinition %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// KubermaticV1ConstraintCreator defines an interface to create/update Constraints
-type KubermaticV1ConstraintCreator = func(existing *kubermaticv1.Constraint) (*kubermaticv1.Constraint, error)
+// ApplicationInstallationReconciler defines an interface to create/update ApplicationInstallations.
+type ApplicationInstallationReconciler = func(existing *appskubermaticv1.ApplicationInstallation) (*appskubermaticv1.ApplicationInstallation, error)
 
-// NamedKubermaticV1ConstraintCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedKubermaticV1ConstraintCreatorGetter = func() (name string, create KubermaticV1ConstraintCreator)
+// NamedApplicationInstallationReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedApplicationInstallationReconcilerFactory = func() (name string, reconciler ApplicationInstallationReconciler)
 
-// KubermaticV1ConstraintObjectWrapper adds a wrapper so the KubermaticV1ConstraintCreator matches ObjectCreator.
+// ApplicationInstallationObjectWrapper adds a wrapper so the ApplicationInstallationReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func KubermaticV1ConstraintObjectWrapper(create KubermaticV1ConstraintCreator) ObjectCreator {
+func ApplicationInstallationObjectWrapper(reconciler ApplicationInstallationReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*kubermaticv1.Constraint))
+			return reconciler(existing.(*appskubermaticv1.ApplicationInstallation))
 		}
-		return create(&kubermaticv1.Constraint{})
+		return reconciler(&appskubermaticv1.ApplicationInstallation{})
 	}
 }
 
-// ReconcileKubermaticV1Constraints will create and update the KubermaticV1Constraints coming from the passed KubermaticV1ConstraintCreator slice
-func ReconcileKubermaticV1Constraints(ctx context.Context, namedGetters []NamedKubermaticV1ConstraintCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := KubermaticV1ConstraintObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileApplicationInstallations will create and update the ApplicationInstallations coming from the passed ApplicationInstallationReconciler slice.
+func ReconcileApplicationInstallations(ctx context.Context, namedFactories []NamedApplicationInstallationReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := ApplicationInstallationObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &kubermaticv1.Constraint{}, false); err != nil {
-			return fmt.Errorf("failed to ensure Constraint %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &appskubermaticv1.ApplicationInstallation{}, false); err != nil {
+			return fmt.Errorf("failed to ensure ApplicationInstallation %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// KubermaticV1UserCreator defines an interface to create/update Users
-type KubermaticV1UserCreator = func(existing *kubermaticv1.User) (*kubermaticv1.User, error)
+// GatekeeperConstraintTemplateReconciler defines an interface to create/update ConstraintTemplates.
+type GatekeeperConstraintTemplateReconciler = func(existing *gatekeeperv1.ConstraintTemplate) (*gatekeeperv1.ConstraintTemplate, error)
 
-// NamedKubermaticV1UserCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedKubermaticV1UserCreatorGetter = func() (name string, create KubermaticV1UserCreator)
+// NamedGatekeeperConstraintTemplateReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedGatekeeperConstraintTemplateReconcilerFactory = func() (name string, reconciler GatekeeperConstraintTemplateReconciler)
 
-// KubermaticV1UserObjectWrapper adds a wrapper so the KubermaticV1UserCreator matches ObjectCreator.
+// GatekeeperConstraintTemplateObjectWrapper adds a wrapper so the GatekeeperConstraintTemplateReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func KubermaticV1UserObjectWrapper(create KubermaticV1UserCreator) ObjectCreator {
+func GatekeeperConstraintTemplateObjectWrapper(reconciler GatekeeperConstraintTemplateReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*kubermaticv1.User))
+			return reconciler(existing.(*gatekeeperv1.ConstraintTemplate))
 		}
-		return create(&kubermaticv1.User{})
+		return reconciler(&gatekeeperv1.ConstraintTemplate{})
 	}
 }
 
-// ReconcileKubermaticV1Users will create and update the KubermaticV1Users coming from the passed KubermaticV1UserCreator slice
-func ReconcileKubermaticV1Users(ctx context.Context, namedGetters []NamedKubermaticV1UserCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := KubermaticV1UserObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileGatekeeperConstraintTemplates will create and update the GatekeeperConstraintTemplates coming from the passed GatekeeperConstraintTemplateReconciler slice.
+func ReconcileGatekeeperConstraintTemplates(ctx context.Context, namedFactories []NamedGatekeeperConstraintTemplateReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := GatekeeperConstraintTemplateObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &kubermaticv1.User{}, false); err != nil {
-			return fmt.Errorf("failed to ensure User %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &gatekeeperv1.ConstraintTemplate{}, false); err != nil {
+			return fmt.Errorf("failed to ensure ConstraintTemplate %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// KubermaticV1ClusterTemplateCreator defines an interface to create/update ClusterTemplates
-type KubermaticV1ClusterTemplateCreator = func(existing *kubermaticv1.ClusterTemplate) (*kubermaticv1.ClusterTemplate, error)
+// OperatingSystemProfileReconciler defines an interface to create/update OperatingSystemProfiles.
+type OperatingSystemProfileReconciler = func(existing *osmv1alpha1.OperatingSystemProfile) (*osmv1alpha1.OperatingSystemProfile, error)
 
-// NamedKubermaticV1ClusterTemplateCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedKubermaticV1ClusterTemplateCreatorGetter = func() (name string, create KubermaticV1ClusterTemplateCreator)
+// NamedOperatingSystemProfileReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedOperatingSystemProfileReconcilerFactory = func() (name string, reconciler OperatingSystemProfileReconciler)
 
-// KubermaticV1ClusterTemplateObjectWrapper adds a wrapper so the KubermaticV1ClusterTemplateCreator matches ObjectCreator.
+// OperatingSystemProfileObjectWrapper adds a wrapper so the OperatingSystemProfileReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func KubermaticV1ClusterTemplateObjectWrapper(create KubermaticV1ClusterTemplateCreator) ObjectCreator {
+func OperatingSystemProfileObjectWrapper(reconciler OperatingSystemProfileReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*kubermaticv1.ClusterTemplate))
+			return reconciler(existing.(*osmv1alpha1.OperatingSystemProfile))
 		}
-		return create(&kubermaticv1.ClusterTemplate{})
+		return reconciler(&osmv1alpha1.OperatingSystemProfile{})
 	}
 }
 
-// ReconcileKubermaticV1ClusterTemplates will create and update the KubermaticV1ClusterTemplates coming from the passed KubermaticV1ClusterTemplateCreator slice
-func ReconcileKubermaticV1ClusterTemplates(ctx context.Context, namedGetters []NamedKubermaticV1ClusterTemplateCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := KubermaticV1ClusterTemplateObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileOperatingSystemProfiles will create and update the OperatingSystemProfiles coming from the passed OperatingSystemProfileReconciler slice.
+func ReconcileOperatingSystemProfiles(ctx context.Context, namedFactories []NamedOperatingSystemProfileReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := OperatingSystemProfileObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &kubermaticv1.ClusterTemplate{}, false); err != nil {
-			return fmt.Errorf("failed to ensure ClusterTemplate %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &osmv1alpha1.OperatingSystemProfile{}, false); err != nil {
+			return fmt.Errorf("failed to ensure OperatingSystemProfile %s/%s: %w", namespace, name, err)
 		}
 	}
 
 	return nil
 }
 
-// NetworkPolicyCreator defines an interface to create/update NetworkPolicys
-type NetworkPolicyCreator = func(existing *networkingv1.NetworkPolicy) (*networkingv1.NetworkPolicy, error)
+// OperatingSystemConfigReconciler defines an interface to create/update OperatingSystemConfigs.
+type OperatingSystemConfigReconciler = func(existing *osmv1alpha1.OperatingSystemConfig) (*osmv1alpha1.OperatingSystemConfig, error)
 
-// NamedNetworkPolicyCreatorGetter returns the name of the resource and the corresponding creator function
-type NamedNetworkPolicyCreatorGetter = func() (name string, create NetworkPolicyCreator)
+// NamedOperatingSystemConfigReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedOperatingSystemConfigReconcilerFactory = func() (name string, reconciler OperatingSystemConfigReconciler)
 
-// NetworkPolicyObjectWrapper adds a wrapper so the NetworkPolicyCreator matches ObjectCreator.
+// OperatingSystemConfigObjectWrapper adds a wrapper so the OperatingSystemConfigReconciler matches ObjectReconciler.
 // This is needed as Go does not support function interface matching.
-func NetworkPolicyObjectWrapper(create NetworkPolicyCreator) ObjectCreator {
+func OperatingSystemConfigObjectWrapper(reconciler OperatingSystemConfigReconciler) reconciling.ObjectReconciler {
 	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
 		if existing != nil {
-			return create(existing.(*networkingv1.NetworkPolicy))
+			return reconciler(existing.(*osmv1alpha1.OperatingSystemConfig))
 		}
-		return create(&networkingv1.NetworkPolicy{})
+		return reconciler(&osmv1alpha1.OperatingSystemConfig{})
 	}
 }
 
-// ReconcileNetworkPolicies will create and update the NetworkPolicies coming from the passed NetworkPolicyCreator slice
-func ReconcileNetworkPolicies(ctx context.Context, namedGetters []NamedNetworkPolicyCreatorGetter, namespace string, client ctrlruntimeclient.Client, objectModifiers ...ObjectModifier) error {
-	for _, get := range namedGetters {
-		name, create := get()
-		createObject := NetworkPolicyObjectWrapper(create)
-		createObject = createWithNamespace(createObject, namespace)
-		createObject = createWithName(createObject, name)
+// ReconcileOperatingSystemConfigs will create and update the OperatingSystemConfigs coming from the passed OperatingSystemConfigReconciler slice.
+func ReconcileOperatingSystemConfigs(ctx context.Context, namedFactories []NamedOperatingSystemConfigReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := OperatingSystemConfigObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
 
 		for _, objectModifier := range objectModifiers {
-			createObject = objectModifier(createObject)
+			reconcileObject = objectModifier(reconcileObject)
 		}
 
-		if err := EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, createObject, client, &networkingv1.NetworkPolicy{}, false); err != nil {
-			return fmt.Errorf("failed to ensure NetworkPolicy %s/%s: %v", namespace, name, err)
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &osmv1alpha1.OperatingSystemConfig{}, false); err != nil {
+			return fmt.Errorf("failed to ensure OperatingSystemConfig %s/%s: %w", namespace, name, err)
+		}
+	}
+
+	return nil
+}
+
+// VirtualMachineInstancetypeReconciler defines an interface to create/update VirtualMachineInstancetypes.
+type VirtualMachineInstancetypeReconciler = func(existing *instancetypev1beta1.VirtualMachineInstancetype) (*instancetypev1beta1.VirtualMachineInstancetype, error)
+
+// NamedVirtualMachineInstancetypeReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedVirtualMachineInstancetypeReconcilerFactory = func() (name string, reconciler VirtualMachineInstancetypeReconciler)
+
+// VirtualMachineInstancetypeObjectWrapper adds a wrapper so the VirtualMachineInstancetypeReconciler matches ObjectReconciler.
+// This is needed as Go does not support function interface matching.
+func VirtualMachineInstancetypeObjectWrapper(reconciler VirtualMachineInstancetypeReconciler) reconciling.ObjectReconciler {
+	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
+		if existing != nil {
+			return reconciler(existing.(*instancetypev1beta1.VirtualMachineInstancetype))
+		}
+		return reconciler(&instancetypev1beta1.VirtualMachineInstancetype{})
+	}
+}
+
+// ReconcileVirtualMachineInstancetypes will create and update the VirtualMachineInstancetypes coming from the passed VirtualMachineInstancetypeReconciler slice.
+func ReconcileVirtualMachineInstancetypes(ctx context.Context, namedFactories []NamedVirtualMachineInstancetypeReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := VirtualMachineInstancetypeObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
+
+		for _, objectModifier := range objectModifiers {
+			reconcileObject = objectModifier(reconcileObject)
+		}
+
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &instancetypev1beta1.VirtualMachineInstancetype{}, false); err != nil {
+			return fmt.Errorf("failed to ensure VirtualMachineInstancetype %s/%s: %w", namespace, name, err)
+		}
+	}
+
+	return nil
+}
+
+// VirtualMachinePreferenceReconciler defines an interface to create/update VirtualMachinePreferences.
+type VirtualMachinePreferenceReconciler = func(existing *instancetypev1beta1.VirtualMachinePreference) (*instancetypev1beta1.VirtualMachinePreference, error)
+
+// NamedVirtualMachinePreferenceReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedVirtualMachinePreferenceReconcilerFactory = func() (name string, reconciler VirtualMachinePreferenceReconciler)
+
+// VirtualMachinePreferenceObjectWrapper adds a wrapper so the VirtualMachinePreferenceReconciler matches ObjectReconciler.
+// This is needed as Go does not support function interface matching.
+func VirtualMachinePreferenceObjectWrapper(reconciler VirtualMachinePreferenceReconciler) reconciling.ObjectReconciler {
+	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
+		if existing != nil {
+			return reconciler(existing.(*instancetypev1beta1.VirtualMachinePreference))
+		}
+		return reconciler(&instancetypev1beta1.VirtualMachinePreference{})
+	}
+}
+
+// ReconcileVirtualMachinePreferences will create and update the VirtualMachinePreferences coming from the passed VirtualMachinePreferenceReconciler slice.
+func ReconcileVirtualMachinePreferences(ctx context.Context, namedFactories []NamedVirtualMachinePreferenceReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := VirtualMachinePreferenceObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
+
+		for _, objectModifier := range objectModifiers {
+			reconcileObject = objectModifier(reconcileObject)
+		}
+
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &instancetypev1beta1.VirtualMachinePreference{}, false); err != nil {
+			return fmt.Errorf("failed to ensure VirtualMachinePreference %s/%s: %w", namespace, name, err)
+		}
+	}
+
+	return nil
+}
+
+// DataVolumeReconciler defines an interface to create/update DataVolumes.
+type DataVolumeReconciler = func(existing *cdiv1beta1.DataVolume) (*cdiv1beta1.DataVolume, error)
+
+// NamedDataVolumeReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedDataVolumeReconcilerFactory = func() (name string, reconciler DataVolumeReconciler)
+
+// DataVolumeObjectWrapper adds a wrapper so the DataVolumeReconciler matches ObjectReconciler.
+// This is needed as Go does not support function interface matching.
+func DataVolumeObjectWrapper(reconciler DataVolumeReconciler) reconciling.ObjectReconciler {
+	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
+		if existing != nil {
+			return reconciler(existing.(*cdiv1beta1.DataVolume))
+		}
+		return reconciler(&cdiv1beta1.DataVolume{})
+	}
+}
+
+// ReconcileDataVolumes will create and update the DataVolumes coming from the passed DataVolumeReconciler slice.
+func ReconcileDataVolumes(ctx context.Context, namedFactories []NamedDataVolumeReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := DataVolumeObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
+
+		for _, objectModifier := range objectModifiers {
+			reconcileObject = objectModifier(reconcileObject)
+		}
+
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &cdiv1beta1.DataVolume{}, false); err != nil {
+			return fmt.Errorf("failed to ensure DataVolume %s/%s: %w", namespace, name, err)
+		}
+	}
+
+	return nil
+}
+
+// BackupStorageLocationReconciler defines an interface to create/update BackupStorageLocations.
+type BackupStorageLocationReconciler = func(existing *velerov1.BackupStorageLocation) (*velerov1.BackupStorageLocation, error)
+
+// NamedBackupStorageLocationReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedBackupStorageLocationReconcilerFactory = func() (name string, reconciler BackupStorageLocationReconciler)
+
+// BackupStorageLocationObjectWrapper adds a wrapper so the BackupStorageLocationReconciler matches ObjectReconciler.
+// This is needed as Go does not support function interface matching.
+func BackupStorageLocationObjectWrapper(reconciler BackupStorageLocationReconciler) reconciling.ObjectReconciler {
+	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
+		if existing != nil {
+			return reconciler(existing.(*velerov1.BackupStorageLocation))
+		}
+		return reconciler(&velerov1.BackupStorageLocation{})
+	}
+}
+
+// ReconcileBackupStorageLocations will create and update the BackupStorageLocations coming from the passed BackupStorageLocationReconciler slice.
+func ReconcileBackupStorageLocations(ctx context.Context, namedFactories []NamedBackupStorageLocationReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := BackupStorageLocationObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
+
+		for _, objectModifier := range objectModifiers {
+			reconcileObject = objectModifier(reconcileObject)
+		}
+
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &velerov1.BackupStorageLocation{}, false); err != nil {
+			return fmt.Errorf("failed to ensure BackupStorageLocation %s/%s: %w", namespace, name, err)
+		}
+	}
+
+	return nil
+}
+
+// KyvernoClusterPolicyReconciler defines an interface to create/update ClusterPolicies.
+type KyvernoClusterPolicyReconciler = func(existing *kyvernov1.ClusterPolicy) (*kyvernov1.ClusterPolicy, error)
+
+// NamedKyvernoClusterPolicyReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedKyvernoClusterPolicyReconcilerFactory = func() (name string, reconciler KyvernoClusterPolicyReconciler)
+
+// KyvernoClusterPolicyObjectWrapper adds a wrapper so the KyvernoClusterPolicyReconciler matches ObjectReconciler.
+// This is needed as Go does not support function interface matching.
+func KyvernoClusterPolicyObjectWrapper(reconciler KyvernoClusterPolicyReconciler) reconciling.ObjectReconciler {
+	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
+		if existing != nil {
+			return reconciler(existing.(*kyvernov1.ClusterPolicy))
+		}
+		return reconciler(&kyvernov1.ClusterPolicy{})
+	}
+}
+
+// ReconcileKyvernoClusterPolicies will create and update the KyvernoClusterPolicies coming from the passed KyvernoClusterPolicyReconciler slice.
+func ReconcileKyvernoClusterPolicies(ctx context.Context, namedFactories []NamedKyvernoClusterPolicyReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := KyvernoClusterPolicyObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
+
+		for _, objectModifier := range objectModifiers {
+			reconcileObject = objectModifier(reconcileObject)
+		}
+
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kyvernov1.ClusterPolicy{}, false); err != nil {
+			return fmt.Errorf("failed to ensure ClusterPolicy %s/%s: %w", namespace, name, err)
+		}
+	}
+
+	return nil
+}
+
+// KyvernoPolicyReconciler defines an interface to create/update Policies.
+type KyvernoPolicyReconciler = func(existing *kyvernov1.Policy) (*kyvernov1.Policy, error)
+
+// NamedKyvernoPolicyReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedKyvernoPolicyReconcilerFactory = func() (name string, reconciler KyvernoPolicyReconciler)
+
+// KyvernoPolicyObjectWrapper adds a wrapper so the KyvernoPolicyReconciler matches ObjectReconciler.
+// This is needed as Go does not support function interface matching.
+func KyvernoPolicyObjectWrapper(reconciler KyvernoPolicyReconciler) reconciling.ObjectReconciler {
+	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
+		if existing != nil {
+			return reconciler(existing.(*kyvernov1.Policy))
+		}
+		return reconciler(&kyvernov1.Policy{})
+	}
+}
+
+// ReconcileKyvernoPolicies will create and update the KyvernoPolicies coming from the passed KyvernoPolicyReconciler slice.
+func ReconcileKyvernoPolicies(ctx context.Context, namedFactories []NamedKyvernoPolicyReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := KyvernoPolicyObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
+
+		for _, objectModifier := range objectModifiers {
+			reconcileObject = objectModifier(reconcileObject)
+		}
+
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &kyvernov1.Policy{}, false); err != nil {
+			return fmt.Errorf("failed to ensure Policy %s/%s: %w", namespace, name, err)
+		}
+	}
+
+	return nil
+}
+
+// GatewayAPIGatewayReconciler defines an interface to create/update Gateways.
+type GatewayAPIGatewayReconciler = func(existing *gatewayapiv1.Gateway) (*gatewayapiv1.Gateway, error)
+
+// NamedGatewayAPIGatewayReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedGatewayAPIGatewayReconcilerFactory = func() (name string, reconciler GatewayAPIGatewayReconciler)
+
+// GatewayAPIGatewayObjectWrapper adds a wrapper so the GatewayAPIGatewayReconciler matches ObjectReconciler.
+// This is needed as Go does not support function interface matching.
+func GatewayAPIGatewayObjectWrapper(reconciler GatewayAPIGatewayReconciler) reconciling.ObjectReconciler {
+	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
+		if existing != nil {
+			return reconciler(existing.(*gatewayapiv1.Gateway))
+		}
+		return reconciler(&gatewayapiv1.Gateway{})
+	}
+}
+
+// ReconcileGatewayAPIGateways will create and update the GatewayAPIGateways coming from the passed GatewayAPIGatewayReconciler slice.
+func ReconcileGatewayAPIGateways(ctx context.Context, namedFactories []NamedGatewayAPIGatewayReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := GatewayAPIGatewayObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
+
+		for _, objectModifier := range objectModifiers {
+			reconcileObject = objectModifier(reconcileObject)
+		}
+
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &gatewayapiv1.Gateway{}, false); err != nil {
+			return fmt.Errorf("failed to ensure Gateway %s/%s: %w", namespace, name, err)
+		}
+	}
+
+	return nil
+}
+
+// GatewayAPIGatewayClassReconciler defines an interface to create/update GatewayClasss.
+type GatewayAPIGatewayClassReconciler = func(existing *gatewayapiv1.GatewayClass) (*gatewayapiv1.GatewayClass, error)
+
+// NamedGatewayAPIGatewayClassReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedGatewayAPIGatewayClassReconcilerFactory = func() (name string, reconciler GatewayAPIGatewayClassReconciler)
+
+// GatewayAPIGatewayClassObjectWrapper adds a wrapper so the GatewayAPIGatewayClassReconciler matches ObjectReconciler.
+// This is needed as Go does not support function interface matching.
+func GatewayAPIGatewayClassObjectWrapper(reconciler GatewayAPIGatewayClassReconciler) reconciling.ObjectReconciler {
+	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
+		if existing != nil {
+			return reconciler(existing.(*gatewayapiv1.GatewayClass))
+		}
+		return reconciler(&gatewayapiv1.GatewayClass{})
+	}
+}
+
+// ReconcileGatewayAPIGatewayClasss will create and update the GatewayAPIGatewayClasss coming from the passed GatewayAPIGatewayClassReconciler slice.
+func ReconcileGatewayAPIGatewayClasss(ctx context.Context, namedFactories []NamedGatewayAPIGatewayClassReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := GatewayAPIGatewayClassObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
+
+		for _, objectModifier := range objectModifiers {
+			reconcileObject = objectModifier(reconcileObject)
+		}
+
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &gatewayapiv1.GatewayClass{}, false); err != nil {
+			return fmt.Errorf("failed to ensure GatewayClass %s/%s: %w", namespace, name, err)
+		}
+	}
+
+	return nil
+}
+
+// GatewayAPIHTTPRouteReconciler defines an interface to create/update HTTPRoutes.
+type GatewayAPIHTTPRouteReconciler = func(existing *gatewayapiv1.HTTPRoute) (*gatewayapiv1.HTTPRoute, error)
+
+// NamedGatewayAPIHTTPRouteReconcilerFactory returns the name of the resource and the corresponding Reconciler function.
+type NamedGatewayAPIHTTPRouteReconcilerFactory = func() (name string, reconciler GatewayAPIHTTPRouteReconciler)
+
+// GatewayAPIHTTPRouteObjectWrapper adds a wrapper so the GatewayAPIHTTPRouteReconciler matches ObjectReconciler.
+// This is needed as Go does not support function interface matching.
+func GatewayAPIHTTPRouteObjectWrapper(reconciler GatewayAPIHTTPRouteReconciler) reconciling.ObjectReconciler {
+	return func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
+		if existing != nil {
+			return reconciler(existing.(*gatewayapiv1.HTTPRoute))
+		}
+		return reconciler(&gatewayapiv1.HTTPRoute{})
+	}
+}
+
+// ReconcileGatewayAPIHTTPRoutes will create and update the GatewayAPIHTTPRoutes coming from the passed GatewayAPIHTTPRouteReconciler slice.
+func ReconcileGatewayAPIHTTPRoutes(ctx context.Context, namedFactories []NamedGatewayAPIHTTPRouteReconcilerFactory, namespace string, client ctrlruntimeclient.Client, objectModifiers ...reconciling.ObjectModifier) error {
+	for _, factory := range namedFactories {
+		name, reconciler := factory()
+		reconcileObject := GatewayAPIHTTPRouteObjectWrapper(reconciler)
+		reconcileObject = reconciling.CreateWithNamespace(reconcileObject, namespace)
+		reconcileObject = reconciling.CreateWithName(reconcileObject, name)
+
+		for _, objectModifier := range objectModifiers {
+			reconcileObject = objectModifier(reconcileObject)
+		}
+
+		if err := reconciling.EnsureNamedObject(ctx, types.NamespacedName{Namespace: namespace, Name: name}, reconcileObject, client, &gatewayapiv1.HTTPRoute{}, false); err != nil {
+			return fmt.Errorf("failed to ensure HTTPRoute %s/%s: %w", namespace, name, err)
 		}
 	}
 

@@ -19,17 +19,16 @@ package rbac
 import (
 	"context"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	"go.uber.org/zap"
+
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/client-go/util/workqueue"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
@@ -38,9 +37,9 @@ const (
 )
 
 type projectController struct {
-	projectQueue workqueue.RateLimitingInterface
-	metrics      *Metrics
+	metrics *Metrics
 
+	log              *zap.SugaredLogger
 	projectResources []projectResource
 	client           ctrlruntimeclient.Client
 	restMapper       meta.RESTMapper
@@ -51,15 +50,15 @@ type projectController struct {
 // managing RBAC roles for project's
 
 // The controller will also set proper ownership chain through OwnerReferences
-// so that whenever a project is deleted dependants object will be garbage collected.
-func newProjectRBACController(ctx context.Context, metrics *Metrics, mgr manager.Manager, seedManagerMap map[string]manager.Manager, resources []projectResource, workerPredicate predicate.Predicate) error {
+// so that whenever a project is deleted dependent object will be garbage collected.
+func newProjectRBACController(ctx context.Context, metrics *Metrics, mgr manager.Manager, seedManagerMap map[string]manager.Manager, log *zap.SugaredLogger, resources []projectResource, workerPredicate predicate.Predicate) error {
 	seedClientMap := make(map[string]ctrlruntimeclient.Client)
 	for k, v := range seedManagerMap {
 		seedClientMap[k] = v.GetClient()
 	}
 
 	c := &projectController{
-		projectQueue:     workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "rbac_generator_for_project"),
+		log:              log,
 		metrics:          metrics,
 		projectResources: resources,
 		client:           mgr.GetClient(),
@@ -68,25 +67,14 @@ func newProjectRBACController(ctx context.Context, metrics *Metrics, mgr manager
 	}
 
 	// Create a new controller
-	cc, err := controller.New("rbac_generator_for_project", mgr, controller.Options{Reconciler: c})
-	if err != nil {
-		return err
-	}
+	_, err := builder.ControllerManagedBy(mgr).
+		Named("rbac_generator_for_project").
+		For(&kubermaticv1.Project{}, builder.WithPredicates(workerPredicate)).
+		Build(c)
 
-	// Watch for changes to UserProjectBinding
-	err = cc.Watch(&source.Kind{Type: &kubermaticv1.Project{}}, &handler.EnqueueRequestForObject{}, workerPredicate)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }
 
 func (c *projectController) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-	err := c.sync(ctx, req.NamespacedName)
-	if err != nil {
-		return reconcile.Result{}, err
-	}
-
-	return reconcile.Result{}, nil
+	return reconcile.Result{}, c.sync(ctx, req.NamespacedName)
 }

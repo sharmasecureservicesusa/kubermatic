@@ -1,4 +1,5 @@
-// +build tools
+//go:build tools
+
 /*
 Copyright 2020 The Kubermatic Kubernetes Platform contributors.
 
@@ -18,7 +19,7 @@ limitations under the License.
 package tools
 
 import (
-	_ "github.com/go-swagger/go-swagger/cmd/swagger"
+	_ "k8c.io/reconciler/cmd/reconciler-gen"
 
 	_ "k8s.io/code-generator"
 	_ "k8s.io/code-generator/cmd/client-gen"
@@ -27,4 +28,5 @@ import (
 	_ "k8s.io/code-generator/cmd/defaulter-gen"
 	_ "k8s.io/code-generator/cmd/informer-gen"
 	_ "k8s.io/code-generator/cmd/lister-gen"
+	_ "sigs.k8s.io/controller-tools/cmd/controller-gen"
 )

@@ -18,23 +18,20 @@ package masterconstraintsynchronizer
 
 import (
 	"context"
-	"reflect"
 	"testing"
 	"time"
 
-	v1 "k8c.io/kubermatic/v2/pkg/api/v1"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	"k8c.io/kubermatic/v2/pkg/handler/test"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
+	"k8c.io/kubermatic/v2/pkg/test/generator"
 
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/tools/record"
-	"k8s.io/utils/diff"
+	"k8s.io/client-go/tools/events"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -44,7 +41,6 @@ const (
 )
 
 func TestReconcile(t *testing.T) {
-
 	testCases := []struct {
 		name                 string
 		namespacedName       types.NamespacedName
@@ -60,14 +56,12 @@ func TestReconcile(t *testing.T) {
 				Name:      constraintName,
 			},
 			expectedConstraint: genConstraint(constraintName, "namespace", kind, false),
-			masterClient: fakectrlruntimeclient.
+			masterClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
-				WithObjects(genConstraint(constraintName, "namespace", kind, false), test.GenTestSeed()).
+				WithObjects(genConstraint(constraintName, "namespace", kind, false), generator.GenTestSeed()).
 				Build(),
-			seedClient: fakectrlruntimeclient.
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				Build(),
 		},
 		{
@@ -77,14 +71,12 @@ func TestReconcile(t *testing.T) {
 				Name:      constraintName,
 			},
 			expectedGetErrStatus: metav1.StatusReasonNotFound,
-			masterClient: fakectrlruntimeclient.
+			masterClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
-				WithObjects(genConstraint(constraintName, "namespace", kind, true), test.GenTestSeed()).
+				WithObjects(genConstraint(constraintName, "namespace", kind, true), generator.GenTestSeed()).
 				Build(),
-			seedClient: fakectrlruntimeclient.
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				WithObjects(genConstraint(constraintName, "namespace", kind, false)).
 				Build(),
 		},
@@ -95,7 +87,7 @@ func TestReconcile(t *testing.T) {
 			ctx := context.Background()
 			r := &reconciler{
 				log:          kubermaticlog.Logger,
-				recorder:     &record.FakeRecorder{},
+				recorder:     &events.FakeRecorder{},
 				masterClient: tc.masterClient,
 				seedClients:  map[string]ctrlruntimeclient.Client{"first": tc.seedClient},
 			}
@@ -112,8 +104,8 @@ func TestReconcile(t *testing.T) {
 					t.Fatalf("expected error status %s, instead got ct: %v", tc.expectedGetErrStatus, constraint)
 				}
 
-				if tc.expectedGetErrStatus != errors.ReasonForError(err) {
-					t.Fatalf("Expected error status %s differs from the expected one %s", tc.expectedGetErrStatus, errors.ReasonForError(err))
+				if tc.expectedGetErrStatus != apierrors.ReasonForError(err) {
+					t.Fatalf("Expected error status %s differs from the expected one %s", tc.expectedGetErrStatus, apierrors.ReasonForError(err))
 				}
 				return
 			}
@@ -122,23 +114,22 @@ func TestReconcile(t *testing.T) {
 				t.Fatalf("failed to get constraint: %v", err)
 			}
 
-			if !reflect.DeepEqual(constraint.Spec, tc.expectedConstraint.Spec) {
-				t.Fatalf(" diff: %s", diff.ObjectGoPrintSideBySide(constraint, tc.expectedConstraint))
-			}
+			constraint.ResourceVersion = tc.expectedConstraint.ResourceVersion
+			constraint.Namespace = tc.expectedConstraint.Namespace
 
-			if !reflect.DeepEqual(constraint.Name, tc.expectedConstraint.Name) {
-				t.Fatalf(" diff: %s", diff.ObjectGoPrintSideBySide(constraint, tc.expectedConstraint))
+			if !diff.SemanticallyEqual(tc.expectedConstraint, constraint) {
+				t.Fatalf("Objects differ:\n%v", diff.ObjectDiff(tc.expectedConstraint, constraint))
 			}
 		})
 	}
 }
 
-func genConstraint(name, namespace, kind string, delete bool) *kubermaticv1.Constraint {
-	constraint := test.GenConstraint(name, namespace, kind)
-	if delete {
+func genConstraint(name, namespace, kind string, deleted bool) *kubermaticv1.Constraint {
+	constraint := generator.GenConstraint(name, namespace, kind)
+	if deleted {
 		deleteTime := metav1.NewTime(time.Now())
 		constraint.DeletionTimestamp = &deleteTime
-		constraint.Finalizers = append(constraint.Finalizers, v1.GatekeeperSeedConstraintCleanupFinalizer)
+		constraint.Finalizers = append(constraint.Finalizers, cleanupFinalizer)
 	}
 
 	return constraint

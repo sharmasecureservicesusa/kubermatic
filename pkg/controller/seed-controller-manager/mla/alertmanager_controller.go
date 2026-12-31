@@ -20,39 +20,40 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"reflect"
 	"time"
 
 	"go.uber.org/zap"
-	"gopkg.in/yaml.v2"
+	"gopkg.in/yaml.v3"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	kubermaticv1helper "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1/helper"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/controller/util"
 	"k8c.io/kubermatic/v2/pkg/kubernetes"
+	kubernetesprovider "k8c.io/kubermatic/v2/pkg/provider/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	controllerruntime "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
-	alertmanagerFinalizer        = "kubermatic.io/alertmanager"
-	alertmanagerConfigEndpoint   = "/api/v1/alerts"
-	alertmanagerTenantHeaderName = "X-Scope-OrgID"
+	alertmanagerFinalizer        = "kubermatic.k8c.io/alertmanager"
+	AlertmanagerConfigEndpoint   = "/api/v1/alerts"
+	AlertmanagerTenantHeaderName = "X-Scope-OrgID"
 )
 
 type alertmanagerReconciler struct {
@@ -60,7 +61,7 @@ type alertmanagerReconciler struct {
 
 	log        *zap.SugaredLogger
 	workerName string
-	recorder   record.EventRecorder
+	recorder   events.EventRecorder
 	versions   kubermatic.Versions
 
 	alertmanagerController *alertmanagerController
@@ -76,75 +77,54 @@ func newAlertmanagerReconciler(
 ) error {
 	log = log.Named(ControllerName)
 	client := mgr.GetClient()
+	subname := "alertmanager"
 
 	reconciler := &alertmanagerReconciler{
 		Client: client,
 
-		log:                    log,
+		log:                    log.Named(subname),
 		workerName:             workerName,
-		recorder:               mgr.GetEventRecorderFor(ControllerName),
+		recorder:               mgr.GetEventRecorder(controllerName(subname)),
 		versions:               versions,
 		alertmanagerController: alertmanagerController,
 	}
 
-	ctrlOptions := controller.Options{
-		Reconciler:              reconciler,
-		MaxConcurrentReconciles: numWorkers,
-	}
-	c, err := controller.New(ControllerName, mgr, ctrlOptions)
-	if err != nil {
-		return err
-	}
-	if err := c.Watch(&source.Kind{Type: &kubermaticv1.Cluster{}}, &handler.EnqueueRequestForObject{}); err != nil {
-		return fmt.Errorf("failed to watch Cluster: %w", err)
-	}
-
-	enqueueClusterForAlertmanager := handler.EnqueueRequestsFromMapFunc(func(a ctrlruntimeclient.Object) []reconcile.Request {
-		clusterList := &kubermaticv1.ClusterList{}
-		if err := client.List(context.Background(), clusterList); err != nil {
-			log.Errorw("Failed to list clusters", zap.Error(err))
-			utilruntime.HandleError(fmt.Errorf("failed to list Clusters: %w", err))
-		}
-		for _, cluster := range clusterList.Items {
-			if cluster.Status.NamespaceName == a.GetNamespace() {
-				return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: cluster.Name}}}
-			}
-		}
-		return []reconcile.Request{}
-	})
-	if err := c.Watch(&source.Kind{Type: &kubermaticv1.Alertmanager{}}, enqueueClusterForAlertmanager); err != nil {
-		return fmt.Errorf("failed to watch Alertmanager: %w", err)
-	}
-	enqueueClusterForSecret := handler.EnqueueRequestsFromMapFunc(func(a ctrlruntimeclient.Object) []reconcile.Request {
-		ctx := context.Background()
+	enqueueClusterForSecret := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, a ctrlruntimeclient.Object) []reconcile.Request {
 		alertmanager := &kubermaticv1.Alertmanager{}
 		if err := client.Get(ctx, types.NamespacedName{
 			Name:      resources.AlertmanagerName,
 			Namespace: a.GetNamespace(),
 		}, alertmanager); err != nil {
-			if errors.IsNotFound(err) {
+			if apierrors.IsNotFound(err) {
 				return []reconcile.Request{}
 			}
-			log.Errorw("Failed to get alertmanager object", zap.Error(err))
 			utilruntime.HandleError(fmt.Errorf("failed to get alertmanager object: %w", err))
 		}
+
 		if alertmanager.Spec.ConfigSecret.Name == a.GetName() {
-			clusterList := &kubermaticv1.ClusterList{}
-			if err := client.List(context.Background(), clusterList); err != nil {
-				log.Errorw("Failed to list clusters", zap.Error(err))
+			cluster, err := kubernetesprovider.ClusterFromNamespace(ctx, client, a.GetNamespace())
+			if err != nil {
 				utilruntime.HandleError(fmt.Errorf("failed to list Clusters: %w", err))
+				return []reconcile.Request{}
 			}
-			for _, cluster := range clusterList.Items {
-				if cluster.Status.NamespaceName == a.GetNamespace() {
-					return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: cluster.Name}}}
-				}
+			if cluster != nil {
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: cluster.Name}}}
 			}
 		}
+
 		return []reconcile.Request{}
 	})
-	if err := c.Watch(&source.Kind{Type: &corev1.Secret{}}, enqueueClusterForSecret); err != nil {
-		return fmt.Errorf("failed to watch Secret: %w", err)
-	}
+
+	_, err := builder.ControllerManagedBy(mgr).
+		Named(controllerName(subname)).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: numWorkers,
+		}).
+		For(&kubermaticv1.Cluster{}).
+		Watches(&kubermaticv1.Alertmanager{}, util.EnqueueClusterForNamespacedObject(client)).
+		Watches(&corev1.Secret{}, enqueueClusterForSecret).
+		Build(reconciler)
+
 	return err
 }
 
@@ -163,9 +143,9 @@ func (r *alertmanagerReconciler) Reconcile(ctx context.Context, request reconcil
 	}
 
 	// Add a wrapping here so we can emit an event on error
-	result, err := kubermaticv1helper.ClusterReconcileWrapper(
+	result, err := util.ClusterReconcileWrapper(
 		ctx,
-		r.Client,
+		r,
 		r.workerName,
 		cluster,
 		r.versions,
@@ -174,15 +154,16 @@ func (r *alertmanagerReconciler) Reconcile(ctx context.Context, request reconcil
 			return r.alertmanagerController.reconcile(ctx, cluster)
 		},
 	)
-	if err != nil {
-		r.log.Errorw("Failed to reconcile cluster", "cluster", cluster.Name, zap.Error(err))
-		r.recorder.Event(cluster, corev1.EventTypeWarning, "ReconcilingError", err.Error())
-	}
-	if result == nil {
+
+	if result == nil || err != nil {
 		result = &reconcile.Result{}
 	}
-	return *result, err
 
+	if err != nil {
+		r.recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ReconcilingError", "Reconciling", err.Error())
+	}
+
+	return *result, err
 }
 
 type alertmanagerController struct {
@@ -209,7 +190,6 @@ func newAlertmanagerController(
 }
 
 func (r *alertmanagerController) reconcile(ctx context.Context, cluster *kubermaticv1.Cluster) (*reconcile.Result, error) {
-
 	mlaEnabled := cluster.Spec.MLA != nil && (cluster.Spec.MLA.MonitoringEnabled || cluster.Spec.MLA.LoggingEnabled)
 	// Currently, we don't have a dedicated flag for enabling/disabling Alertmanager, and Alertmanager will be enabled
 	// or disabled based on MLA flag.
@@ -217,59 +197,71 @@ func (r *alertmanagerController) reconcile(ctx context.Context, cluster *kuberma
 		return nil, r.handleDeletion(ctx, cluster)
 	}
 
-	if !kubernetes.HasFinalizer(cluster, alertmanagerFinalizer) {
-		kubernetes.AddFinalizer(cluster, alertmanagerFinalizer)
-		if err := r.Update(ctx, cluster); err != nil {
-			return nil, fmt.Errorf("updating finalizers: %w", err)
-		}
+	if err := kubernetes.TryAddFinalizer(ctx, r, cluster, alertmanagerFinalizer); err != nil {
+		return nil, fmt.Errorf("failed to add finalizer: %w", err)
 	}
 
-	if err := r.ensureAlertmanagerConfiguration(ctx, cluster); err != nil {
+	err := r.ensureAlertmanagerConfiguration(ctx, cluster)
+	// Do not return immmediatly if alertmanger configuration update failed. Update the configuration health status first.
+	if errC := r.ensureAlertManagerConfigStatus(ctx, cluster, err); errC != nil {
+		return nil, fmt.Errorf("failed to update alertmanager configuration status: %w", err)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("failed to create alertmanager configuration: %w", err)
 	}
 	return nil, nil
 }
 
-func (r *alertmanagerController) cleanUp(ctx context.Context) error {
+func (r *alertmanagerController) CleanUp(ctx context.Context) error {
 	clusterList := &kubermaticv1.ClusterList{}
 	if err := r.List(ctx, clusterList); err != nil {
 		return err
 	}
 	for _, cluster := range clusterList.Items {
 		if err := r.handleDeletion(ctx, &cluster); err != nil {
-			return err
+			return fmt.Errorf("failed to handle alertmanager cleanup for cluster %s: %w", cluster.Name, err)
 		}
 	}
 	return nil
 }
 
 func (r *alertmanagerController) handleDeletion(ctx context.Context, cluster *kubermaticv1.Cluster) error {
-	// If monitoring is disabled, we clean up `Alertmanager` and `Secret` objects, and also Alertmanager configuration.
-	if err := r.cleanUpAlertmanagerConfiguration(cluster); err != nil {
-		return fmt.Errorf("failed to delete alertmanager configuration: %w", err)
-	}
-	if cluster.DeletionTimestamp.IsZero() {
-		// if cluster is still there we need to delete objects manually
-		if err := r.cleanUpAlertmanagerObjects(ctx, cluster); err != nil {
-			return fmt.Errorf("failed to remove alertmanager objects: %w", err)
+	// only perform cleanup steps if the Cluster object is valid,
+	// but do remove the finalizer at the end even if the object was junk,
+	// so that we do not block cluster deletion
+	if cluster.Status.NamespaceName != "" {
+		// If monitoring is disabled, we clean up `Alertmanager` and `Secret` objects, and also Alertmanager configuration.
+		err := r.cleanUpAlertmanagerConfiguration(ctx, cluster)
+		// Do not return immmediatly if alertmanger configuration update failed. Update the configuration health status first.
+		if errC := r.ensureAlertManagerConfigStatus(ctx, cluster, err); errC != nil && !apierrors.IsNotFound(errC) {
+			return fmt.Errorf("failed to update alertmanager configuration status in cluster: %w", err)
+		}
+		if err != nil {
+			return fmt.Errorf("failed to delete alertmanager configuration: %w", err)
+		}
+		if cluster.DeletionTimestamp.IsZero() {
+			// if cluster is still there we need to delete objects manually
+			err := r.cleanUpAlertmanagerObjects(ctx, cluster)
+			// Do not return immmediatly if alertmanger configuration update failed. Update the configuration health status first.
+			if errC := r.cleanUpAlertmanagerConfigurationStatus(ctx, cluster, err); errC != nil {
+				return fmt.Errorf("failed to update alertmanager configuration status in cluster: %w", errC)
+			}
+			if err != nil {
+				return fmt.Errorf("failed to remove alertmanager objects: %w", err)
+			}
 		}
 	}
-	if kubernetes.HasFinalizer(cluster, alertmanagerFinalizer) {
-		kubernetes.RemoveFinalizer(cluster, alertmanagerFinalizer)
-		if err := r.Update(ctx, cluster); err != nil {
-			return fmt.Errorf("updating Cluster: %w", err)
-		}
-	}
-	return nil
+
+	return kubernetes.TryRemoveFinalizer(ctx, r, cluster, alertmanagerFinalizer)
 }
 
-func (r *alertmanagerController) cleanUpAlertmanagerConfiguration(cluster *kubermaticv1.Cluster) error {
-	req, err := http.NewRequest(http.MethodDelete,
-		r.cortexAlertmanagerURL+alertmanagerConfigEndpoint, nil)
+func (r *alertmanagerController) cleanUpAlertmanagerConfiguration(ctx context.Context, cluster *kubermaticv1.Cluster) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete,
+		r.cortexAlertmanagerURL+AlertmanagerConfigEndpoint, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Add(alertmanagerTenantHeaderName, cluster.Name)
+	req.Header.Add(AlertmanagerTenantHeaderName, cluster.Name)
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
 		return err
@@ -277,13 +269,24 @@ func (r *alertmanagerController) cleanUpAlertmanagerConfiguration(cluster *kuber
 	// https://cortexmetrics.io/docs/api/#delete-alertmanager-configuration
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
-		body, err := ioutil.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			return fmt.Errorf("status code: %d,error: %w", resp.StatusCode, err)
 		}
 		return fmt.Errorf("status code: %d, response body: %s", resp.StatusCode, string(body))
 	}
 	return nil
+}
+
+func (r *alertmanagerController) cleanUpAlertmanagerConfigurationStatus(ctx context.Context, cluster *kubermaticv1.Cluster, errC error) error {
+	return util.UpdateClusterStatus(ctx, r, cluster, func(c *kubermaticv1.Cluster) {
+		// Remove the alertmanager config status in Cluster CR
+		c.Status.ExtendedHealth.AlertmanagerConfig = nil
+		if errC != nil && !apierrors.IsNotFound(errC) {
+			down := kubermaticv1.HealthStatusDown
+			c.Status.ExtendedHealth.AlertmanagerConfig = &down
+		}
+	})
 }
 
 func (r *alertmanagerController) cleanUpAlertmanagerObjects(ctx context.Context, cluster *kubermaticv1.Cluster) error {
@@ -306,7 +309,7 @@ func (r *alertmanagerController) cleanUpAlertmanagerObjects(ctx context.Context,
 				Namespace: cluster.Status.NamespaceName,
 			},
 		}
-		if err := r.Delete(ctx, secret); err != nil && !errors.IsNotFound(err) {
+		if err := r.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
 	}
@@ -321,26 +324,30 @@ func (r *alertmanagerController) ensureAlertmanagerConfiguration(ctx context.Con
 	if err != nil {
 		return fmt.Errorf("failed to get alertmanager config: %w", err)
 	}
-	alertmanagerURL := r.cortexAlertmanagerURL + alertmanagerConfigEndpoint
-	currentConfig, err := r.getCurrentAlertmanagerConfig(alertmanagerURL, cluster)
+
+	alertmanagerURL := r.cortexAlertmanagerURL + AlertmanagerConfigEndpoint
+	currentConfig, err := r.getCurrentAlertmanagerConfig(ctx, alertmanagerURL, cluster)
 	if err != nil {
 		return err
 	}
+
 	expectedConfig := map[string]interface{}{}
-	if err := yaml.Unmarshal(config, &expectedConfig); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(config))
+	if err := decoder.Decode(&expectedConfig); err != nil {
 		return fmt.Errorf("unable to unmarshal expected config: %w", err)
 	}
+
 	if reflect.DeepEqual(currentConfig, expectedConfig) {
 		return nil
 	}
 
-	req, err := http.NewRequest(http.MethodPost,
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		alertmanagerURL,
 		bytes.NewBuffer(config))
 	if err != nil {
 		return err
 	}
-	req.Header.Add(alertmanagerTenantHeaderName, cluster.Name)
+	req.Header.Add(AlertmanagerTenantHeaderName, cluster.Name)
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
@@ -349,7 +356,7 @@ func (r *alertmanagerController) ensureAlertmanagerConfiguration(ctx context.Con
 	// https://cortexmetrics.io/docs/api/#set-alertmanager-configuration
 	if resp.StatusCode != http.StatusCreated {
 		defer resp.Body.Close()
-		body, err := ioutil.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			return fmt.Errorf("status code: %d,error: %w", resp.StatusCode, err)
 		}
@@ -358,8 +365,7 @@ func (r *alertmanagerController) ensureAlertmanagerConfiguration(ctx context.Con
 	return nil
 }
 
-func (r *alertmanagerController) getAlertmanagerConfigForCluster(ctx context.Context, cluster *kubermaticv1.Cluster) ([]byte, error) {
-	configuration := []byte(resources.DefaultAlertmanagerConfig)
+func (r *alertmanagerController) getAlertmanagerForCluster(ctx context.Context, cluster *kubermaticv1.Cluster) (*kubermaticv1.Alertmanager, error) {
 	alertNamespacedName := types.NamespacedName{
 		Name:      resources.AlertmanagerName,
 		Namespace: cluster.Status.NamespaceName,
@@ -370,12 +376,22 @@ func (r *alertmanagerController) getAlertmanagerConfigForCluster(ctx context.Con
 			Namespace: alertNamespacedName.Namespace,
 		},
 	}
-	if err := r.Get(ctx, alertNamespacedName, alertmanager); err != nil && !errors.IsNotFound(err) {
+	if err := r.Get(ctx, alertNamespacedName, alertmanager); err != nil && !apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("failed to get alertmanager: %w", err)
+	}
+	return alertmanager, nil
+}
+
+func (r *alertmanagerController) getAlertmanagerConfigForCluster(ctx context.Context, cluster *kubermaticv1.Cluster) ([]byte, error) {
+	configuration := []byte(resources.DefaultAlertmanagerConfig)
+
+	alertmanager, err := r.getAlertmanagerForCluster(ctx, cluster)
+	if err != nil {
+		return nil, err
 	}
 
 	if alertmanager.Spec.ConfigSecret.Name == "" {
-		if _, err := controllerruntime.CreateOrUpdate(ctx, r.Client, alertmanager, func() error {
+		if _, err := controllerruntime.CreateOrUpdate(ctx, r, alertmanager, func() error {
 			alertmanager.Spec.ConfigSecret.Name = resources.DefaultAlertmanagerConfigSecretName
 			return nil
 		}); err != nil {
@@ -393,12 +409,12 @@ func (r *alertmanagerController) getAlertmanagerConfigForCluster(ctx context.Con
 			Namespace: secretNamespacedName.Namespace,
 		},
 	}
-	if err := r.Get(ctx, secretNamespacedName, secret); err != nil && !errors.IsNotFound(err) {
+	if err := r.Get(ctx, secretNamespacedName, secret); err != nil && !apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("failed to get alertmanager config secret: %w", err)
 	}
 
 	if secret.Data == nil || len(secret.Data[resources.AlertmanagerConfigSecretKey]) == 0 {
-		if _, err := controllerruntime.CreateOrUpdate(ctx, r.Client, secret, func() error {
+		if _, err := controllerruntime.CreateOrUpdate(ctx, r, secret, func() error {
 			secret.Data = map[string][]byte{
 				resources.AlertmanagerConfigSecretKey: configuration,
 			}
@@ -410,12 +426,12 @@ func (r *alertmanagerController) getAlertmanagerConfigForCluster(ctx context.Con
 	return secret.Data[resources.AlertmanagerConfigSecretKey], nil
 }
 
-func (r *alertmanagerController) getCurrentAlertmanagerConfig(alertmanagerURL string, cluster *kubermaticv1.Cluster) (map[string]interface{}, error) {
-	req, err := http.NewRequest(http.MethodGet, alertmanagerURL, nil)
+func (r *alertmanagerController) getCurrentAlertmanagerConfig(ctx context.Context, alertmanagerURL string, cluster *kubermaticv1.Cluster) (map[string]interface{}, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, alertmanagerURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Add(alertmanagerTenantHeaderName, cluster.Name)
+	req.Header.Add(AlertmanagerTenantHeaderName, cluster.Name)
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -426,7 +442,7 @@ func (r *alertmanagerController) getCurrentAlertmanagerConfig(alertmanagerURL st
 		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, err := ioutil.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			return nil, fmt.Errorf("status code: %d,error: %w", resp.StatusCode, err)
 		}
@@ -438,4 +454,43 @@ func (r *alertmanagerController) getCurrentAlertmanagerConfig(alertmanagerURL st
 		return nil, fmt.Errorf("unable to decode response body: %w", err)
 	}
 	return config, nil
+}
+
+func (r *alertmanagerController) ensureAlertManagerConfigStatus(ctx context.Context, cluster *kubermaticv1.Cluster, configErr error) error {
+	alertmanager, err := r.getAlertmanagerForCluster(ctx, cluster)
+	if err != nil {
+		return fmt.Errorf("failed to get alertmanager: %w", err)
+	}
+	oldAlertmanager := alertmanager.DeepCopy()
+
+	up := kubermaticv1.HealthStatusUp
+	down := kubermaticv1.HealthStatusDown
+
+	alertmanager.Status.ConfigStatus.ErrorMessage = "" // reset error message
+	alertmanager.Status.ConfigStatus.Status = corev1.ConditionTrue
+	alertmanager.Status.ConfigStatus.LastUpdated = metav1.Now()
+	clusterStatus := &up
+	if configErr != nil {
+		alertmanager.Status.ConfigStatus.ErrorMessage = configErr.Error()
+		alertmanager.Status.ConfigStatus.Status = corev1.ConditionFalse
+		alertmanager.Status.ConfigStatus.LastUpdated = oldAlertmanager.Status.ConfigStatus.LastUpdated
+		clusterStatus = &down
+	}
+
+	// Update alertmanager config status in Alertmanager CR
+	if oldAlertmanager.Status.ConfigStatus != alertmanager.Status.ConfigStatus {
+		if err := r.Status().Patch(ctx, alertmanager, ctrlruntimeclient.MergeFrom(oldAlertmanager)); err != nil {
+			return fmt.Errorf("error patching alertmanager config status: %w", err)
+		}
+	}
+
+	// Update alertmanager config status in Cluster CR
+	err = util.UpdateClusterStatus(ctx, r, cluster, func(c *kubermaticv1.Cluster) {
+		c.Status.ExtendedHealth.AlertmanagerConfig = clusterStatus
+	})
+	if err != nil {
+		return fmt.Errorf("error patching cluster health status: %w", err)
+	}
+
+	return nil
 }

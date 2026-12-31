@@ -19,7 +19,7 @@ package mla
 import (
 	"context"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -29,35 +29,43 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	grafanasdk "github.com/kubermatic/grafanasdk"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/nodeportproxy"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlruntimefakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 func newTestDatasourceGrafanaReconciler(t *testing.T, objects []ctrlruntimeclient.Object, handler http.Handler) (*datasourceGrafanaReconciler, *httptest.Server) {
-	dynamicClient := ctrlruntimefakeclient.
+	dynamicClient := fake.
 		NewClientBuilder().
 		WithObjects(objects...).
 		Build()
 	ts := httptest.NewServer(handler)
 
-	datasourceGrafanaController := newDatasourceGrafanaController(dynamicClient, ts.Client(), ts.URL, "admin:admin", "mla", kubermaticlog.Logger, "")
+	grafanaClient, err := grafanasdk.NewClient(ts.URL, "admin:admin", ts.Client())
+	if err != nil {
+		t.Fatalf("unable to initialize grafana client: %v", err)
+	}
+
+	datasourceGrafanaController := newDatasourceGrafanaController(dynamicClient, func(ctx context.Context) (*grafanasdk.Client, error) {
+		return grafanaClient, nil
+	}, "mla", kubermaticlog.Logger, "")
 	reconciler := datasourceGrafanaReconciler{
 		Client:                      dynamicClient,
 		log:                         kubermaticlog.Logger,
-		recorder:                    record.NewFakeRecorder(10),
+		recorder:                    events.NewFakeRecorder(10),
 		datasourceGrafanaController: datasourceGrafanaController,
 	}
 	return &reconciler, ts
@@ -84,7 +92,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 				&kubermaticv1.Project{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:        "projectUID",
-						Annotations: map[string]string{grafanaOrgAnnotationKey: "1"},
+						Annotations: map[string]string{GrafanaOrgAnnotationKey: "1"},
 					},
 					Spec: kubermaticv1.ProjectSpec{
 						Name: "projectName",
@@ -100,10 +108,12 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						MLA:               &kubermaticv1.MLASettings{LoggingEnabled: true, MonitoringEnabled: true},
 						ExposeStrategy:    kubermaticv1.ExposeStrategyNodePort,
 					},
-					Address: kubermaticv1.ClusterAddress{
-						ExternalName: "abcd.test.kubermatic.io",
+					Status: kubermaticv1.ClusterStatus{
+						NamespaceName: "cluster-clusterUID",
+						Address: kubermaticv1.ClusterAddress{
+							ExternalName: "abcd.test.kubermatic.io",
+						},
 					},
-					Status: kubermaticv1.ClusterStatus{NamespaceName: "cluster-clusterUID"},
 				},
 			},
 			expectExposeAnnotations: map[string]string{
@@ -112,8 +122,27 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name:     "get org by id",
-					request:  httptest.NewRequest(http.MethodGet, "/api/orgs/1", nil),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orgs/1", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+				},
+				{
+					name: "get datasource by uid",
+					request: &http.Request{
+						Method: http.MethodGet,
+						URL:    &url.URL{Path: "/api/datasources/uid/alertmanager-clusterUID"},
+						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
+					},
+					response: &http.Response{StatusCode: http.StatusNotFound},
+				},
+				{
+					name: "create alertmanager datasource",
+					request: &http.Request{
+						Method: http.MethodPost,
+						URL:    &url.URL{Path: "/api/datasources"},
+						Body:   io.NopCloser(strings.NewReader(`{"name":"Alertmanager Super Cluster", "orgId":1,  "type":"alertmanager", "uid":"alertmanager-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":0, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
+						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
+					},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource created", "id": 1}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "get datasource by uid",
@@ -129,10 +158,10 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 					request: &http.Request{
 						Method: http.MethodPost,
 						URL:    &url.URL{Path: "/api/datasources"},
-						Body:   ioutil.NopCloser(strings.NewReader(`{"name":"Loki Super Cluster", "orgId":1,  "type":"loki", "uid":"loki-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local", "access":"proxy", "id":0, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
+						Body:   io.NopCloser(strings.NewReader(`{"name":"Loki Super Cluster", "orgId":1,  "type":"loki", "uid":"loki-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local", "access":"proxy", "id":0, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource created", "id": 1}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource created", "id": 2}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "get datasource by uid",
@@ -148,10 +177,10 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 					request: &http.Request{
 						Method: http.MethodPost,
 						URL:    &url.URL{Path: "/api/datasources"},
-						Body:   ioutil.NopCloser(strings.NewReader(`{"name":"Prometheus Super Cluster", "orgId":1,  "type":"prometheus", "uid":"prometheus-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":0, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
+						Body:   io.NopCloser(strings.NewReader(`{"name":"Prometheus Super Cluster", "orgId":1,  "type":"prometheus", "uid":"prometheus-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":0, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource created", "id": 2}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource created", "id": 3}`)), StatusCode: http.StatusOK},
 				},
 			},
 		},
@@ -164,7 +193,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 				&kubermaticv1.Project{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:        "projectUID",
-						Annotations: map[string]string{grafanaOrgAnnotationKey: "1"},
+						Annotations: map[string]string{GrafanaOrgAnnotationKey: "1"},
 					},
 					Spec: kubermaticv1.ProjectSpec{
 						Name: "projectName",
@@ -182,17 +211,28 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						MLA:               &kubermaticv1.MLASettings{LoggingEnabled: true, MonitoringEnabled: true},
 						ExposeStrategy:    kubermaticv1.ExposeStrategyNodePort,
 					},
-					Address: kubermaticv1.ClusterAddress{
-						ExternalName: "abcd.test.kubermatic.io",
+					Status: kubermaticv1.ClusterStatus{
+						NamespaceName: "cluster-clusterUID",
+						Address: kubermaticv1.ClusterAddress{
+							ExternalName: "abcd.test.kubermatic.io",
+						},
 					},
-					Status: kubermaticv1.ClusterStatus{NamespaceName: "cluster-clusterUID"},
 				},
 			},
 			requests: []request{
 				{
 					name:     "get org by id",
-					request:  httptest.NewRequest(http.MethodGet, "/api/orgs/1", nil),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orgs/1", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+				},
+				{
+					name: "delete alertmanager datasource",
+					request: &http.Request{
+						Method: http.MethodDelete,
+						URL:    &url.URL{Path: "/api/datasources/uid/alertmanager-clusterUID"},
+						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
+					},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "delete loki datasource",
@@ -201,7 +241,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						URL:    &url.URL{Path: "/api/datasources/uid/loki-clusterUID"},
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "delete prometheus datasource",
@@ -210,7 +250,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						URL:    &url.URL{Path: "/api/datasources/uid/prometheus-clusterUID"},
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
 				},
 			},
 		},
@@ -223,7 +263,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 				&kubermaticv1.Project{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:        "projectUID",
-						Annotations: map[string]string{grafanaOrgAnnotationKey: "1"},
+						Annotations: map[string]string{GrafanaOrgAnnotationKey: "1"},
 					},
 					Spec: kubermaticv1.ProjectSpec{
 						Name: "projectName",
@@ -239,10 +279,12 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						MLA:               &kubermaticv1.MLASettings{LoggingEnabled: true, MonitoringEnabled: true},
 						ExposeStrategy:    kubermaticv1.ExposeStrategyLoadBalancer,
 					},
-					Address: kubermaticv1.ClusterAddress{
-						ExternalName: "abcd.test.kubermatic.io",
+					Status: kubermaticv1.ClusterStatus{
+						NamespaceName: "cluster-clusterUID",
+						Address: kubermaticv1.ClusterAddress{
+							ExternalName: "abcd.test.kubermatic.io",
+						},
 					},
-					Status: kubermaticv1.ClusterStatus{NamespaceName: "cluster-clusterUID"},
 				},
 			},
 			expectExposeAnnotations: map[string]string{
@@ -251,8 +293,27 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name:     "get org by id",
-					request:  httptest.NewRequest(http.MethodGet, "/api/orgs/1", nil),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orgs/1", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+				},
+				{
+					name: "get alertmanager datasource by uid",
+					request: &http.Request{
+						Method: http.MethodGet,
+						URL:    &url.URL{Path: "/api/datasources/uid/alertmanager-clusterUID"},
+						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
+					},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"name":"Alertmanager Super Cluster", "orgId":1,  "type":"alertmanager", "uid":"alertmanager-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":1, "isDefault":false, "jsonData":null, "secureJsonData":null}`)), StatusCode: http.StatusOK},
+				},
+				{
+					name: "update alertmanager datasource",
+					request: &http.Request{
+						Method: http.MethodPut,
+						URL:    &url.URL{Path: "/api/datasources/1"},
+						Body:   io.NopCloser(strings.NewReader(`{"name":"Alertmanager New Super Cluster", "orgId":1,  "type":"alertmanager", "uid":"alertmanager-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":1, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
+						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
+					},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource updated", "id": 1}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "get loki datasource by uid",
@@ -261,17 +322,17 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						URL:    &url.URL{Path: "/api/datasources/uid/loki-clusterUID"},
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"name":"Loki Super Cluster", "orgId":1,  "type":"loki", "uid":"loki-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local", "access":"proxy", "id":1, "isDefault":false, "jsonData":null, "secureJsonData":null}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"name":"Loki Super Cluster", "orgId":1,  "type":"loki", "uid":"loki-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local", "access":"proxy", "id":2, "isDefault":false, "jsonData":null, "secureJsonData":null}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "update loki datasource",
 					request: &http.Request{
 						Method: http.MethodPut,
-						URL:    &url.URL{Path: "/api/datasources/1"},
-						Body:   ioutil.NopCloser(strings.NewReader(`{"name":"Loki New Super Cluster", "orgId":1,  "type":"loki", "uid":"loki-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local", "access":"proxy", "id":1, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
+						URL:    &url.URL{Path: "/api/datasources/2"},
+						Body:   io.NopCloser(strings.NewReader(`{"name":"Loki New Super Cluster", "orgId":1,  "type":"loki", "uid":"loki-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local", "access":"proxy", "id":2, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource updated", "id": 1}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource updated", "id": 2}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "get prometheus datasource by uid",
@@ -280,17 +341,17 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						URL:    &url.URL{Path: "/api/datasources/uid/prometheus-clusterUID"},
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"name":"Prometheus Super Cluster", "orgId":1,  "type":"prometheus", "uid":"prometheus-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":2, "isDefault":false, "jsonData":null, "secureJsonData":null}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"name":"Prometheus Super Cluster", "orgId":1,  "type":"prometheus", "uid":"prometheus-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":3, "isDefault":false, "jsonData":null, "secureJsonData":null}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "update prometheus datasource",
 					request: &http.Request{
 						Method: http.MethodPut,
-						URL:    &url.URL{Path: "/api/datasources/2"},
-						Body:   ioutil.NopCloser(strings.NewReader(`{"name":"Prometheus New Super Cluster", "orgId":1,  "type":"prometheus", "uid":"prometheus-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":2, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
+						URL:    &url.URL{Path: "/api/datasources/3"},
+						Body:   io.NopCloser(strings.NewReader(`{"name":"Prometheus New Super Cluster", "orgId":1,  "type":"prometheus", "uid":"prometheus-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":3, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource updated", "id": 2}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource updated", "id": 3}`)), StatusCode: http.StatusOK},
 				},
 			},
 		},
@@ -308,10 +369,12 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 					Spec: kubermaticv1.ClusterSpec{
 						HumanReadableName: "Super Cluster",
 					},
-					Address: kubermaticv1.ClusterAddress{
-						ExternalName: "abcd.test.kubermatic.io",
+					Status: kubermaticv1.ClusterStatus{
+						NamespaceName: "cluster-clusterUID",
+						Address: kubermaticv1.ClusterAddress{
+							ExternalName: "abcd.test.kubermatic.io",
+						},
 					},
-					Status: kubermaticv1.ClusterStatus{NamespaceName: "cluster-clusterUID"},
 				},
 			},
 			requests: []request{},
@@ -325,7 +388,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 				&kubermaticv1.Project{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:        "projectUID",
-						Annotations: map[string]string{grafanaOrgAnnotationKey: "1"},
+						Annotations: map[string]string{GrafanaOrgAnnotationKey: "1"},
 					},
 					Spec: kubermaticv1.ProjectSpec{
 						Name: "projectName",
@@ -339,17 +402,28 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 					Spec: kubermaticv1.ClusterSpec{
 						HumanReadableName: "Super Cluster",
 					},
-					Address: kubermaticv1.ClusterAddress{
-						ExternalName: "abcd.test.kubermatic.io",
+					Status: kubermaticv1.ClusterStatus{
+						NamespaceName: "cluster-clusterUID",
+						Address: kubermaticv1.ClusterAddress{
+							ExternalName: "abcd.test.kubermatic.io",
+						},
 					},
-					Status: kubermaticv1.ClusterStatus{NamespaceName: "cluster-clusterUID"},
 				},
 			},
 			requests: []request{
 				{
 					name:     "get org by id",
-					request:  httptest.NewRequest(http.MethodGet, "/api/orgs/1", nil),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orgs/1", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+				},
+				{
+					name: "delete alertmanager datasource",
+					request: &http.Request{
+						Method: http.MethodDelete,
+						URL:    &url.URL{Path: "/api/datasources/uid/alertmanager-clusterUID"},
+						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
+					},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "delete loki datasource",
@@ -358,7 +432,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						URL:    &url.URL{Path: "/api/datasources/uid/loki-clusterUID"},
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "delete prometheus datasource",
@@ -367,7 +441,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						URL:    &url.URL{Path: "/api/datasources/uid/prometheus-clusterUID"},
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
 				},
 			},
 		},
@@ -380,7 +454,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 				&kubermaticv1.Project{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:        "projectUID",
-						Annotations: map[string]string{grafanaOrgAnnotationKey: "1"},
+						Annotations: map[string]string{GrafanaOrgAnnotationKey: "1"},
 					},
 					Spec: kubermaticv1.ProjectSpec{
 						Name: "projectName",
@@ -399,10 +473,12 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						},
 						ExposeStrategy: kubermaticv1.ExposeStrategyTunneling,
 					},
-					Address: kubermaticv1.ClusterAddress{
-						ExternalName: "abcd.test.kubermatic.io",
+					Status: kubermaticv1.ClusterStatus{
+						NamespaceName: "cluster-clusterUID",
+						Address: kubermaticv1.ClusterAddress{
+							ExternalName: "abcd.test.kubermatic.io",
+						},
 					},
-					Status: kubermaticv1.ClusterStatus{NamespaceName: "cluster-clusterUID"},
 				},
 			},
 			expectExposeAnnotations: map[string]string{
@@ -412,8 +488,27 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name:     "get org by id",
-					request:  httptest.NewRequest(http.MethodGet, "/api/orgs/1", nil),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orgs/1", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+				},
+				{
+					name: "get datasource by uid",
+					request: &http.Request{
+						Method: http.MethodGet,
+						URL:    &url.URL{Path: "/api/datasources/uid/alertmanager-clusterUID"},
+						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
+					},
+					response: &http.Response{StatusCode: http.StatusNotFound},
+				},
+				{
+					name: "create alertmanager datasource",
+					request: &http.Request{
+						Method: http.MethodPost,
+						URL:    &url.URL{Path: "/api/datasources"},
+						Body:   io.NopCloser(strings.NewReader(`{"name":"Alertmanager Super Cluster", "orgId":1,  "type":"alertmanager", "uid":"alertmanager-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":0, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
+						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
+					},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource created", "id": 1}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "delete loki datasource",
@@ -422,7 +517,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						URL:    &url.URL{Path: "/api/datasources/uid/loki-clusterUID"},
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "get datasource by uid",
@@ -438,10 +533,10 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 					request: &http.Request{
 						Method: http.MethodPost,
 						URL:    &url.URL{Path: "/api/datasources"},
-						Body:   ioutil.NopCloser(strings.NewReader(`{"name":"Prometheus Super Cluster", "orgId":1,  "type":"prometheus", "uid":"prometheus-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":0, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
+						Body:   io.NopCloser(strings.NewReader(`{"name":"Prometheus Super Cluster", "orgId":1,  "type":"prometheus", "uid":"prometheus-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/api/prom", "access":"proxy", "id":0, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource created", "id": 2}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource created", "id": 2}`)), StatusCode: http.StatusOK},
 				},
 			},
 		},
@@ -454,7 +549,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 				&kubermaticv1.Project{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:        "projectUID",
-						Annotations: map[string]string{grafanaOrgAnnotationKey: "1"},
+						Annotations: map[string]string{GrafanaOrgAnnotationKey: "1"},
 					},
 					Spec: kubermaticv1.ProjectSpec{
 						Name: "projectName",
@@ -473,10 +568,12 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						},
 						ExposeStrategy: kubermaticv1.ExposeStrategyNodePort,
 					},
-					Address: kubermaticv1.ClusterAddress{
-						ExternalName: "abcd.test.kubermatic.io",
+					Status: kubermaticv1.ClusterStatus{
+						NamespaceName: "cluster-clusterUID",
+						Address: kubermaticv1.ClusterAddress{
+							ExternalName: "abcd.test.kubermatic.io",
+						},
 					},
-					Status: kubermaticv1.ClusterStatus{NamespaceName: "cluster-clusterUID"},
 				},
 			},
 			expectExposeAnnotations: map[string]string{
@@ -485,8 +582,27 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name:     "get org by id",
-					request:  httptest.NewRequest(http.MethodGet, "/api/orgs/1", nil),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orgs/1", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-projectUID","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+				},
+				{
+					name: "get datasource by uid",
+					request: &http.Request{
+						Method: http.MethodGet,
+						URL:    &url.URL{Path: "/api/datasources/uid/alertmanager-clusterUID"},
+						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
+					},
+					response: &http.Response{StatusCode: http.StatusNotFound},
+				},
+				{
+					name: "create alertmanager datasource",
+					request: &http.Request{
+						Method: http.MethodPost,
+						URL:    &url.URL{Path: "/api/datasources"},
+						Body:   io.NopCloser(strings.NewReader(`{"name":"Alertmanager Super Cluster", "orgId":1,  "type":"alertmanager", "uid":"alertmanager-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local/prom/api", "access":"proxy", "id":0, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
+						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
+					},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource created", "id": 1}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "get datasource by uid",
@@ -502,10 +618,10 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 					request: &http.Request{
 						Method: http.MethodPost,
 						URL:    &url.URL{Path: "/api/datasources"},
-						Body:   ioutil.NopCloser(strings.NewReader(`{"name":"Loki Super Cluster", "orgId":1,  "type":"loki", "uid":"loki-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local", "access":"proxy", "id":0, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
+						Body:   io.NopCloser(strings.NewReader(`{"name":"Loki Super Cluster", "orgId":1,  "type":"loki", "uid":"loki-clusterUID", "url":"http://mla-gateway.cluster-clusterUID.svc.cluster.local", "access":"proxy", "id":0, "isDefault":false, "jsonData":null, "secureJsonData":null}`)),
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource created", "id": 1}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource created", "id": 2}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name: "delete prometheus datasource",
@@ -514,7 +630,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 						URL:    &url.URL{Path: "/api/datasources/uid/prometheus-clusterUID"},
 						Header: map[string][]string{"X-Grafana-Org-Id": {"1"}},
 					},
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "datasource deleted"}`)), StatusCode: http.StatusOK},
 				},
 			},
 		},
@@ -544,7 +660,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 			if tc.hasResources {
 				assert.Nil(t, err)
 			} else {
-				assert.True(t, errors.IsNotFound(err))
+				assert.True(t, apierrors.IsNotFound(err))
 			}
 
 			dp := &appsv1.Deployment{}
@@ -553,7 +669,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 			if tc.hasResources {
 				assert.Nil(t, err)
 			} else {
-				assert.True(t, errors.IsNotFound(err))
+				assert.True(t, apierrors.IsNotFound(err))
 			}
 
 			svc := &corev1.Service{}
@@ -562,7 +678,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 			if tc.hasResources {
 				assert.Nil(t, err)
 			} else {
-				assert.True(t, errors.IsNotFound(err))
+				assert.True(t, apierrors.IsNotFound(err))
 			}
 			request = reconcile.Request{NamespacedName: types.NamespacedName{Name: gatewayExternalName, Namespace: cluster.Status.NamespaceName}}
 			err = controller.Get(ctx, request.NamespacedName, svc)
@@ -570,7 +686,7 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 				assert.Nil(t, err)
 				assert.EqualValues(t, tc.expectExposeAnnotations, svc.Annotations)
 			} else {
-				assert.True(t, errors.IsNotFound(err))
+				assert.True(t, apierrors.IsNotFound(err))
 			}
 
 			secret := &corev1.Secret{}
@@ -579,14 +695,14 @@ func TestDatasourceGrafanaReconcile(t *testing.T) {
 			if tc.hasResources {
 				assert.Nil(t, err)
 			} else {
-				assert.True(t, errors.IsNotFound(err))
+				assert.True(t, apierrors.IsNotFound(err))
 			}
 			request = reconcile.Request{NamespacedName: types.NamespacedName{Name: resources.MLAGatewayCertificatesSecretName, Namespace: cluster.Status.NamespaceName}}
 			err = controller.Get(ctx, request.NamespacedName, secret)
 			if tc.hasResources {
 				assert.Nil(t, err)
 			} else {
-				assert.True(t, errors.IsNotFound(err))
+				assert.True(t, apierrors.IsNotFound(err))
 			}
 
 			assertExpectation()

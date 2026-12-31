@@ -12,19 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-apiVersion: v1
+apiVersion: v2
 name: node-exporter
-version: 1.3.1
-appVersion: v1.2.2
+version: 9.9.9-dev
+appVersion: 1.12.1
 description: Prometheus Node Exporter for Kubermatic
 keywords:
-- kubermatic
-- monitoring
-- prometheus
-- node-exporter
+  - kubermatic
+  - monitoring
+  - prometheus
+  - node-exporter
 home: https://github.com/prometheus/node_exporter
 sources:
-- https://github.com/helm/charts/tree/master/stable/prometheus-node-exporter
-maintainers:
-- name: The Kubermatic Kubernetes Platform contributors
-  email: support@kubermatic.com
+  - https://prometheus-community.github.io/helm-charts
+dependencies:
+- name: prometheus-node-exporter
+  repository: https://prometheus-community.github.io/helm-charts
+  version: 4.59.0
+  alias: node-exporter

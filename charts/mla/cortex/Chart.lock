@@ -1,0 +1,6 @@
+dependencies:
+- name: cortex
+  repository: https://cortexproject.github.io/cortex-helm-chart
+  version: 3.4.0
+digest: sha256:152a4fbaa299aaecc074c1054186041d1abdac81890d99dc4b7d80e8c806ac04
+generated: "2026-10-02T13:13:22.331856+03:00"

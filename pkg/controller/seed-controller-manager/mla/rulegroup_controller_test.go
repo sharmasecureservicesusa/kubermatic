@@ -27,32 +27,31 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	"k8c.io/kubermatic/v2/pkg/handler/test"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
+	"k8c.io/kubermatic/v2/pkg/test/generator"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlruntimefakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 func newTestRuleGroupReconciler(objects []ctrlruntimeclient.Object, handler http.Handler) (*ruleGroupReconciler, *httptest.Server) {
-	fakeClient := ctrlruntimefakeclient.
+	fakeClient := fake.
 		NewClientBuilder().
 		WithObjects(objects...).
-		WithScheme(testScheme).
 		Build()
 	ts := httptest.NewServer(handler)
 
-	controller := newRuleGroupController(fakeClient, kubermaticlog.Logger, ts.Client(), ts.URL, ts.URL)
+	controller := newRuleGroupController(fakeClient, kubermaticlog.Logger, ts.Client(), ts.URL, ts.URL, mlaNamespace)
 	reconciler := ruleGroupReconciler{
 		Client:              fakeClient,
 		log:                 kubermaticlog.Logger,
-		recorder:            record.NewFakeRecorder(10),
+		recorder:            events.NewFakeRecorder(10),
 		ruleGroupController: controller,
 	}
 	return &reconciler, ts
@@ -81,16 +80,16 @@ func TestRuleGroupReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name: "get",
-					request: httptest.NewRequest(http.MethodGet,
-						fmt.Sprintf("%s%s/%s", metricsRuleGroupConfigEndpoint, defaultNamespace, "test-rule"),
+					request: httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+						fmt.Sprintf("%s%s/%s", MetricsRuleGroupConfigEndpoint, defaultNamespace, "test-rule"),
 						nil),
 					response: &http.Response{StatusCode: http.StatusNotFound},
 				},
 				{
 					name: "post",
-					request: httptest.NewRequest(http.MethodPost,
-						metricsRuleGroupConfigEndpoint+defaultNamespace,
-						bytes.NewBuffer(test.GenerateTestRuleGroupData("test-rule"))),
+					request: httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+						MetricsRuleGroupConfigEndpoint+defaultNamespace,
+						bytes.NewBuffer(generator.GenerateTestRuleGroupData("test-rule"))),
 					response: &http.Response{StatusCode: http.StatusAccepted},
 				},
 			},
@@ -109,16 +108,16 @@ func TestRuleGroupReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name: "get",
-					request: httptest.NewRequest(http.MethodGet,
-						fmt.Sprintf("%s%s/%s", logRuleGroupConfigEndpoint, defaultNamespace, "test-rule"),
+					request: httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+						fmt.Sprintf("%s%s/%s", LogRuleGroupConfigEndpoint, defaultNamespace, "test-rule"),
 						nil),
 					response: &http.Response{StatusCode: http.StatusNotFound},
 				},
 				{
 					name: "post",
-					request: httptest.NewRequest(http.MethodPost,
-						logRuleGroupConfigEndpoint+defaultNamespace,
-						bytes.NewBuffer(test.GenerateTestRuleGroupData("test-rule"))),
+					request: httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+						LogRuleGroupConfigEndpoint+defaultNamespace,
+						bytes.NewBuffer(generator.GenerateTestRuleGroupData("test-rule"))),
 					response: &http.Response{StatusCode: http.StatusAccepted},
 				},
 			},
@@ -149,8 +148,8 @@ func TestRuleGroupReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name: "delete",
-					request: httptest.NewRequest(http.MethodDelete,
-						fmt.Sprintf("%s%s/%s", metricsRuleGroupConfigEndpoint, defaultNamespace, "test-rule"),
+					request: httptest.NewRequestWithContext(t.Context(), http.MethodDelete,
+						fmt.Sprintf("%s%s/%s", MetricsRuleGroupConfigEndpoint, defaultNamespace, "test-rule"),
 						nil),
 					response: &http.Response{StatusCode: http.StatusAccepted},
 				},
@@ -170,8 +169,8 @@ func TestRuleGroupReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name: "delete",
-					request: httptest.NewRequest(http.MethodDelete,
-						fmt.Sprintf("%s%s/%s", logRuleGroupConfigEndpoint, defaultNamespace, "test-rule"),
+					request: httptest.NewRequestWithContext(t.Context(), http.MethodDelete,
+						fmt.Sprintf("%s%s/%s", LogRuleGroupConfigEndpoint, defaultNamespace, "test-rule"),
 						nil),
 					response: &http.Response{StatusCode: http.StatusAccepted},
 				},
@@ -205,10 +204,11 @@ func TestRuleGroupReconcile(t *testing.T) {
 }
 
 func generateRuleGroup(name, clusterName string, ruleGroupType kubermaticv1.RuleGroupType, deleted bool) *kubermaticv1.RuleGroup {
-	group := test.GenRuleGroup(name, clusterName, ruleGroupType)
+	group := generator.GenRuleGroup(name, clusterName, ruleGroupType, false)
 	if deleted {
 		deleteTime := metav1.NewTime(time.Now())
 		group.DeletionTimestamp = &deleteTime
+		group.Finalizers = []string{"dummy"}
 	}
 	return group
 }

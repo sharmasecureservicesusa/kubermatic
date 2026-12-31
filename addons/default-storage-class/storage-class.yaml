@@ -14,6 +14,25 @@
 
 {{/* Template must only emit data in case its valid for a given provider. That way we can ensure we don't install it when not needed */}}
 {{ if eq .Cluster.CloudProviderName "azure" }}
+{{ if .Cluster.Features.Has "externalCloudProvider" }}
+{{ if not .Cluster.DisableCSIDriver }}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  annotations:
+    storageclass.beta.kubernetes.io/is-default-class: "true"
+  labels:
+    kubernetes.io/cluster-service: "true"
+  name: azure-disk-csi
+provisioner: disk.csi.azure.com
+parameters:
+  kind: managed
+  storageaccounttype: Standard_LRS
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+{{ end }}
+{{ else }}
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
@@ -27,8 +46,25 @@ parameters:
   kind: Managed
   storageaccounttype: Standard_LRS
 {{ end }}
+{{ end }}
 
 {{ if eq .Cluster.CloudProviderName "aws" }}
+{{ if .Cluster.Features.Has "externalCloudProvider" }}
+{{ if not .Cluster.DisableCSIDriver }}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  annotations:
+    storageclass.beta.kubernetes.io/is-default-class: "true"
+  labels:
+    kubernetes.io/cluster-service: "true"
+  name: ebs-sc
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+volumeBindingMode: WaitForFirstConsumer
+{{ end }}
+{{ else }}
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
@@ -42,9 +78,11 @@ parameters:
   type: gp2
 volumeBindingMode: WaitForFirstConsumer
 {{ end }}
+{{ end }}
 
 {{ if eq .Cluster.CloudProviderName "vsphere" }}
 {{ if .Cluster.Features.Has "externalCloudProvider" }}
+{{ if not .Cluster.DisableCSIDriver }}
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
@@ -54,9 +92,10 @@ metadata:
     kubernetes.io/cluster-service: "true"
   name: vsphere-csi
 provisioner: csi.vsphere.vmware.com
-{{ if .Cluster.StoragePolicy }}
+{{ if .Cluster.CSI.StoragePolicy }}
 parameters:
-  storagepolicyname: {{ .Cluster.StoragePolicy }}
+  storagepolicyname: {{ .Cluster.CSI.StoragePolicy }}
+{{ end }}
 {{ end }}
 {{ else }}
 apiVersion: storage.k8s.io/v1
@@ -75,6 +114,7 @@ parameters:
 
 {{ if eq .Cluster.CloudProviderName "openstack" }}
 {{ if .Cluster.Features.Has "externalCloudProvider" }}
+{{ if not .Cluster.DisableCSIDriver }}
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
@@ -85,6 +125,8 @@ metadata:
   name: cinder-csi
 provisioner: cinder.csi.openstack.org
 volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+{{ end }}
 {{ else }}
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
@@ -99,6 +141,9 @@ provisioner: kubernetes.io/cinder
 {{ end }}
 
 {{ if eq .Cluster.CloudProviderName "gcp" }}
+{{ if not .Cluster.DisableCSIDriver }}
+# CSI Driver-enabled StorageClass is based on
+# https://github.com/kubernetes-sigs/gcp-compute-persistent-disk-csi-driver/tree/31a8f87f161e4e22908703cd47b911c6afa29dcc/examples/kubernetes
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
@@ -106,21 +151,107 @@ metadata:
     storageclass.beta.kubernetes.io/is-default-class: "true"
   labels:
     kubernetes.io/cluster-service: "true"
-  name: standard
-provisioner: kubernetes.io/gce-pd
+  name: csi-gce-pd
+provisioner: pd.csi.storage.gke.io
 parameters:
   type: pd-ssd
+volumeBindingMode: WaitForFirstConsumer
+{{ end }}
 {{ end }}
 
 {{ if eq .Cluster.CloudProviderName "hetzner" }}
+{{ if not .Cluster.DisableCSIDriver }}
 kind: StorageClass
 apiVersion: storage.k8s.io/v1
 metadata:
-  namespace: kube-system
   name: hcloud-volumes
   annotations:
     storageclass.kubernetes.io/is-default-class: "true"
 provisioner: csi.hetzner.cloud
 volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: true
+reclaimPolicy: "Delete"
+{{ end }}
+{{ end }}
+
+{{ if eq .Cluster.CloudProviderName "nutanix" }}
+{{ if not .Cluster.DisableCSIDriver }}
+kind: StorageClass
+apiVersion: storage.k8s.io/v1
+metadata:
+  name: ntnx-csi
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: csi.nutanix.com
+parameters:
+  storageType: NutanixVolumes
+  csi.storage.k8s.io/provisioner-secret-name: ntnx-secret
+  csi.storage.k8s.io/provisioner-secret-namespace: kube-system
+  csi.storage.k8s.io/node-publish-secret-name: ntnx-secret
+  csi.storage.k8s.io/node-publish-secret-namespace: kube-system
+  csi.storage.k8s.io/controller-expand-secret-name: ntnx-secret
+  csi.storage.k8s.io/controller-expand-secret-namespace: kube-system
+  storageContainer: {{ default "SelfServiceContainer" .Cluster.CSI.StorageContainer | quote }}
+  csi.storage.k8s.io/fstype: {{ default "xfs" .Cluster.CSI.Fstype | quote }}
+  isSegmentedIscsiNetwork: {{ default "false" .Cluster.CSI.SsSegmentedIscsiNetwork | quote }}
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+{{ end }}
+{{ end }}
+
+{{ if eq .Cluster.CloudProviderName "vmwareclouddirector" }}
+{{ if not .Cluster.DisableCSIDriver }}
+kind: StorageClass
+apiVersion: storage.k8s.io/v1
+metadata:
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+  name: vcd-disk-dev
+provisioner: named-disk.csi.cloud-director.vmware.com
+reclaimPolicy: Delete
+parameters:
+  storageProfile: {{ .Cluster.CSI.StorageProfile | quote }}
+  filesystem: {{ default "ext4" .Cluster.CSI.Filesystem | quote }}
+allowVolumeExpansion: true
+{{ end }}
+{{ end }}
+
+{{ if eq .Cluster.CloudProviderName "digitalocean" }}
+{{ if not .Cluster.DisableCSIDriver }}
+kind: StorageClass
+apiVersion: storage.k8s.io/v1
+metadata:
+  name: do-block-storage
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: dobs.csi.digitalocean.com
+allowVolumeExpansion: true
+---
+kind: StorageClass
+apiVersion: storage.k8s.io/v1
+metadata:
+  name: do-block-storage-retain
+provisioner: dobs.csi.digitalocean.com
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+---
+kind: StorageClass
+apiVersion: storage.k8s.io/v1
+metadata:
+  name: do-block-storage-xfs
+provisioner: dobs.csi.digitalocean.com
+parameters:
+  fstype: xfs
+allowVolumeExpansion: true
+---
+kind: StorageClass
+apiVersion: storage.k8s.io/v1
+metadata:
+  name: do-block-storage-xfs-retain
+provisioner: dobs.csi.digitalocean.com
+parameters:
+  fstype: xfs
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+{{ end }}
 {{ end }}

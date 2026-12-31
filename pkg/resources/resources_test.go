@@ -17,11 +17,11 @@ limitations under the License.
 package resources
 
 import (
+	"reflect"
 	"testing"
 
-	"github.com/go-test/deep"
-
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -47,8 +47,6 @@ func TestInClusterApiserverIP(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
 			cluster := &kubermaticv1.Cluster{}
 			cluster.Spec.ClusterNetwork.Services.CIDRBlocks = []string{tc.cidr}
 
@@ -84,8 +82,6 @@ func TestUserClusterDNSResolverIP(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
 			cluster := &kubermaticv1.Cluster{}
 			cluster.Spec.ClusterNetwork.Services.CIDRBlocks = []string{tc.cidr}
 
@@ -575,7 +571,124 @@ func TestSetResourceRequirementsDoesNotChangeDefaults(t *testing.T) {
 		t.Fatalf("function should not have returned an error, but got: %v", err)
 	}
 
-	if diff := deep.Equal(backup, defaults); diff != nil {
-		t.Fatalf("The defaults have changed: %v\n", diff)
+	if !diff.SemanticallyEqual(defaults, backup) {
+		t.Fatalf("The defaults have changed:\n%v", diff.ObjectDiff(defaults, backup))
+	}
+}
+
+func TestGetNodePortsAllowedIPRanges(t *testing.T) {
+	testCases := []struct {
+		name                string
+		cluster             *kubermaticv1.Cluster
+		allowedIPRanges     kubermaticv1.NetworkRanges
+		allowedIPRange      string
+		seedAllowedIPRanges kubermaticv1.NetworkRanges
+		expectedResult      kubermaticv1.NetworkRanges
+	}{
+		{
+			name: "Duplicate entry in allowedIPRanges",
+			allowedIPRanges: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{"10.10.10.0/24", "::/0"},
+			},
+			allowedIPRange: "10.10.10.0/24",
+			expectedResult: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{"10.10.10.0/24", "::/0"},
+			},
+		},
+		{
+			name: "Unique entries in allowedIPRanges",
+			allowedIPRanges: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{"20.20.20.0/24", "::/0"},
+			},
+			allowedIPRange: "10.10.10.0/24",
+			expectedResult: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{"20.20.20.0/24", "::/0", "10.10.10.0/24"},
+			},
+		},
+		{
+			name: "Empty entry in allowedIPRange",
+			allowedIPRanges: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{"20.20.20.0/24", "::/0"},
+			},
+			allowedIPRange: "",
+			expectedResult: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{"20.20.20.0/24", "::/0"},
+			},
+		},
+		{
+			name: "No specified IP ranges, IPv4 only cluster",
+			cluster: &kubermaticv1.Cluster{
+				Spec: kubermaticv1.ClusterSpec{
+					ClusterNetwork: kubermaticv1.ClusterNetworkingConfig{
+						Pods: kubermaticv1.NetworkRanges{
+							CIDRBlocks: []string{"192.168.0.0/16"},
+						},
+					},
+				},
+			},
+			expectedResult: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{IPv4MatchAnyCIDR},
+			},
+		},
+		{
+			name: "No specified IP ranges, IPv6 only cluster",
+			cluster: &kubermaticv1.Cluster{
+				Spec: kubermaticv1.ClusterSpec{
+					ClusterNetwork: kubermaticv1.ClusterNetworkingConfig{
+						Pods: kubermaticv1.NetworkRanges{
+							CIDRBlocks: []string{"fd00::/8"},
+						},
+					},
+				},
+			},
+			expectedResult: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{IPv6MatchAnyCIDR},
+			},
+		},
+		{
+			name: "No specified IP ranges, dual-stack cluster",
+			cluster: &kubermaticv1.Cluster{
+				Spec: kubermaticv1.ClusterSpec{
+					ClusterNetwork: kubermaticv1.ClusterNetworkingConfig{
+						Pods: kubermaticv1.NetworkRanges{
+							CIDRBlocks: []string{"192.168.0.0/16", "fd00::/8"},
+						},
+					},
+				},
+			},
+			expectedResult: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{IPv4MatchAnyCIDR, IPv6MatchAnyCIDR},
+			},
+		},
+		{
+			name: "Specified seed allowed IP ranges",
+			seedAllowedIPRanges: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{"10.10.10.0/24", "::/0"},
+			},
+			expectedResult: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{"10.10.10.0/24", "::/0"},
+			},
+		},
+		{
+			name: "Specified seed allowed IP ranges but there are set cluster allowed IP ranges",
+			allowedIPRanges: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{"20.20.20.0/24", "::/0"},
+			},
+			seedAllowedIPRanges: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{"10.10.10.0/24", "::/0"},
+			},
+			expectedResult: kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{"20.20.20.0/24", "::/0"},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := GetNodePortsAllowedIPRanges(tc.cluster, &tc.allowedIPRanges, tc.allowedIPRange, &tc.seedAllowedIPRanges)
+			if !reflect.DeepEqual(result, tc.expectedResult) {
+				t.Errorf("wrong result, expected: %s, result: %s", tc.expectedResult, result)
+			}
+		})
 	}
 }

@@ -19,25 +19,34 @@ package main
 import (
 	"context"
 	"flag"
-	"fmt"
+	"strings"
 
 	"github.com/go-logr/zapr"
 	"go.uber.org/zap"
 
+	catalogv1alpha1 "k8c.io/application-catalog-manager/pkg/apis/applicationcatalog/v1alpha1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	masterctrl "k8c.io/kubermatic/v2/pkg/controller/operator/master"
 	seedctrl "k8c.io/kubermatic/v2/pkg/controller/operator/seed"
+	seedinit "k8c.io/kubermatic/v2/pkg/controller/operator/seed-init"
 	seedcontrollerlifecycle "k8c.io/kubermatic/v2/pkg/controller/shared/seed-controller-lifecycle"
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
-	"k8c.io/kubermatic/v2/pkg/pprof"
-	"k8c.io/kubermatic/v2/pkg/provider"
+	kubernetesprovider "k8c.io/kubermatic/v2/pkg/provider/kubernetes"
+	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/util/cli"
+	"k8c.io/kubermatic/v2/pkg/util/flagopts"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 
-	"k8s.io/klog"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 	ctrlruntime "sigs.k8s.io/controller-runtime"
 	ctrlruntimelog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gwapischeme "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned/scheme"
 )
 
 type controllerRunOptions struct {
@@ -46,15 +55,21 @@ type controllerRunOptions struct {
 	workerCount          int
 	workerName           string
 	enableLeaderElection bool
+	// enableGatewayAPI binds the --enable-gateway-api flag.
+	//
+	// Deprecated: As of KKP 2.31 Gateway API is the enforced default; this field is no
+	// longer read and is retained only so the flag still parses for backwards compatibility
+	// with older charts that still pass it.
+	enableGatewayAPI         bool
+	httprouteWatchNamespaces string
 }
 
-//nolint:gocritic,exitAfterDefer
 func main() {
-	ctx := context.Background()
+	ctx := signals.SetupSignalHandler()
 
 	klog.InitFlags(nil)
 
-	pprofOpts := &pprof.Opts{}
+	pprofOpts := &flagopts.PProf{}
 	pprofOpts.AddFlags(flag.CommandLine)
 	logOpts := kubermaticlog.NewDefaultOptions()
 	logOpts.AddFlags(flag.CommandLine)
@@ -65,20 +80,27 @@ func main() {
 	flag.StringVar(&opt.internalAddr, "internal-address", "127.0.0.1:8085", "The address on which the /metrics endpoint will be served")
 	flag.StringVar(&opt.workerName, "worker-name", "", "The name of the worker that will only processes resources with label=worker-name.")
 	flag.BoolVar(&opt.enableLeaderElection, "enable-leader-election", false,
-		"Enable leader election for controller manager. "+
-			"Enabling this will ensure there is only one active controller manager.")
+		"Enable leader election for controller manager. Enabling this will ensure there is only one active controller manager.")
+	flag.BoolVar(
+		&opt.enableGatewayAPI,
+		"enable-gateway-api",
+		true,
+		"Deprecated and ignored: Gateway API is always enabled as of KKP 2.31. Retained for backwards compatibility with older charts that still pass the flag.",
+	)
+	flag.StringVar(
+		&opt.httprouteWatchNamespaces,
+		"httproute-watch-namespaces",
+		"monitoring,mla",
+		"Comma-separated list of namespaces to watch HTTPRoutes for Gateway listener sync.",
+	)
 	flag.Parse()
 
 	rawLog := kubermaticlog.New(logOpts.Debug, logOpts.Format).Named(opt.workerName)
 	log := rawLog.Sugar()
-	defer func() {
-		if err := log.Sync(); err != nil {
-			fmt.Println(err)
-		}
-	}()
 
 	// update global logger instance
 	kubermaticlog.Logger = log
+	reconciling.Configure(log)
 
 	// set the logger used by sigs.k8s.io/controller-runtime
 	ctrlruntimelog.SetLogger(zapr.NewLogger(rawLog.WithOptions(zap.AddCallerSkip(1))))
@@ -87,24 +109,55 @@ func main() {
 		log.Fatal("-namespace is a mandatory flag")
 	}
 
-	v := kubermatic.NewDefaultVersions()
-	log.With("kubermatic", v.Kubermatic, "ui", v.UI).Infof("Moin, moin, I'm the Kubermatic %s Operator and these are the versions I work with.", v.KubermaticEdition)
+	httprouteWatchNamespaces := sets.New[string]()
+	for ns := range strings.SplitSeq(opt.httprouteWatchNamespaces, ",") {
+		ns = strings.TrimSpace(ns)
+		if ns != "" {
+			httprouteWatchNamespaces.Insert(ns)
+		}
+	}
+
+	if httprouteWatchNamespaces.Len() == 0 {
+		log.Fatal("-httproute-watch-namespaces must contain at least one namespace")
+	}
+
+	versions := kubermatic.GetVersions()
+	helloLog := log.With("kubermatic-tag", versions.KubermaticContainerTag, "ui-tag", versions.UIContainerTag, "edition")
+
+	cli.Hello(helloLog, "Kubermatic Operator", &versions)
 
 	mgr, err := manager.New(ctrlruntime.GetConfigOrDie(), manager.Options{
-		MetricsBindAddress: opt.internalAddr,
-		LeaderElection:     opt.enableLeaderElection,
-		LeaderElectionID:   "operator.kubermatic.io",
+		BaseContext: func() context.Context {
+			return ctx
+		},
+		Metrics:          metricsserver.Options{BindAddress: opt.internalAddr},
+		LeaderElection:   opt.enableLeaderElection,
+		LeaderElectionID: "operator.kubermatic.k8c.io",
+		PprofBindAddress: pprofOpts.ListenAddress,
 	})
 	if err != nil {
 		log.Fatalw("Failed to create Controller Manager instance", zap.Error(err))
 	}
 
-	if err := mgr.Add(pprofOpts); err != nil {
-		log.Fatalw("Failed to add pprof endpoint", zap.Error(err))
+	if err := kubermaticv1.AddToScheme(mgr.GetScheme()); err != nil {
+		log.Fatalw("Failed to register scheme", zap.Stringer("api", kubermaticv1.SchemeGroupVersion), zap.Error(err))
 	}
 
-	if err := operatorv1alpha1.AddToScheme(mgr.GetScheme()); err != nil {
-		log.Fatalw("Failed to register scheme", zap.Stringer("api", operatorv1alpha1.SchemeGroupVersion), zap.Error(err))
+	if err := catalogv1alpha1.AddToScheme(mgr.GetScheme()); err != nil {
+		log.Fatalw("Failed to register scheme", zap.Stringer("api", catalogv1alpha1.SchemeGroupVersion), zap.Error(err))
+	}
+
+	if err := apiextensionsv1.AddToScheme(mgr.GetScheme()); err != nil {
+		log.Fatalw("Failed to register scheme", zap.Stringer("api", apiextensionsv1.SchemeGroupVersion), zap.Error(err))
+	}
+
+	if err := gwapischeme.AddToScheme(mgr.GetScheme()); err != nil {
+		log.Fatalw("Failed to register scheme", zap.Stringer("api", gatewayv1.GroupVersion), zap.Error(err))
+	}
+
+	configGetter, err := kubernetesprovider.DynamicKubermaticConfigurationGetterFactory(mgr.GetClient(), opt.namespace)
+	if err != nil {
+		log.Fatalw("Failed to construct configGetter", zap.Error(err))
 	}
 
 	seedsGetter, err := seedsGetterFactory(ctx, mgr.GetClient(), opt)
@@ -112,22 +165,36 @@ func main() {
 		log.Fatalw("Failed to construct seedsGetter", zap.Error(err))
 	}
 
-	seedKubeconfigGetter, err := provider.SeedKubeconfigGetterFactory(ctx, mgr.GetClient())
+	seedKubeconfigGetter, err := kubernetesprovider.SeedKubeconfigGetterFactory(ctx, mgr.GetClient())
 	if err != nil {
 		log.Fatalw("Failed to construct seedKubeconfigGetter", zap.Error(err))
 	}
 
-	if err := masterctrl.Add(ctx, mgr, log, opt.namespace, opt.workerCount, opt.workerName); err != nil {
+	seedClientGetter := kubernetesprovider.SeedClientGetterFactory(seedKubeconfigGetter)
+
+	err = masterctrl.Add(
+		mgr,
+		log,
+		opt.namespace,
+		opt.workerCount,
+		opt.workerName,
+		sets.List(httprouteWatchNamespaces),
+	)
+	if err != nil {
 		log.Fatalw("Failed to add operator-master controller", zap.Error(err))
+	}
+
+	if err := seedinit.Add(ctx, log, opt.namespace, mgr, seedClientGetter, opt.workerCount, opt.workerName); err != nil {
+		log.Fatalw("Failed to add seed-init controller", zap.Error(err))
 	}
 
 	seedOperatorControllerFactory := func(ctx context.Context, mgr manager.Manager, seedManagerMap map[string]manager.Manager) (string, error) {
 		return seedctrl.ControllerName, seedctrl.Add(
-			ctx,
 			log,
 			opt.namespace,
 			mgr,
 			seedManagerMap,
+			configGetter,
 			seedsGetter,
 			opt.workerCount,
 			opt.workerName,
@@ -138,7 +205,7 @@ func main() {
 		log.Fatalw("Failed to create seed-lifecycle controller", zap.Error(err))
 	}
 
-	if err := mgr.Start(signals.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		log.Fatalw("Cannot start manager", zap.Error(err))
 	}
 }

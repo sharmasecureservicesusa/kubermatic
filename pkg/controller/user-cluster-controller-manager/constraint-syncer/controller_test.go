@@ -1,4 +1,4 @@
-// +build ee
+//go:build ee
 
 /*
 Copyright 2020 The Kubermatic Kubernetes Platform contributors.
@@ -19,29 +19,28 @@ limitations under the License.
 package constraintsyncer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"reflect"
 	"testing"
 	"time"
 
-	kubermaticapiv1 "k8c.io/kubermatic/v2/pkg/api/v1"
-	apiv2 "k8c.io/kubermatic/v2/pkg/api/v2"
-	v1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	"k8c.io/kubermatic/v2/pkg/handler/test"
-	constrainthandler "k8c.io/kubermatic/v2/pkg/handler/v2/constraint"
+	apiv2 "k8c.io/kubermatic/sdk/v2/api/v2"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/test"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
+	"k8c.io/kubermatic/v2/pkg/test/generator"
 
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/diff"
-	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/tools/record"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/tools/events"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -51,9 +50,8 @@ const (
 )
 
 func TestReconcile(t *testing.T) {
-	if err := test.RegisterScheme(test.SchemeBuilder); err != nil {
-		t.Fatal(err)
-	}
+	testScheme := fake.NewScheme()
+	utilruntime.Must(test.GatekeeperSchemeBuilder.AddToScheme(testScheme))
 
 	testCases := []struct {
 		name                 string
@@ -69,22 +67,22 @@ func TestReconcile(t *testing.T) {
 				Namespace: "namespace",
 				Name:      constraintName,
 			},
-			expectedConstraint: test.GenDefaultAPIConstraint(constraintName, kind),
-			seedClient: fakectrlruntimeclient.
+			expectedConstraint: generator.GenDefaultAPIConstraint(constraintName, kind),
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
+				WithScheme(testScheme).
 				WithObjects(
 					func() ctrlruntimeclient.Object {
-						c := test.GenConstraint(constraintName, "namespace", kind)
-						c.Spec.Parameters = map[string]interface{}{
-							"rawJSON": `{"labels":["gatekeeper","opa"]}`,
+						c := generator.GenConstraint(constraintName, "namespace", kind)
+						c.Spec.Parameters = map[string]json.RawMessage{
+							"rawJSON": []byte(`"{\"labels\":[\"gatekeeper\",\"opa\"]}"`),
 						}
 						return c
 					}()).
 				Build(),
-			userClient: fakectrlruntimeclient.
+			userClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
+				WithScheme(testScheme).
 				Build(),
 		},
 		{
@@ -94,20 +92,20 @@ func TestReconcile(t *testing.T) {
 				Name:      constraintName,
 			},
 			expectedGetErrStatus: metav1.StatusReasonNotFound,
-			seedClient: fakectrlruntimeclient.
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
-				WithObjects(func() *v1.Constraint {
-					c := test.GenConstraint(constraintName, "namespace", kind)
+				WithScheme(testScheme).
+				WithObjects(func() *kubermaticv1.Constraint {
+					c := generator.GenConstraint(constraintName, "namespace", kind)
 					deleteTime := metav1.NewTime(time.Now())
 					c.DeletionTimestamp = &deleteTime
-					c.Finalizers = []string{kubermaticapiv1.GatekeeperConstraintCleanupFinalizer}
+					c.Finalizers = []string{kubermaticv1.GatekeeperConstraintCleanupFinalizer}
 					return c
 				}()).
 				Build(),
-			userClient: fakectrlruntimeclient.
+			userClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
+				WithScheme(testScheme).
 				WithObjects(&test.RequiredLabel{
 					ObjectMeta: metav1.ObjectMeta{
 						Name: constraintName,
@@ -122,20 +120,20 @@ func TestReconcile(t *testing.T) {
 				Name:      constraintName,
 			},
 			expectedGetErrStatus: metav1.StatusReasonNotFound,
-			seedClient: fakectrlruntimeclient.
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
-				WithObjects(func() *v1.Constraint {
-					c := test.GenConstraint(constraintName, "namespace", kind)
+				WithScheme(testScheme).
+				WithObjects(func() *kubermaticv1.Constraint {
+					c := generator.GenConstraint(constraintName, "namespace", kind)
 					deleteTime := metav1.NewTime(time.Now())
 					c.DeletionTimestamp = &deleteTime
-					c.Finalizers = []string{kubermaticapiv1.GatekeeperConstraintCleanupFinalizer}
+					c.Finalizers = []string{kubermaticv1.GatekeeperConstraintCleanupFinalizer}
 					return c
 				}()).
 				Build(),
-			userClient: fakectrlruntimeclient.
+			userClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
+				WithScheme(testScheme).
 				Build(),
 		},
 		{
@@ -144,15 +142,15 @@ func TestReconcile(t *testing.T) {
 				Namespace: "namespace",
 				Name:      constraintName,
 			},
-			expectedConstraint: test.GenDefaultAPIConstraint(constraintName, kind),
-			seedClient: fakectrlruntimeclient.
+			expectedConstraint: generator.GenDefaultAPIConstraint(constraintName, kind),
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
-				WithObjects(test.GenConstraint(constraintName, "namespace", kind)).
+				WithScheme(testScheme).
+				WithObjects(generator.GenConstraint(constraintName, "namespace", kind)).
 				Build(),
-			userClient: fakectrlruntimeclient.
+			userClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
+				WithScheme(testScheme).
 				Build(),
 		},
 		{
@@ -162,18 +160,18 @@ func TestReconcile(t *testing.T) {
 				Name:      constraintName,
 			},
 			expectedGetErrStatus: metav1.StatusReasonNotFound,
-			seedClient: fakectrlruntimeclient.
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
-				WithObjects(func() *v1.Constraint {
-					c := test.GenConstraint(constraintName, "namespace", kind)
+				WithScheme(testScheme).
+				WithObjects(func() *kubermaticv1.Constraint {
+					c := generator.GenConstraint(constraintName, "namespace", kind)
 					c.Spec.Disabled = true
 					return c
 				}()).
 				Build(),
-			userClient: fakectrlruntimeclient.
+			userClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
+				WithScheme(testScheme).
 				Build(),
 		},
 		{
@@ -183,22 +181,80 @@ func TestReconcile(t *testing.T) {
 				Name:      constraintName,
 			},
 			expectedGetErrStatus: metav1.StatusReasonNotFound,
-			seedClient: fakectrlruntimeclient.
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
-				WithObjects(func() *v1.Constraint {
-					c := test.GenConstraint(constraintName, "namespace", kind)
+				WithScheme(testScheme).
+				WithObjects(func() *kubermaticv1.Constraint {
+					c := generator.GenConstraint(constraintName, "namespace", kind)
 					c.Spec.Disabled = true
 					return c
 				}()).
 				Build(),
-			userClient: fakectrlruntimeclient.
+			userClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
+				WithScheme(testScheme).
 				WithObjects(&test.RequiredLabel{
 					ObjectMeta: metav1.ObjectMeta{
 						Name: constraintName,
 					},
+				}).
+				Build(),
+		},
+		{
+			name: "scenario 7: sync constraint to user cluster with enforcement Action defined",
+			namespacedName: types.NamespacedName{
+				Namespace: "namespace",
+				Name:      constraintName,
+			},
+			expectedConstraint: func() apiv2.Constraint {
+				constraint := generator.GenDefaultAPIConstraint(constraintName, kind)
+				constraint.Spec.EnforcementAction = "deny"
+				return constraint
+			}(),
+			seedClient: fake.
+				NewClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(
+					func() *kubermaticv1.Constraint {
+						constraint := generator.GenConstraint(constraintName, "namespace", kind)
+						constraint.Spec.EnforcementAction = "deny"
+						return constraint
+					}(),
+				).
+				Build(),
+			userClient: fake.
+				NewClientBuilder().
+				WithScheme(testScheme).
+				Build(),
+		},
+		{
+			name: "scenario 8: update constraint to user cluster with enforcement Action removed",
+			namespacedName: types.NamespacedName{
+				Namespace: "namespace",
+				Name:      constraintName,
+			},
+			expectedConstraint: func() apiv2.Constraint {
+				constraint := generator.GenDefaultAPIConstraint(constraintName, kind)
+				return constraint
+			}(),
+			seedClient: fake.
+				NewClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(
+					func() *kubermaticv1.Constraint {
+						constraint := generator.GenConstraint(constraintName, "namespace", kind)
+						return constraint
+					}(),
+				).
+				Build(),
+			userClient: fake.
+				NewClientBuilder().
+				WithScheme(testScheme).
+				WithObjects(&test.RequiredLabel{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: constraintName,
+					},
+					Spec: test.ConstraintSpec{EnforcementAction: "warn"},
 				}).
 				Build(),
 		},
@@ -209,7 +265,7 @@ func TestReconcile(t *testing.T) {
 			ctx := context.Background()
 			r := &reconciler{
 				log:        kubermaticlog.Logger,
-				recorder:   &record.FakeRecorder{},
+				recorder:   &events.FakeRecorder{},
 				seedClient: tc.seedClient,
 				userClient: tc.userClient,
 				clusterIsPaused: func(c context.Context) (bool, error) {
@@ -224,8 +280,8 @@ func TestReconcile(t *testing.T) {
 
 			reqLabel := &unstructured.Unstructured{}
 			reqLabel.SetGroupVersionKind(schema.GroupVersionKind{
-				Group:   constrainthandler.ConstraintsGroup,
-				Version: constrainthandler.ConstraintsVersion,
+				Group:   "constraints.gatekeeper.sh",
+				Version: "v1beta1",
 				Kind:    kind,
 			})
 			err := tc.userClient.Get(ctx, types.NamespacedName{Name: constraintName}, reqLabel)
@@ -234,8 +290,8 @@ func TestReconcile(t *testing.T) {
 					t.Fatalf("expected error status %s, instead got constraint: %v", tc.expectedGetErrStatus, reqLabel)
 				}
 
-				if tc.expectedGetErrStatus != errors.ReasonForError(err) {
-					t.Fatalf("Expected error status %s differs from the expected one %s", tc.expectedGetErrStatus, errors.ReasonForError(err))
+				if tc.expectedGetErrStatus != apierrors.ReasonForError(err) {
+					t.Fatalf("Expected error status %s differs from the expected one %s", tc.expectedGetErrStatus, apierrors.ReasonForError(err))
 				}
 				return
 			}
@@ -245,9 +301,9 @@ func TestReconcile(t *testing.T) {
 			}
 
 			// get match
-			matchMap, err := unmarshallToJSONMap(tc.expectedConstraint.Spec.Match)
+			matchMap, err := unmarshalToJSONMap(tc.expectedConstraint.Spec.Match)
 			if err != nil {
-				t.Fatalf("failed to unmarshall expected match: %v", err)
+				t.Fatalf("failed to unmarshal expected match: %v", err)
 			}
 			resultMatch, found, err := unstructured.NestedFieldNoCopy(reqLabel.Object, "spec", "match")
 			if err != nil || !found {
@@ -260,10 +316,9 @@ func TestReconcile(t *testing.T) {
 			}
 
 			// compare
-			if !reflect.DeepEqual(matchMap, resultMatch) {
-				t.Fatalf(" diff: %s", diff.ObjectGoPrintSideBySide(matchMap, matchMap))
+			if !diff.SemanticallyEqual(matchMap, resultMatch) {
+				t.Fatalf("Objects differ:\n%v", diff.ObjectDiff(matchMap, resultMatch))
 			}
-
 			// cast params to bytes for comparison
 			expectedParamsBytes, err := json.Marshal(tc.expectedConstraint.Spec.Parameters)
 			if err != nil {
@@ -275,12 +330,24 @@ func TestReconcile(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if !reflect.DeepEqual(expectedParamsBytes, resultParamsBytes) {
-				t.Fatalf(" diff: %s", diff.ObjectGoPrintSideBySide(expectedParamsBytes, resultParamsBytes))
+			if !bytes.Equal(expectedParamsBytes, resultParamsBytes) {
+				t.Fatalf("Parameters differ:\n%v", diff.ObjectDiff(tc.expectedConstraint.Spec.Parameters, resultParamsBytes))
 			}
 
-			if !reflect.DeepEqual(reqLabel.GetName(), tc.expectedConstraint.Name) {
-				t.Fatalf(" diff: %s", diff.ObjectGoPrintSideBySide(reqLabel.GetName(), tc.expectedConstraint.Name))
+			if reqLabel.GetName() != tc.expectedConstraint.Name {
+				t.Fatalf("Expected name %q, got %q", tc.expectedConstraint.Name, reqLabel.GetName())
+			}
+
+			// Check EnforcementAction is set with expected value
+			resultEnforcementAction, found, err := unstructured.NestedFieldNoCopy(reqLabel.Object, spec, enforcementAction)
+			if err != nil {
+				t.Fatalf("failed to get nested enforcementAction field: %v", err)
+			}
+			if !found {
+				resultEnforcementAction = ""
+			}
+			if tc.expectedConstraint.Spec.EnforcementAction != resultEnforcementAction {
+				t.Fatalf("Expected .spec.enforcementAction '%s', got '%s'", tc.expectedConstraint.Spec.EnforcementAction, resultEnforcementAction)
 			}
 		})
 	}

@@ -19,33 +19,56 @@ package mla
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 
-	"github.com/grafana/grafana/pkg/models"
 	"go.uber.org/zap"
 
 	grafanasdk "github.com/kubermatic/grafanasdk"
-	"k8c.io/kubermatic/v2/pkg/controller/master-controller-manager/rbac"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
-func getOrgByProject(ctx context.Context, grafanaClient *grafanasdk.Client, project *kubermaticv1.Project) (grafanasdk.Org, error) {
-	orgID, ok := project.GetAnnotations()[grafanaOrgAnnotationKey]
+func getOrgIDForProject(project *kubermaticv1.Project) (uint, bool) {
+	annotation, ok := project.GetAnnotations()[GrafanaOrgAnnotationKey]
 	if !ok {
-		return grafanasdk.Org{}, fmt.Errorf("project should have grafana org annotation set")
+		return 0, false
 	}
-	id, err := strconv.ParseUint(orgID, 10, 32)
+
+	id, err := strconv.ParseUint(annotation, 10, 32)
 	if err != nil {
-		return grafanasdk.Org{}, err
+		return 0, false
 	}
-	return grafanaClient.GetOrgById(ctx, uint(id))
+
+	return uint(id), true
 }
 
-func getGrafanaOrgUser(ctx context.Context, grafanaClient *grafanasdk.Client, orgID, uid uint) (*grafanasdk.OrgUser, error) {
+// getOrgByProject gets the org ID from the project's annotation and
+// then fetches the organization from Grafana. The function will also ensure
+// that the org name matches the project name, in order to prevent any
+// controller from accidentally reconciling content into the wrong org.
+func getOrgByProject(ctx context.Context, grafanaClient *grafanasdk.Client, project *kubermaticv1.Project) (grafanasdk.Org, error) {
+	orgID, ok := getOrgIDForProject(project)
+	if !ok {
+		return grafanasdk.Org{}, errors.New("project should have grafana org annotation set")
+	}
+
+	org, err := grafanaClient.GetOrgById(ctx, orgID)
+	if err != nil {
+		return grafanasdk.Org{}, fmt.Errorf("failed to get Grafana org: %w", err)
+	}
+
+	if !orgNameMatchesProject(project, org.Name) {
+		return grafanasdk.Org{}, fmt.Errorf("Grafana org %d has invalid name (%q)", orgID, org.Name)
+	}
+
+	return org, nil
+}
+
+func GetGrafanaOrgUser(ctx context.Context, grafanaClient *grafanasdk.Client, orgID, uid uint) (*grafanasdk.OrgUser, error) {
 	users, err := grafanaClient.GetOrgUsers(ctx, orgID)
 	if err != nil {
 		return nil, err
@@ -59,9 +82,9 @@ func getGrafanaOrgUser(ctx context.Context, grafanaClient *grafanasdk.Client, or
 	return nil, nil
 }
 
-func addUserToOrg(ctx context.Context, grafanaClient *grafanasdk.Client, org grafanasdk.Org, user *grafanasdk.User, role models.RoleType) error {
+func addUserToOrg(ctx context.Context, grafanaClient *grafanasdk.Client, org grafanasdk.Org, user *grafanasdk.User, role grafanasdk.RoleType) error {
 	// checking if user already exists in the corresponding organization
-	orgUser, err := getGrafanaOrgUser(ctx, grafanaClient, org.ID, user.ID)
+	orgUser, err := GetGrafanaOrgUser(ctx, grafanaClient, org.ID, user.ID)
 	if err != nil {
 		return fmt.Errorf("unable to get user : %w", err)
 	}
@@ -79,7 +102,8 @@ func addUserToOrg(ctx context.Context, grafanaClient *grafanasdk.Client, org gra
 			Role:         string(role),
 		}
 		if status, err := grafanaClient.UpdateOrgUser(ctx, userRole, org.ID, orgUser.ID); err != nil {
-			return fmt.Errorf("unable to update grafana user role: %w (status: %s, message: %s)", err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
+			return fmt.Errorf("unable to update grafana user role: %w (status: %s, message: %s)", err,
+				ptr.Deref(status.Status, "no status"), ptr.Deref(status.Message, "no message"))
 		}
 	}
 
@@ -89,19 +113,17 @@ func addUserToOrg(ctx context.Context, grafanaClient *grafanasdk.Client, org gra
 func removeUserFromOrg(ctx context.Context, grafanaClient *grafanasdk.Client, org grafanasdk.Org, user *grafanasdk.User) error {
 	status, err := grafanaClient.DeleteOrgUser(ctx, org.ID, user.ID)
 	if err != nil {
-		return fmt.Errorf("failed to delete org user: %w (status: %s, message: %s)", err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
+		return fmt.Errorf("failed to delete org user: %w (status: %s, message: %s)", err,
+			ptr.Deref(status.Status, "no status"), ptr.Deref(status.Message, "no message"))
 	}
 	return nil
 }
 
-func ensureOrgUser(ctx context.Context, grafanaClient *grafanasdk.Client, project *kubermaticv1.Project, userProjectBinding *kubermaticv1.UserProjectBinding) error {
-	user, err := grafanaClient.LookupUser(ctx, userProjectBinding.Spec.UserEmail)
+func ensureOrgUser(ctx context.Context, grafanaClient *grafanasdk.Client, project *kubermaticv1.Project, email string, role grafanasdk.RoleType) error {
+	user, err := grafanaClient.LookupUser(ctx, email)
 	if err != nil {
 		return err
 	}
-
-	group := rbac.ExtractGroupPrefix(userProjectBinding.Spec.Group)
-	role := groupToRole[group]
 
 	org, err := getOrgByProject(ctx, grafanaClient, project)
 	if err != nil {
@@ -117,20 +139,23 @@ func addGrafanaOrgUser(ctx context.Context, grafanaClient *grafanasdk.Client, or
 		Role:         role,
 	}
 	if status, err := grafanaClient.AddOrgUser(ctx, userRole, orgID); err != nil {
-		return fmt.Errorf("failed to add grafana user to org: %w (status: %s, message: %s)", err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
+		return fmt.Errorf("failed to add grafana user to org: %w (status: %s, message: %s)", err,
+			ptr.Deref(status.Status, "no status"), ptr.Deref(status.Message, "no message"))
 	}
 	return nil
 }
 
 func addDashboards(ctx context.Context, log *zap.SugaredLogger, grafanaClient *grafanasdk.Client, configMap *corev1.ConfigMap) error {
-	for _, data := range configMap.Data {
+	for key, data := range configMap.Data {
 		var board grafanasdk.Board
 		if err := json.Unmarshal([]byte(data), &board); err != nil {
-			return fmt.Errorf("unable to unmarshal dashboard: %w", err)
+			return fmt.Errorf("unable to unmarshal dashboard from ConfigMap %s/%s (%s): %w", configMap.Namespace, configMap.Name, key, err)
 		}
 		if status, err := grafanaClient.SetDashboard(ctx, board, grafanasdk.SetDashboardParams{Overwrite: true}); err != nil {
-			log.Debugf("unable to set dashboard: %w (status: %s, message: %s)",
-				err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
+			log.Errorw("unable to set dashboard",
+				zap.Error(err),
+				"status", ptr.Deref(status.Status, "no status"),
+				"message", ptr.Deref(status.Message, "no message"))
 			return err
 		}
 	}
@@ -144,12 +169,14 @@ func deleteDashboards(ctx context.Context, log *zap.SugaredLogger, grafanaClient
 			return fmt.Errorf("unable to unmarshal dashboard: %w", err)
 		}
 		if board.UID == "" {
-			log.Debugf("dashboard %s doesn't have UID set, skipping", board.Title)
+			log.Debugw("dashboard doesn't have UID set, skipping", "title", board.Title)
 			continue
 		}
-		if status, err := grafanaClient.DeleteDashboardByUID(ctx, board.UID); err != nil {
-			log.Debugf("unable to delete dashboard: %w (status: %s, message: %s)",
-				err, pointer.StringPtrDerefOr(status.Status, "no status"), pointer.StringPtrDerefOr(status.Message, "no message"))
+		if status, err := grafanaClient.DeleteDashboardByUID(ctx, board.UID); err != nil && !errors.As(err, &grafanasdk.ErrNotFound{}) {
+			log.Errorw("unable to delete dashboard",
+				zap.Error(err),
+				"status", ptr.Deref(status.Status, "no status"),
+				"message", ptr.Deref(status.Message, "no message"))
 			return err
 		}
 	}

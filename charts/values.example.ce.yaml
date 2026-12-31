@@ -12,57 +12,113 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Dex Is the OpenID Provider for Kubermatic.
+# Gateway API is the default ingress path as of KKP 2.31. Dex is exposed via an HTTPRoute
+# attached to the platform Gateway managed by the kubermatic-operator; TLS for the external
+# domain is terminated at the Gateway listener (configured via the KubermaticConfiguration
+# spec.ingress and cert-manager), so no per-chart Ingress/cert-manager annotations are needed.
+migrateGatewayAPI: true
+httpRoute:
+  # Name and namespace of the platform Gateway to attach the Dex HTTPRoute to.
+  gatewayName: kubermatic
+  gatewayNamespace: kubermatic
+  # configure your base domain, under which the Kubermatic dashboard shall be available
+  domain: "kkp.example.com"
+  # request timeout for the Dex HTTPRoute; 3600s supports long-running
+  # dashboard sessions such as the web terminal. Matches the chart default.
+  timeout: 3600s
+
 dex:
   ingress:
-    # configure your base domain, under which the Kubermatic dashboard shall be available
-    host: cluster.example.dev
+    # Gateway API (HTTPRoute) handles routing as of KKP 2.31; the upstream
+    # Dex Ingress stays disabled.
+    enabled: false
+  config:
+    issuer: "https://kkp.example.com/dex"
+    expiry:
+      signingKeys: "6h"
+      idTokens: "24h"
+    oauth2:
+      skipApprovalScreen: true
+      responseTypes:
+        - code
+        - token
+        - id_token
+    storage:
+      type: kubernetes
+      config:
+        inCluster: true
+    frontend:
+      issuer: dex
+      dir: /srv/dex/web
+      logoURL: theme/logo.svg
+      theme: light
 
-  clients:
-  # The "kubermatic" client is used for logging into the Kubermatic dashboard. It always
-  # needs to be configured.
-  - id: kubermatic
-    name: Kubermatic
-    # Generate a secure secret key
-    # Those can be generated on the shell using:
-    # cat /dev/urandom | tr -dc A-Za-z0-9 | head -c32
-    secret: <a-random-key>
-    RedirectURIs:
-    # ensure the URLs below use the dex.ingress.host configured above
-    - https://cluster.example.dev
-    - https://cluster.example.dev/projects
 
-  # Depending on your chosen login method, you need to configure either an OAuth provider like
-  # Google or GitHub, or configure a set of static passwords. Check the `charts/oauth/values.yaml`
-  # for an overview over all available connectors.
+    # Depending on your chosen login method, you need to configure either an OAuth provider like
+    # Google or GitHub, or configure a set of static passwords.
 
-  # For testing purposes, we configure a single static user/password combination.
-  staticPasswords:
-  - email: kubermatic@example.com
-    # bcrypt hash of the string "password", can be created using recent versions of htpasswd:
-    # `htpasswd -bnBC 10 "" PASSWORD_HERE | tr -d ':\n' | sed 's/$2y/$2a/'`
-    hash: "$2a$10$zMJhg/3axbm/m0KmoVxJiO1eO5gtNrgKDysy5GafQFrXY93OE9LsK"
+    # connectors:
+    #   - type: github
+    #     id: github
+    #     name: GitHub
+    #     config:
+    #       clientID: some-client-id
+    #       clientSecret: some-client-secret
+    #       redirectURI: https://kkp.example.com/dex/callback
+    #       orgs:
+    #       - name: kubermatic
 
-    # these are used within Kubermatic to identify the user
-    username: admin
-    userID: 08a8684b-db88-4b73-90a9-3cd1661f5466
+    enablePasswordDB: true # Enable it if you have staticPasswords.
 
-  # the cert-manager Issuer (or ClusterIssuer) responsible for managing the certificates
-  # If you want to deploy your own certificate without relying on cert-manager
-  # uncomment the next line and remove subsequent certIssuer configuration.
-  # certIssuer: null
-  certIssuer:
-    # For generating a certificate signed by a trusted root authority replace
-    # with "letsencrypt-prod".
-    name: letsencrypt-staging
-    kind: ClusterIssuer
+    # For testing purposes, we configure a single static user/password combination.
+    staticPasswords:
+      - email: kubermatic@example.com
+        # bcrypt hash of the string "password", can be created using recent versions of htpasswd:
+        # `htpasswd -bnBC 10 "" PASSWORD_HERE | tr -d ':\n' | sed 's/$2y/$2a/'`
+        hash: "$2a$10$zMJhg/3axbm/m0KmoVxJiO1eO5gtNrgKDysy5GafQFrXY93OE9LsK"
+
+        # these are used within Kubermatic to identify the user
+        username: admin
+        userID: 08a8684b-db88-4b73-90a9-3cd1661f5466
+
+
+    staticClients:
+      # The "kubermatic" client is used for logging into the Kubermatic dashboard
+      # (via the OIDC authorization-code flow). Its secret must be set as
+      # spec.auth.clientSecret in the KubermaticConfiguration.
+      - id: kubermatic
+        name: Kubermatic Dashboard
+        # Generate a secure secret key
+        # Those can be generated on the shell using:
+        # `cat /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c32`
+        secret: <a-random-key>
+        RedirectURIs:
+          # ensure the URLs below use the httpRoute.domain configured above
+          - https://kkp.example.com/api/v2/auth/callback
+
+      # The "kubermaticIssuer" client provides OIDC access to User Clusters (OIDC
+      # kubeconfig download, kubeconfig secret, Kubernetes Dashboard) when the
+      # "enableOIDCKubeconfig: true" option is set in KubermaticSetting. Its secret
+      # must be set as spec.auth.issuerClientSecret in the KubermaticConfiguration.
+      # More about this configuration at https://docs.kubermatic.com/kubermatic/latest/tutorials-howtos/oidc-provider-configuration/share-clusters-via-delegated-oidc-authentication/
+      # Deprecated single OIDC client setup only (spec.auth.clientID equal to spec.auth.issuerClientID):
+      # the dashboard login uses this client, so keep https://kkp.example.com/api/v2/auth/callback in its RedirectURIs.
+      - id: kubermaticIssuer
+        name: Kubermatic OIDC Issuer
+        # Generate a secure secret key, different from the one above.
+        secret: <another-random-key>
+        RedirectURIs:
+          # ensure the URLs below use the httpRoute.domain configured above
+          - https://kkp.example.com/api/v1/kubeconfig
+          - https://kkp.example.com/api/v2/kubeconfig/secret
+          - https://kkp.example.com/api/v2/dashboard/login
 
 minio:
-  storeSize: '500Gi'
+  storeSize: "500Gi"
   storageClass: minio-hdd
 
 telemetry:
   # uuid is the unique identifier of the client where the agent is running.
   # This field is required and will print an error message when that entry is missing.
-  # You can generate uuid using command uuidgen on your linux machine
+  # You can generate uuid using command `uuidgen` on your linux machine
   uuid: ""

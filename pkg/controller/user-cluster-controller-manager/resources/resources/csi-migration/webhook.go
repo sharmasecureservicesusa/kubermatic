@@ -21,31 +21,41 @@ import (
 
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates/triple"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
-	"k8s.io/utils/pointer"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
-// ValidatingwebhookConfigurationCreator returns the ValidatingwebhookConfiguration for the machine controller
-func ValidatingwebhookConfigurationCreator(caCert *x509.Certificate, namespace, name string) reconciling.NamedValidatingWebhookConfigurationCreatorGetter {
-	return func() (string, reconciling.ValidatingWebhookConfigurationCreator) {
+// ValidatingwebhookConfigurationReconciler returns the ValidatingwebhookConfiguration for the machine controller.
+func ValidatingwebhookConfigurationReconciler(caCert *x509.Certificate, namespace, name string) reconciling.NamedValidatingWebhookConfigurationReconcilerFactory {
+	return func() (string, reconciling.ValidatingWebhookConfigurationReconciler) {
 		return name, func(validatingWebhookConfiguration *admissionregistrationv1.ValidatingWebhookConfiguration) (*admissionregistrationv1.ValidatingWebhookConfiguration, error) {
 			sideEffect := admissionregistrationv1.SideEffectClassNone
+			matchPolicy := admissionregistrationv1.Exact
 			failurePolicy := admissionregistrationv1.Fail
-			validatingWebhookConfiguration.Name = name
-			validatingWebhookConfiguration.Namespace = namespace
+			scope := admissionregistrationv1.AllScopes
+
 			validatingWebhookConfiguration.Webhooks = []admissionregistrationv1.ValidatingWebhook{
 				{
-					Name: name,
+					Name:                    name,
+					AdmissionReviewVersions: []string{"v1"},
+					MatchPolicy:             &matchPolicy,
+					FailurePolicy:           &failurePolicy,
+					SideEffects:             &sideEffect,
+					TimeoutSeconds:          ptr.To[int32](30),
 					ClientConfig: admissionregistrationv1.WebhookClientConfig{
 						Service: &admissionregistrationv1.ServiceReference{
 							Namespace: namespace,
 							Name:      resources.CSIMigrationWebhookName,
-							Path:      pointer.String("/validate"),
+							Path:      ptr.To("/validate"),
+							Port:      ptr.To[int32](443),
 						},
 						CABundle: triple.EncodeCertPEM(caCert),
 					},
+					NamespaceSelector: &metav1.LabelSelector{},
+					ObjectSelector:    &metav1.LabelSelector{},
 					Rules: []admissionregistrationv1.RuleWithOperations{
 						{
 							Rule: admissionregistrationv1.Rule{
@@ -54,11 +64,11 @@ func ValidatingwebhookConfigurationCreator(caCert *x509.Certificate, namespace, 
 								},
 								APIVersions: []string{
 									"v1",
-									"v1beta1",
 								},
 								Resources: []string{
 									"storageclasses",
 								},
+								Scope: &scope,
 							},
 							Operations: []admissionregistrationv1.OperationType{
 								admissionregistrationv1.Create,
@@ -66,9 +76,6 @@ func ValidatingwebhookConfigurationCreator(caCert *x509.Certificate, namespace, 
 							},
 						},
 					},
-					SideEffects:             &sideEffect,
-					AdmissionReviewVersions: []string{"v1"},
-					FailurePolicy:           &failurePolicy,
 				},
 			}
 

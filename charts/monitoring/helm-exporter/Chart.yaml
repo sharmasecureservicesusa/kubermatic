@@ -12,19 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-apiVersion: v1
+apiVersion: v2
 name: helm-exporter
-version: 1.0.7
-appVersion: 0.4.3
+version: 9.9.9-dev
+appVersion: 1.3.0
 description: Exports Helm release information to Prometheus
 keywords:
-- kubermatic
-- monitoring
-- helm
-- helm-exporter
+  - kubermatic
+  - monitoring
+  - helm
+  - helm-exporter
 home: https://github.com/sstarcher/helm-exporter
 sources:
-- https://github.com/sstarcher/helm-exporter
-maintainers:
-- name: The Kubermatic Kubernetes Platform contributors
-  email: support@kubermatic.com
+  - https://github.com/sstarcher/helm-exporter
+  - https://github.com/sstarcher/helm-charts
+dependencies:
+  - repository: https://shanestarcher.com/helm-charts/
+    name: helm-exporter
+    version: 1.3.0

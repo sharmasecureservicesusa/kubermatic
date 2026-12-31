@@ -17,30 +17,29 @@ limitations under the License.
 package resources
 
 import (
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	rbacv1 "k8s.io/api/rbac/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const (
-	OperatorClusterRoleBindingName = "flatcar-linux-update-operator"
-	AgentClusterRoleBindingName    = "flatcar-linux-update-agent"
+	operatorClusterRoleBindingName = "flatcar-linux-update-operator"
+	agentClusterRoleBindingName    = "flatcar-linux-update-agent"
 )
 
-func OperatorClusterRoleBindingCreator() reconciling.NamedClusterRoleBindingCreatorGetter {
-	return func() (string, reconciling.ClusterRoleBindingCreator) {
-		return OperatorClusterRoleBindingName, func(crb *rbacv1.ClusterRoleBinding) (*rbacv1.ClusterRoleBinding, error) {
+func OperatorClusterRoleBindingReconciler(operatorNamespace string) reconciling.NamedClusterRoleBindingReconcilerFactory {
+	return func() (string, reconciling.ClusterRoleBindingReconciler) {
+		return operatorClusterRoleBindingName, func(crb *rbacv1.ClusterRoleBinding) (*rbacv1.ClusterRoleBinding, error) {
 			crb.RoleRef = rbacv1.RoleRef{
 				APIGroup: rbacv1.GroupName,
 				Kind:     "ClusterRole",
-				Name:     OperatorClusterRoleName,
+				Name:     operatorClusterRoleName,
 			}
 			crb.Subjects = []rbacv1.Subject{
 				{
 					Kind:      "ServiceAccount",
-					Name:      OperatorServiceAccountName,
-					Namespace: metav1.NamespaceSystem,
+					Name:      operatorServiceAccountName,
+					Namespace: operatorNamespace,
 				},
 			}
 			return crb, nil
@@ -48,19 +47,19 @@ func OperatorClusterRoleBindingCreator() reconciling.NamedClusterRoleBindingCrea
 	}
 }
 
-func AgentClusterRoleBindingCreator() reconciling.NamedClusterRoleBindingCreatorGetter {
-	return func() (string, reconciling.ClusterRoleBindingCreator) {
-		return AgentClusterRoleBindingName, func(crb *rbacv1.ClusterRoleBinding) (*rbacv1.ClusterRoleBinding, error) {
+func AgentClusterRoleBindingReconciler(operatorNamespace string) reconciling.NamedClusterRoleBindingReconcilerFactory {
+	return func() (string, reconciling.ClusterRoleBindingReconciler) {
+		return agentClusterRoleBindingName, func(crb *rbacv1.ClusterRoleBinding) (*rbacv1.ClusterRoleBinding, error) {
 			crb.RoleRef = rbacv1.RoleRef{
 				APIGroup: rbacv1.GroupName,
 				Kind:     "ClusterRole",
-				Name:     AgentClusterRoleName,
+				Name:     agentClusterRoleName,
 			}
 			crb.Subjects = []rbacv1.Subject{
 				{
 					Kind:      "ServiceAccount",
-					Name:      AgentServiceAccountName,
-					Namespace: metav1.NamespaceSystem,
+					Name:      agentServiceAccountName,
+					Namespace: operatorNamespace,
 				},
 			}
 			return crb, nil

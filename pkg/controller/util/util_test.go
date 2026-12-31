@@ -20,9 +20,8 @@ import (
 	"context"
 	"testing"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-
-	ctrlruntimefakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 )
 
 func TestConcurrencyLimitReached(t *testing.T) {
@@ -45,7 +44,7 @@ func TestConcurrencyLimitReached(t *testing.T) {
 
 	for _, testCase := range concurrencyLimitReachedTestCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			reached, err := ConcurrencyLimitReached(context.Background(), ctrlruntimefakeclient.NewClientBuilder().WithObjects(&kubermaticv1.Cluster{}).Build(), testCase.maxConcurrentLimit)
+			reached, err := ConcurrencyLimitReached(context.Background(), fake.NewClientBuilder().WithObjects(&kubermaticv1.Cluster{}).Build(), testCase.maxConcurrentLimit)
 
 			if err != nil {
 				t.Fatalf("failed to run test: %v with error: %v", testCase.name, err)

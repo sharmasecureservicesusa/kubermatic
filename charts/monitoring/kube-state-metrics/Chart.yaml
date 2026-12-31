@@ -12,19 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-apiVersion: v1
+apiVersion: v2
 name: kube-state-metrics
-version: 1.2.1
-appVersion: v2.2.0
+version: 9.9.9-dev
+appVersion: 2.15.0
 description: Kube-State-Metrics for Kubermatic
+type: application
 keywords:
-- kubermatic
-- monitoring
-- prometheus
-- kube-state-metrics
+  - kubermatic
+  - monitoring
+  - prometheus
+  - kube-state-metrics
 home: https://github.com/kubernetes/kube-state-metrics
 sources:
-- https://github.com/kubermatic/kubermatic
+  - https://github.com/kubernetes/kube-state-metrics/
 maintainers:
-- name: The Kubermatic Kubernetes Platform contributors
-  email: support@kubermatic.com
+  - name: The Kubermatic Kubernetes Platform contributors
+    email: support@kubermatic.com
+dependencies:
+  - name: kube-state-metrics
+    repository: https://prometheus-community.github.io/helm-charts
+    version: 5.30.0
+

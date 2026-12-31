@@ -20,16 +20,15 @@ import (
 	"context"
 	"testing"
 
-	"github.com/go-test/deep"
-
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -106,6 +105,55 @@ func TestReconciliation(t *testing.T) {
 			}},
 		},
 		{
+			name:         "Inherited labels get set when the cluster labels already match",
+			masterClient: namedProjectClientWithLabels(projectName, map[string]string{"foo": "bar"}),
+			seedClient: namedClusterWithInheritedLabels("baz", map[string]string{
+				kubermaticv1.ProjectIDLabelKey: projectName,
+				"foo":                          "bar",
+			}, nil),
+			expectedLabels: map[string]map[string]string{"baz": {
+				kubermaticv1.ProjectIDLabelKey: projectName,
+				"foo":                          "bar",
+			}},
+			expectedInheritedLabels: map[string]map[string]string{"baz": {
+				"foo": "bar",
+			}},
+		},
+		{
+			name:         "Label removed from the project is removed from the inherited labels",
+			masterClient: namedProjectClientWithLabels(projectName, map[string]string{"foo": "bar"}),
+			seedClient: namedClusterWithInheritedLabels("baz", map[string]string{
+				kubermaticv1.ProjectIDLabelKey: projectName,
+				"foo":                          "bar",
+				"stage":                        "dev",
+			}, map[string]string{
+				"foo":   "bar",
+				"stage": "dev",
+			}),
+			expectedLabels: map[string]map[string]string{"baz": {
+				kubermaticv1.ProjectIDLabelKey: projectName,
+				"foo":                          "bar",
+				"stage":                        "dev",
+			}},
+			expectedInheritedLabels: map[string]map[string]string{"baz": {
+				"foo": "bar",
+			}},
+		},
+		{
+			name:         "Last label removed from the project clears the inherited labels",
+			masterClient: namedProjectClientWithLabels(projectName, nil),
+			seedClient: namedClusterWithInheritedLabels("baz", map[string]string{
+				kubermaticv1.ProjectIDLabelKey: projectName,
+				"stage":                        "dev",
+			}, map[string]string{
+				"stage": "dev",
+			}),
+			expectedLabels: map[string]map[string]string{"baz": {
+				kubermaticv1.ProjectIDLabelKey: projectName,
+				"stage":                        "dev",
+			}},
+		},
+		{
 			name: "Absent project is handled gracefully",
 		},
 	}
@@ -115,10 +163,10 @@ func TestReconciliation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			if tc.masterClient == nil {
-				tc.masterClient = fakectrlruntimeclient.NewClientBuilder().Build()
+				tc.masterClient = fake.NewClientBuilder().Build()
 			}
 			if tc.seedClient == nil {
-				tc.seedClient = fakectrlruntimeclient.NewClientBuilder().Build()
+				tc.seedClient = fake.NewClientBuilder().Build()
 			}
 
 			ctx := context.Background()
@@ -141,12 +189,12 @@ func TestReconciliation(t *testing.T) {
 			}
 
 			for _, cluster := range clusters.Items {
-				if diff := deep.Equal(cluster.Labels, tc.expectedLabels[cluster.Name]); diff != nil {
-					t.Errorf("Expected labels on cluster %q do not match actual labels, diff: %v", cluster.Name, diff)
+				if expected := tc.expectedLabels[cluster.Name]; !diff.SemanticallyEqual(expected, cluster.Labels) {
+					t.Errorf("Expected labels on cluster %q do not match actual labels:\n%v", cluster.Name, diff.ObjectDiff(expected, cluster.Labels))
 				}
 
-				if diff := deep.Equal(cluster.Status.InheritedLabels, tc.expectedInheritedLabels[cluster.Name]); diff != nil {
-					t.Errorf("Expected inherited labels on cluster %q do not match actual inherited labels, diff: %v", cluster.Name, diff)
+				if expected := tc.expectedInheritedLabels[cluster.Name]; !diff.SemanticallyEqual(expected, cluster.Status.InheritedLabels) {
+					t.Errorf("Expected inherited labels on cluster %q do not match actual inherited labels:\n%v", cluster.Name, diff.ObjectDiff(expected, cluster.Status.InheritedLabels))
 				}
 			}
 		})
@@ -154,7 +202,19 @@ func TestReconciliation(t *testing.T) {
 }
 
 func namedProjectClientWithLabels(name string, labels map[string]string) ctrlruntimeclient.Client {
-	return fakectrlruntimeclient.NewClientBuilder().WithObjects(&kubermaticv1.Project{
+	return fake.NewClientBuilder().WithObjects(&kubermaticv1.Project{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   name,
+			Labels: labels,
+		},
+		Status: kubermaticv1.ProjectStatus{
+			Phase: kubermaticv1.ProjectActive,
+		},
+	}).Build()
+}
+
+func namedClusterWithLabels(name string, labels map[string]string) ctrlruntimeclient.Client {
+	return fake.NewClientBuilder().WithObjects(&kubermaticv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   name,
 			Labels: labels,
@@ -162,11 +222,16 @@ func namedProjectClientWithLabels(name string, labels map[string]string) ctrlrun
 	}).Build()
 }
 
-func namedClusterWithLabels(name string, labels map[string]string) ctrlruntimeclient.Client {
-	return fakectrlruntimeclient.NewClientBuilder().WithObjects(&kubermaticv1.Cluster{
+func namedClusterWithInheritedLabels(name string, labels, inheritedLabels map[string]string) ctrlruntimeclient.Client {
+	cluster := &kubermaticv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   name,
 			Labels: labels,
 		},
-	}).Build()
+		Status: kubermaticv1.ClusterStatus{
+			InheritedLabels: inheritedLabels,
+		},
+	}
+
+	return fake.NewClientBuilder().WithObjects(cluster).WithStatusSubresource(cluster).Build()
 }

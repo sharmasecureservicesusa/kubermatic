@@ -1,0 +1,6 @@
+dependencies:
+- name: consul
+  repository: https://helm.releases.hashicorp.com
+  version: 1.9.11
+digest: sha256:5ba73d9d13d6a131511bf00130fa46057ad82314467a59aa8ef87e21d06e8e94
+generated: "2026-10-02T13:13:10.074284+03:00"

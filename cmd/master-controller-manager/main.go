@@ -20,99 +20,115 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"os"
+	"strings"
 
+	"github.com/go-logr/zapr"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
+	"gopkg.in/yaml.v3"
 
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/collectors"
+	"k8c.io/kubermatic/v2/pkg/defaulting"
 	"k8c.io/kubermatic/v2/pkg/features"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
 	"k8c.io/kubermatic/v2/pkg/metrics"
 	metricserver "k8c.io/kubermatic/v2/pkg/metrics/server"
-	"k8c.io/kubermatic/v2/pkg/pprof"
 	"k8c.io/kubermatic/v2/pkg/provider"
+	kubernetesprovider "k8c.io/kubermatic/v2/pkg/provider/kubernetes"
+	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
 	"k8c.io/kubermatic/v2/pkg/util/cli"
+	"k8c.io/kubermatic/v2/pkg/util/flagopts"
 	"k8c.io/kubermatic/v2/pkg/util/workerlabel"
-	"k8c.io/kubermatic/v2/pkg/webhook"
+	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/klog"
+	"k8s.io/klog/v2"
 	ctrlruntime "sigs.k8s.io/controller-runtime"
 	ctrlruntimelog "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlruntimezaplog "sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	gatewayclientscheme "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned/scheme"
 )
 
 const (
-	controllerName = "kubermatic-master-controller-manager"
+	controllerName = "kkp-master-controller-manager"
 )
 
 type controllerRunOptions struct {
-	internalAddr            string
-	admissionWebhook        webhook.Options
-	enableLeaderElection    bool
-	leaderElectionNamespace string
-	featureGates            features.FeatureGate
+	internalAddr             string
+	enableLeaderElection     bool
+	leaderElectionNamespace  string
+	featureGates             features.FeatureGate
+	configFile               string
+	httprouteWatchNamespaces string
 
 	workerName string
 	namespace  string
 }
 
 type controllerContext struct {
-	ctx                     context.Context
-	mgr                     manager.Manager
-	log                     *zap.SugaredLogger
-	workerCount             int
-	workerName              string
-	workerNameLabelSelector labels.Selector
-	workerNamePredicate     predicate.Predicate
-	seedsGetter             provider.SeedsGetter
-	seedKubeconfigGetter    provider.SeedKubeconfigGetter
-	labelSelectorFunc       func(*metav1.ListOptions)
-	namespace               string
+	ctx                      context.Context
+	mgr                      manager.Manager
+	log                      *zap.SugaredLogger
+	workerCount              int
+	workerName               string
+	workerNameLabelSelector  labels.Selector
+	workerNamePredicate      predicate.Predicate
+	seedsGetter              provider.SeedsGetter
+	seedKubeconfigGetter     provider.SeedKubeconfigGetter
+	labelSelectorFunc        func(*metav1.ListOptions)
+	namespace                string
+	versions                 kubermatic.Versions
+	overwriteRegistry        string
+	featureGates             features.FeatureGate
+	httprouteWatchNamespaces []string
+
+	configGetter provider.KubermaticConfigurationGetter
 }
 
 func main() {
-	ctrlCtx := &controllerContext{}
+	ctrlCtx := &controllerContext{
+		versions: kubermatic.GetVersions(),
+	}
 	runOpts := controllerRunOptions{featureGates: features.FeatureGate{}}
 	klog.InitFlags(nil)
-	pprofOpts := &pprof.Opts{}
+	pprofOpts := &flagopts.PProf{}
 	pprofOpts.AddFlags(flag.CommandLine)
 	logOpts := kubermaticlog.NewDefaultOptions()
 	logOpts.AddFlags(flag.CommandLine)
-	runOpts.admissionWebhook.AddFlags(flag.CommandLine, true)
 	flag.StringVar(&runOpts.workerName, "worker-name", "", "The name of the worker that will only processes resources with label=worker-name.")
 	flag.IntVar(&ctrlCtx.workerCount, "worker-count", 4, "Number of workers which process the clusters in parallel.")
 	flag.StringVar(&runOpts.internalAddr, "internal-address", "127.0.0.1:8085", "The address on which the /metrics endpoint will be served.")
 	flag.StringVar(&runOpts.namespace, "namespace", "kubermatic", "The namespace kubermatic runs in, uses to determine where to look for datacenter custom resources.")
 	flag.BoolVar(&runOpts.enableLeaderElection, "enable-leader-election", true, "Enable leader election for controller manager. "+
 		"Enabling this will ensure there is only one active controller manager.")
+	flag.StringVar(&ctrlCtx.overwriteRegistry, "overwrite-registry", "", "registry to use for all images")
 	flag.StringVar(&runOpts.leaderElectionNamespace, "leader-election-namespace", "", "Leader election namespace. In-cluster discovery will be attempted in such case.")
 	flag.Var(&runOpts.featureGates, "feature-gates", "A set of key=value pairs that describe feature gates for various features.")
+	flag.StringVar(&runOpts.configFile, "kubermatic-configuration-file", "", "(for development only) path to a KubermaticConfiguration YAML file")
+	flag.StringVar(&runOpts.httprouteWatchNamespaces, "httproute-watch-namespaces", "monitoring,mla", "Comma-separated list of namespaces to watch HTTPRoutes for Gateway listener sync")
 	addFlags(flag.CommandLine)
 	flag.Parse()
 
-	ctrlruntimelog.SetLogger(ctrlruntimezaplog.New(ctrlruntimezaplog.UseDevMode(false)))
 	rawLog := kubermaticlog.New(logOpts.Debug, logOpts.Format)
 	log := rawLog.Sugar()
-	defer func() {
-		if err := log.Sync(); err != nil {
-			fmt.Println(err)
-		}
-	}()
 	kubermaticlog.Logger = log
+	reconciling.Configure(log)
 	ctrlCtx.log = log
 	ctrlCtx.workerName = runOpts.workerName
 	ctrlCtx.namespace = runOpts.namespace
+	ctrlCtx.featureGates = runOpts.featureGates
+	ctrlCtx.httprouteWatchNamespaces = strings.Split(runOpts.httprouteWatchNamespaces, ",")
 
-	cli.Hello(log, "Master Controller-Manager", logOpts.Debug, nil)
+	// Set the logger used by sigs.k8s.io/controller-runtime
+	ctrlruntimelog.SetLogger(zapr.NewLogger(rawLog.WithOptions(zap.AddCallerSkip(1))))
 
-	if err := runOpts.admissionWebhook.Validate(); err != nil {
-		log.Fatalw("invalid admission webhook configuration", zap.Error(err))
-	}
+	cli.Hello(log, "Master Controller-Manager", &ctrlCtx.versions)
 
 	// TODO remove label selector when everything is migrated to controller-runtime
 	selector, err := workerlabel.LabelSelector(runOpts.workerName)
@@ -121,7 +137,16 @@ func main() {
 	}
 	ctrlCtx.workerNameLabelSelector = selector
 
-	ctrlCtx.workerNamePredicate = workerlabel.Predicates(runOpts.workerName)
+	ctrlCtx.workerNamePredicate = workerlabel.Predicate(runOpts.workerName)
+
+	// for development purposes, a local configuration file
+	// can be used to provide the KubermaticConfiguration
+	var config *kubermaticv1.KubermaticConfiguration
+	if runOpts.configFile != "" {
+		if config, err = loadKubermaticConfiguration(runOpts.configFile); err != nil {
+			log.Fatalw("invalid KubermaticConfiguration", zap.Error(err))
+		}
+	}
 
 	// register the global error metric. Ensures that runtime.HandleError() increases the error metric
 	metrics.RegisterRuntimErrorMetricCounter("kubermatic_master_controller_manager", prometheus.DefaultRegisterer)
@@ -139,22 +164,35 @@ func main() {
 		electionName += "-" + runOpts.workerName
 	}
 	mgr, err := manager.New(ctrlruntime.GetConfigOrDie(), manager.Options{
+		BaseContext: func() context.Context {
+			return ctx
+		},
 		LeaderElection:          runOpts.enableLeaderElection,
 		LeaderElectionNamespace: runOpts.leaderElectionNamespace,
 		LeaderElectionID:        electionName,
-		MetricsBindAddress:      "0",
+		Metrics:                 metricsserver.Options{BindAddress: "0"},
+		PprofBindAddress:        pprofOpts.ListenAddress,
 	})
 	if err != nil {
 		log.Fatalw("failed to create Controller Manager instance", zap.Error(err))
 	}
 	ctrlCtx.mgr = mgr
 
-	if err := mgr.Add(pprofOpts); err != nil {
-		log.Fatalw("failed to add pprof endpoint", zap.Error(err))
+	if config != nil {
+		ctrlCtx.configGetter, err = kubernetesprovider.StaticKubermaticConfigurationGetterFactory(config)
+	} else {
+		ctrlCtx.configGetter, err = kubernetesprovider.DynamicKubermaticConfigurationGetterFactory(mgr.GetClient(), runOpts.namespace)
+	}
+	if err != nil {
+		log.Fatalw("Unable to create the configuration getter", zap.Error(err))
 	}
 
-	if err := operatorv1alpha1.AddToScheme(mgr.GetScheme()); err != nil {
-		log.Fatalw("Failed to register scheme", zap.Stringer("api", operatorv1alpha1.SchemeGroupVersion), zap.Error(err))
+	if err := kubermaticv1.AddToScheme(mgr.GetScheme()); err != nil {
+		log.Fatalw("Failed to register scheme", zap.Stringer("api", kubermaticv1.SchemeGroupVersion), zap.Error(err))
+	}
+
+	if err := gatewayclientscheme.AddToScheme(mgr.GetScheme()); err != nil {
+		log.Fatalw("failed to add Gateway API scheme", zap.Error(err))
 	}
 
 	// these two getters rely on the ctrlruntime manager being started; they
@@ -168,20 +206,14 @@ func main() {
 		log.Fatalw("failed to construct seedKubeconfigGetter", zap.Error(err))
 	}
 
-	if runOpts.admissionWebhook.Configured() {
-		if err := runOpts.admissionWebhook.Configure(mgr.GetWebhookServer()); err != nil {
-			log.Fatalw("failed to configure admission webhook server", zap.Error(err))
-		}
+	log.Debug("Starting external clusters collector")
+	collectors.MustRegisterExternalClusterCollector(prometheus.DefaultRegisterer, ctrlCtx.mgr.GetAPIReader())
 
-		// Register Seed validation handler
-		h, err := seedValidationHandler(ctx, mgr.GetClient(), runOpts)
-		if err != nil {
-			log.Fatalw("failed to build Seed validation handler", zap.Error(err))
-		}
-		h.SetupWebhookWithManager(mgr)
-	} else {
-		log.Info("the validatingAdmissionWebhook server cannot be started because certificate was not configured")
-	}
+	log.Debug("Starting projects collector")
+	collectors.MustRegisterProjectCollector(prometheus.DefaultRegisterer, ctrlCtx.mgr.GetAPIReader())
+
+	log.Debug("Starting seeds collector")
+	collectors.MustRegisterSeedCollector(prometheus.DefaultRegisterer, ctrlCtx.mgr.GetAPIReader())
 
 	if err := createAllControllers(ctrlCtx); err != nil {
 		log.Fatalw("could not create all controllers", zap.Error(err))
@@ -195,4 +227,27 @@ func main() {
 	if err := mgr.Start(ctx); err != nil {
 		log.Fatalw("problem running manager", zap.Error(err))
 	}
+}
+
+func loadKubermaticConfiguration(filename string) (*kubermaticv1.KubermaticConfiguration, error) {
+	f, err := os.Open(filename)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read file: %w", err)
+	}
+	defer f.Close()
+
+	config := &kubermaticv1.KubermaticConfiguration{}
+	decoder := yaml.NewDecoder(f)
+	decoder.KnownFields(true)
+
+	if err := decoder.Decode(&config); err != nil {
+		return nil, fmt.Errorf("failed to parse file as YAML: %w", err)
+	}
+
+	defaulted, err := defaulting.DefaultConfiguration(config, zap.NewNop().Sugar())
+	if err != nil {
+		return nil, fmt.Errorf("failed to process: %w", err)
+	}
+
+	return defaulted, nil
 }

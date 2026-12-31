@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM alpine:3.13
-LABEL maintainer="support@kubermatic.com"
+FROM docker.io/alpine:3.25
+LABEL org.opencontainers.image.source="https://github.com/kubermatic/kubermatic/blob/main/cmd/kubeletdnat-controller/Dockerfile"
+LABEL org.opencontainers.image.vendor="Kubermatic"
+LABEL org.opencontainers.image.authors="support@kubermatic.com"
 
-RUN apk add -u iptables
+RUN apk add -u --no-cache iptables
 COPY ./_build/kubeletdnat-controller /usr/local/bin/kubeletdnat-controller
+
+ENTRYPOINT [ "kubeletdnat-controller" ]

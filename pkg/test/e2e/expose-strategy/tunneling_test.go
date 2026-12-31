@@ -1,4 +1,4 @@
-// +build e2e
+//go:build e2e
 
 /*
 Copyright 2021 The Kubermatic Kubernetes Platform contributors.
@@ -19,68 +19,109 @@ limitations under the License.
 package exposestrategy
 
 import (
-	"github.com/onsi/ginkgo"
-	"github.com/onsi/gomega"
+	"context"
+	"flag"
+	"testing"
 
-	e2eutils "k8c.io/kubermatic/v2/pkg/test/e2e/utils"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/kubermatic/v2/pkg/test/e2e/jig"
+	"k8c.io/kubermatic/v2/pkg/test/e2e/utils"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 
-	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/utils/ptr"
 )
 
-var _ = ginkgo.Describe("The Tunneling strategy", func() {
-	var (
-		clusterJig  *ClusterJig
-		agentConfig *AgentConfig
-		client      *clientJig
-	)
-	ginkgo.BeforeEach(func() {
-		k8scli, restCli, restConf := e2eutils.GetClientsOrDie()
-		clusterJig = &ClusterJig{
-			Log:            e2eutils.DefaultLogger,
-			Client:         k8scli,
-			Name:           rand.String(10),
-			DatacenterName: options.datacenter,
-			Version:        options.kubernetesVersion,
-		}
-		gomega.Expect(clusterJig.SetUp()).NotTo(gomega.HaveOccurred(), "user cluster should deploy successfully")
-		agentConfig = &AgentConfig{
-			Log:       e2eutils.DefaultLogger,
-			Client:    k8scli,
-			Namespace: clusterJig.Cluster.Status.NamespaceName,
-			Versions:  kubermatic.NewDefaultVersions(),
-		}
-		client = &clientJig{e2eutils.TestPodConfig{
-			Log:           e2eutils.DefaultLogger,
-			Namespace:     clusterJig.Cluster.Status.NamespaceName,
-			Client:        k8scli,
-			PodRestClient: restCli,
-			Config:        restConf,
-			CreatePodFunc: newClientPod,
-		}}
-		gomega.Expect(agentConfig.DeployAgentPod()).NotTo(gomega.HaveOccurred(), "agent should deploy successfully")
-		gomega.Expect(client.DeployTestPod()).NotTo(gomega.HaveOccurred(), "client pod should deploy successfully")
-	})
-	ginkgo.AfterEach(func() {
-		if !options.skipCleanup {
-			gomega.Expect(clusterJig.CleanUp()).NotTo(gomega.HaveOccurred())
-			if agentConfig != nil {
-				gomega.Expect(agentConfig.CleanUp()).NotTo(gomega.HaveOccurred())
-			}
-			if client != nil {
-				gomega.Expect(client.CleanUp()).NotTo(gomega.HaveOccurred())
-			}
-		}
-	})
-	ginkgo.Context("uses nodeport-proxy to expose control plane components", func() {
-		ginkgo.It("exposes the KAS", func() {
-			ginkgo.By("relying on SNI when Kubeconfig is used e.g. Kubelet")
-			gomega.Expect(client.QueryApiserverVersion("", false, options.kubernetesVersion, 5, 4)).To(gomega.BeTrue(), "Apiserver should be reachable passing from the SNI entrypoint in nodeport proxy")
-			ginkgo.By("tunneling requests using HTTP/2 CONNECT when no SNI is present e.g. pods relying on kubernetes service in default namespace")
-			// TODO: For sake of simplicity we are deploying an agent in the
-			// seed cluster. It would be better to create workers in the future for
-			// better coverage.
-			gomega.Expect(client.QueryApiserverVersion(agentConfig.GetKASHostPort(), true, options.kubernetesVersion, 5, 4)).To(gomega.BeTrue(), "Apiserver should be reachable passing from the SNI entrypoint in nodeport proxy")
+// Options holds the e2e test options.
+var (
+	credentials jig.BYOCredentials
+
+	logOptions  = utils.DefaultLogOptions
+	skipCleanup = false
+)
+
+func init() {
+	flag.BoolVar(&skipCleanup, "skip-cleanup", false, "Skip clean-up of resources")
+	credentials.AddFlags(flag.CommandLine)
+	jig.AddFlags(flag.CommandLine)
+	logOptions.AddFlags(flag.CommandLine)
+}
+
+func TestExposeKubernetesApiserver(t *testing.T) {
+	ctx := context.Background()
+	logger := log.NewFromOptions(logOptions).Sugar()
+
+	if err := credentials.Parse(); err != nil {
+		t.Fatalf("Failed to get credentials: %v", err)
+	}
+
+	seedClient, seedConfig, err := utils.GetClients()
+	if err != nil {
+		t.Fatalf("failed to get client for seed cluster: %v", err)
+	}
+
+	// create test environment
+	testJig := jig.NewBYOCluster(seedClient, logger, credentials)
+	testJig.ClusterJig.
+		WithTestName("expose-strategy").
+		WithExposeStrategy(kubermaticv1.ExposeStrategyTunneling).
+		WithPatch(func(cs *kubermaticv1.ClusterSpec) *kubermaticv1.ClusterSpec {
+			cs.ComponentsOverride.Apiserver.EndpointReconcilingDisabled = ptr.To(true)
+			return cs
+		}).
+		WithPatch(func(cs *kubermaticv1.ClusterSpec) *kubermaticv1.ClusterSpec {
+			cs.ClusterNetwork.TunnelingAgentIP = resources.DefaultTunnelingAgentIP
+			return cs
 		})
+
+	_, cluster, err := testJig.Setup(ctx, jig.WaitForNothing)
+	defer testJig.Cleanup(ctx, t, false)
+	if err != nil {
+		t.Fatalf("failed to setup test environment: %v", err)
+	}
+
+	agentConfig := &AgentConfig{
+		Log:       logger,
+		Client:    seedClient,
+		Namespace: cluster.Status.NamespaceName,
+		Versions:  kubermatic.GetFakeVersions(),
+	}
+	if err := agentConfig.DeployAgentPod(ctx); err != nil {
+		t.Fatalf("Failed to deploy agent: %v", err)
+	}
+
+	client := &clientJig{utils.TestPodConfig{
+		Log:           logger,
+		Namespace:     cluster.Status.NamespaceName,
+		Client:        seedClient,
+		Config:        seedConfig,
+		CreatePodFunc: newClientPod,
+	}}
+	if err := client.DeployTestPod(ctx, logger); err != nil {
+		t.Fatalf("Failed to deploy Pod: %v", err)
+	}
+
+	t.Run("Testing SNI when Kubeconfig is used e.g. Kubelet", func(t *testing.T) {
+		if err := client.VerifyApiserverVersion(ctx, "", false, jig.ClusterSemver(logger)); err != nil {
+			t.Fatalf("Apiserver should be reachable passing from the SNI entrypoint in nodeport proxy, but: %v", err)
+		}
 	})
-})
+
+	t.Run("Tunneling requests using HTTP/2 CONNECT when no SNI is present e.g. pods relying on kubernetes service in default namespace", func(t *testing.T) {
+		if err := client.VerifyApiserverVersion(ctx, agentConfig.GetKASHostPort(), true, jig.ClusterSemver(logger)); err != nil {
+			t.Fatalf("Apiserver should be reachable passing from the SNI entrypoint in nodeport proxy, but: %v", err)
+		}
+	})
+
+	if !skipCleanup {
+		defer func() {
+			if err := client.CleanUp(ctx); err != nil {
+				t.Errorf("Failed to cleanup: %v", err)
+			}
+			if err := agentConfig.CleanUp(ctx); err != nil {
+				t.Errorf("Failed to cleanup: %v", err)
+			}
+		}()
+	}
+}

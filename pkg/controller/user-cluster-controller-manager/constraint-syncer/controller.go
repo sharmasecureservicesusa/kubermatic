@@ -23,38 +23,37 @@ import (
 
 	"go.uber.org/zap"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	userclustercontrollermanager "k8c.io/kubermatic/v2/pkg/controller/user-cluster-controller-manager"
 	"k8c.io/kubermatic/v2/pkg/controller/util/predicate"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	constrainthandler "k8c.io/kubermatic/v2/pkg/handler/v2/constraint"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
-	controllerName       = "constraint_controller"
+	controllerName       = "kkp-constraint-synchronizer"
 	constraintAPIVersion = "constraints.gatekeeper.sh/v1beta1"
 	spec                 = "spec"
 	parametersField      = "parameters"
 	matchField           = "match"
+	rawJSONField         = "rawJSON"
+	enforcementAction    = "enforcementAction"
 )
 
 type reconciler struct {
 	log             *zap.SugaredLogger
 	seedClient      ctrlruntimeclient.Client
 	userClient      ctrlruntimeclient.Client
-	recorder        record.EventRecorder
+	recorder        events.EventRecorder
 	clusterIsPaused userclustercontrollermanager.IsPausedChecker
 }
 
@@ -65,26 +64,22 @@ func Add(ctx context.Context, log *zap.SugaredLogger, seedMgr, userMgr manager.M
 		log:             log,
 		seedClient:      seedMgr.GetClient(),
 		userClient:      userMgr.GetClient(),
-		recorder:        userMgr.GetEventRecorderFor(controllerName),
+		recorder:        userMgr.GetEventRecorder(controllerName),
 		clusterIsPaused: clusterIsPaused,
 	}
-	c, err := controller.New(controllerName, seedMgr, controller.Options{
-		Reconciler: r,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to create controller: %v", err)
-	}
 
-	// Watch for changes to Constraints
-	if err = c.Watch(
-		&source.Kind{Type: &kubermaticv1.Constraint{}}, &handler.EnqueueRequestForObject{}, predicate.ByNamespace(namespace)); err != nil {
-		return fmt.Errorf("failed to establish watch for the Constraints %v", err)
-	}
+	_, err := builder.ControllerManagedBy(seedMgr).
+		Named(controllerName).
+		For(&kubermaticv1.Constraint{}, builder.WithPredicates(predicate.ByNamespace(namespace))).
+		Build(r)
 
-	return nil
+	return err
 }
 
 func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
+	log := r.log.With("constraint", request)
+	log.Debug("Reconciling")
+
 	paused, err := r.clusterIsPaused(ctx)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to check cluster pause status: %w", err)
@@ -93,92 +88,105 @@ func (r *reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		return reconcile.Result{}, nil
 	}
 
-	log := r.log.With("resource", request)
-	log.Debug("Reconciling")
-
 	constraint := &kubermaticv1.Constraint{}
 	if err := r.seedClient.Get(ctx, request.NamespacedName, constraint); err != nil {
-		if kerrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			log.Debug("constraint not found, returning")
 			return reconcile.Result{}, nil
 		}
-		return reconcile.Result{}, fmt.Errorf("failed to get constraint: %v", err)
+		return reconcile.Result{}, fmt.Errorf("failed to get constraint: %w", err)
 	}
 
 	err = r.reconcile(ctx, constraint, log)
 	if err != nil {
-		log.Errorw("Reconciling failed", zap.Error(err))
-		r.recorder.Event(constraint, corev1.EventTypeWarning, "ConstraintReconcileFailed", err.Error())
+		r.recorder.Eventf(constraint, nil, corev1.EventTypeWarning, "ConstraintReconcileFailed", "Reconciling", err.Error())
 	}
+
 	return reconcile.Result{}, err
 }
 
-func (r *reconciler) createConstraint(ctx context.Context, constraint *kubermaticv1.Constraint, log *zap.SugaredLogger) error {
-	log = log.With("constraint", constraint)
-
-	constraintCreatorGetters := []reconciling.NamedUnstructuredCreatorGetter{
-		constraintCreatorGetter(constraint),
+func (r *reconciler) createConstraint(ctx context.Context, constraint *kubermaticv1.Constraint) error {
+	constraintReconcilerFactories := []reconciling.NamedUnstructuredReconcilerFactory{
+		constraintReconcilerFactory(constraint),
 	}
 
-	if err := reconciling.ReconcileUnstructureds(ctx, constraintCreatorGetters, "", r.userClient); err != nil {
-		return fmt.Errorf("failed to reconcile constraint: %v", err)
+	if err := reconciling.ReconcileUnstructureds(ctx, constraintReconcilerFactories, "", r.userClient); err != nil {
+		return fmt.Errorf("failed to reconcile constraint: %w", err)
 	}
-	log.Debugw("constraint created")
+
 	return nil
 }
 
 func (r *reconciler) cleanupConstraint(ctx context.Context, constraint *kubermaticv1.Constraint, log *zap.SugaredLogger) error {
-	log = log.With("constraint", constraint)
-	log.Debugw("cleanup processing:")
-
 	toDelete := &unstructured.Unstructured{}
 	toDelete.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   constrainthandler.ConstraintsGroup,
-		Version: constrainthandler.ConstraintsVersion,
+		Group:   "constraints.gatekeeper.sh",
+		Version: "v1beta1",
 		Kind:    constraint.Spec.ConstraintType,
 	})
 	toDelete.SetName(constraint.Name)
 
-	if err := r.userClient.Delete(ctx, toDelete); err != nil && !kerrors.IsNotFound(err) {
-		return fmt.Errorf("failed to delete constraint: %v", err)
+	log.Info("Deleting Constraint")
+	if err := r.userClient.Delete(ctx, toDelete); ctrlruntimeclient.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("failed to delete constraint: %w", err)
 	}
-	log.Debugw("constraint deleted")
+
 	return nil
 }
 
-// constraintCreatorGetter returns the unstructured gatekeeper Constraint object.
-func constraintCreatorGetter(constraint *kubermaticv1.Constraint) reconciling.NamedUnstructuredCreatorGetter {
-	return func() (string, string, string, reconciling.UnstructuredCreator) {
+// constraintReconcilerFactory returns the unstructured gatekeeper Constraint object.
+func constraintReconcilerFactory(constraint *kubermaticv1.Constraint) reconciling.NamedUnstructuredReconcilerFactory {
+	return func() (string, string, string, reconciling.UnstructuredReconciler) {
 		return constraint.Name, constraint.Spec.ConstraintType, constraintAPIVersion, func(u *unstructured.Unstructured) (*unstructured.Unstructured, error) {
-			var params map[string]interface{}
+			if len(constraint.Spec.Parameters) > 0 {
+				var params map[string]interface{}
 
-			// first check if the Constraint is using the deprecated rawJSON parameters, if yes, we should use them
-			rawJSON, ok, err := unstructured.NestedString(constraint.Spec.Parameters, "rawJSON")
-			if err != nil {
-				return nil, fmt.Errorf("error getting constraint rawJSON parameters %s", err)
-			}
-			if ok {
-				err = json.Unmarshal([]byte(rawJSON), &params)
+				rawParams, err := json.Marshal(constraint.Spec.Parameters)
 				if err != nil {
-					return nil, fmt.Errorf("error unmarshalling constraint params: %v", err)
+					return nil, fmt.Errorf("error marshalling constraint parameters: %w", err)
 				}
-			} else {
-				params = *constraint.Spec.Parameters.DeepCopy()
-			}
 
-			if err = unstructured.SetNestedField(u.Object, params, spec, parametersField); err != nil {
-				return nil, fmt.Errorf("error setting constraint nested parameters: %v", err)
+				if err := json.Unmarshal(rawParams, &params); err != nil {
+					return nil, fmt.Errorf("error unmarshalling constraint parameters: %w", err)
+				}
+
+				// To keep backwards compatibility for Constraints that still use rawJSON. Support for this should be removed for 2.19
+				if rawJSON, ok := params[rawJSONField]; ok {
+					var rawJSONParams map[string]interface{}
+					rawJSON, ok := rawJSON.(string)
+					if !ok {
+						return nil, fmt.Errorf("error converting raw json parameters")
+					}
+					err := json.Unmarshal([]byte(rawJSON), &rawJSONParams)
+					if err != nil {
+						return nil, fmt.Errorf("error unmarshalling raw json parameters: %w", err)
+					}
+					params = rawJSONParams
+				}
+
+				if err := unstructured.SetNestedField(u.Object, params, spec, parametersField); err != nil {
+					return nil, fmt.Errorf("error setting constraint nested parameters: %w", err)
+				}
 			}
 
 			// set Match
-			matchMap, err := unmarshallToJSONMap(&constraint.Spec.Match)
+			matchMap, err := unmarshalToJSONMap(&constraint.Spec.Match)
 			if err != nil {
 				return nil, err
 			}
 
 			err = unstructured.SetNestedField(u.Object, matchMap, spec, matchField)
 			if err != nil {
-				return nil, fmt.Errorf("error setting constraint nested spec: %v", err)
+				return nil, fmt.Errorf("error setting constraint nested spec: %w", err)
+			}
+
+			// set EnforcementAction
+			if len(constraint.Spec.EnforcementAction) > 0 {
+				if err := unstructured.SetNestedField(u.Object, constraint.Spec.EnforcementAction, spec, enforcementAction); err != nil {
+					return nil, fmt.Errorf("error setting constraint nested EnforcementAction: %w", err)
+				}
+			} else {
+				unstructured.RemoveNestedField(u.Object, spec, enforcementAction)
 			}
 
 			return u, nil
@@ -186,15 +194,15 @@ func constraintCreatorGetter(constraint *kubermaticv1.Constraint) reconciling.Na
 	}
 }
 
-func unmarshallToJSONMap(object interface{}) (map[string]interface{}, error) {
+func unmarshalToJSONMap(object interface{}) (map[string]interface{}, error) {
 	raw, err := json.Marshal(object)
 	if err != nil {
-		return nil, fmt.Errorf("error marshalling: %v", err)
+		return nil, fmt.Errorf("error marshalling: %w", err)
 	}
 	result := make(map[string]interface{})
 	err = json.Unmarshal(raw, &result)
 	if err != nil {
-		return nil, fmt.Errorf("error unmarshalling: %v", err)
+		return nil, fmt.Errorf("error unmarshalling: %w", err)
 	}
 
 	return result, nil

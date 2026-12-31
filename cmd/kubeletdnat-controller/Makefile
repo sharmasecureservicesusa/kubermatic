@@ -12,13 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+export CGO_ENABLED=0
+export GOFLAGS ?= -trimpath
+
 DOCKER_REPO ?= "quay.io/kubermatic"
-GOOS ?= $(shell go env GOOS)
+LDFLAGS ?= -w -extldflags '-static'
+GOTOOLFLAGS ?= -ldflags '$(LDFLAGS)' -v
 
 .PHONY: build
 build:
-	GOOS=$(GOOS) CGO_ENABLED=0 go build -o ./_build/kubeletdnat-controller .
+	go build $(GOTOOLFLAGS) -v -o ./_build/kubeletdnat-controller .
 
 .PHONY: docker
 docker: build
-	docker build -t $(DOCKER_REPO)/kubeletdnat-controller:$(TAG) .
+	docker build --tag $(DOCKER_REPO)/kubeletdnat-controller:$(TAG) --label "org.opencontainers.image.version=$(TAG)" .

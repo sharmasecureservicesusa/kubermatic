@@ -18,20 +18,22 @@ package seedsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"go.uber.org/zap"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/provider"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	kubernetesprovider "k8c.io/kubermatic/v2/pkg/provider/kubernetes"
+	kkpreconciling "k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/client-go/tools/record"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/tools/events"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -44,23 +46,29 @@ type Reconciler struct {
 
 	seedClientGetter provider.SeedClientGetter
 	log              *zap.SugaredLogger
-	recorder         record.EventRecorder
+	recorder         events.EventRecorder
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
 	logger := r.log.With("seed", request.Name)
-	logger.Info("Reconciling seed cluster")
+	logger.Debug("Reconciling")
 
 	seed := &kubermaticv1.Seed{}
 	if err := r.Get(ctx, request.NamespacedName, seed); err != nil {
-		if kerrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return reconcile.Result{}, nil
 		}
 
 		return reconcile.Result{}, fmt.Errorf("failed to get seed: %w", err)
 	}
 
-	client, err := r.seedClientGetter(seed)
+	// do nothing until the operator has prepared the seed cluster
+	if !seed.Status.IsInitialized() {
+		logger.Debug("Seed cluster has not yet been initialized, skipping.")
+		return reconcile.Result{}, nil
+	}
+
+	seedClient, err := r.seedClientGetter(seed)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to create client for seed: %w", err)
 	}
@@ -77,7 +85,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 
 	// cleanup once a Seed was deleted in the master cluster
 	if seed.DeletionTimestamp != nil {
-		result, err := r.cleanupDeletedSeed(ctx, config, seed, client, logger)
+		result, err := r.cleanupDeletedSeed(ctx, config, seed, seedClient, logger)
 		if err != nil {
 			return reconcile.Result{}, fmt.Errorf("failed to cleanup deleted Seed: %w", err)
 		}
@@ -88,67 +96,82 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		return reconcile.Result{}, nil
 	}
 
-	if err := r.reconcile(ctx, config, seed, client, logger); err != nil {
-		r.recorder.Eventf(seed, corev1.EventTypeWarning, "ReconcilingFailed", "%v", err)
+	if err := r.reconcile(ctx, config, seed, seedClient, logger); err != nil {
+		r.recorder.Eventf(seed, nil, corev1.EventTypeWarning, "ReconcilingFailed", "Reconciling", err.Error())
 		return reconcile.Result{}, fmt.Errorf("failed to reconcile: %w", err)
 	}
 
-	logger.Info("Successfully reconciled")
+	logger.Debug("Successfully reconciled")
 	return reconcile.Result{}, nil
 }
 
-func (r *Reconciler) getKubermaticConfiguration(ctx context.Context, namespace string) (*operatorv1alpha1.KubermaticConfiguration, error) {
-	configList := &operatorv1alpha1.KubermaticConfigurationList{}
-	listOpts := &ctrlruntimeclient.ListOptions{
-		Namespace: namespace,
-	}
+func (r *Reconciler) getKubermaticConfiguration(ctx context.Context, namespace string) (*kubermaticv1.KubermaticConfiguration, error) {
+	// retrieve the _undefaulted_ config (which is why this cannot use the KubermaticConfigurationGetter)
+	config, err := kubernetesprovider.GetRawKubermaticConfiguration(ctx, r, namespace)
 
-	if err := r.List(ctx, configList, listOpts); err != nil {
-		return nil, fmt.Errorf("failed to find KubermaticConfigurations: %w", err)
-	}
-
-	if len(configList.Items) == 0 {
+	if errors.Is(err, provider.ErrNoKubermaticConfigurationFound) {
 		r.log.Debug("ignoring request for namespace without KubermaticConfiguration")
 		return nil, nil
 	}
 
-	if len(configList.Items) > 1 {
+	if errors.Is(err, provider.ErrTooManyKubermaticConfigurationFound) {
 		r.log.Warnw("there are multiple KubermaticConfiguration objects, cannot reconcile", "namespace", namespace)
 		return nil, nil
 	}
 
-	return &configList.Items[0], nil
+	return config, nil
 }
 
-func (r *Reconciler) reconcile(ctx context.Context, config *operatorv1alpha1.KubermaticConfiguration, seed *kubermaticv1.Seed, client ctrlruntimeclient.Client, logger *zap.SugaredLogger) error {
+func (r *Reconciler) reconcile(ctx context.Context, config *kubermaticv1.KubermaticConfiguration, seed *kubermaticv1.Seed, seedClient ctrlruntimeclient.Client, logger *zap.SugaredLogger) error {
 	// ensure we always have a cleanup finalizer on the original
 	// Seed CR inside the master cluster
-	oldSeed := seed.DeepCopy()
-	kubernetes.AddFinalizer(seed, CleanupFinalizer)
-	if err := r.Patch(ctx, seed, ctrlruntimeclient.MergeFrom(oldSeed)); err != nil {
-		return fmt.Errorf("failed to add finalizer to Seed: %w", err)
+	if err := kubernetes.TryAddFinalizer(ctx, r, seed, CleanupFinalizer); err != nil {
+		return fmt.Errorf("failed to add finalizer: %w", err)
 	}
 
-	if seed.Spec.ExposeStrategy != "" {
-		if !kubermaticv1.AllExposeStrategies.Has(seed.Spec.ExposeStrategy) {
-			return fmt.Errorf("failed to validate seed: invalid expose strategy %q, must be one of %v", seed.Spec.ExposeStrategy, kubermaticv1.AllExposeStrategies)
+	nsReconcilers := []reconciling.NamedNamespaceReconcilerFactory{
+		namespaceReconciler(seed.Namespace),
+	}
+
+	if err := reconciling.ReconcileNamespaces(ctx, nsReconcilers, "", seedClient); err != nil {
+		return fmt.Errorf("failed to reconcile namespace: %w", err)
+	}
+
+	seedInSeed := &kubermaticv1.Seed{}
+	if err := seedClient.Get(ctx, ctrlruntimeclient.ObjectKeyFromObject(seed), seedInSeed); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get seed: %w", err)
+	}
+
+	// see project-synchronizer's syncAllSeeds comment
+	if seedInSeed.UID == "" || seedInSeed.UID != seed.UID {
+		seedKubeconfig, err := kubernetesprovider.GetSeedKubeconfigSecret(ctx, r, seed)
+		if err != nil {
+			return fmt.Errorf("failed to get kubeconfig for seed: %w", err)
+		}
+
+		seedKubeconfigReconcilers := []reconciling.NamedSecretReconcilerFactory{
+			secretReconciler(seedKubeconfig),
+		}
+
+		if err := reconciling.ReconcileSecrets(ctx, seedKubeconfigReconcilers, seedKubeconfig.Namespace, seedClient); err != nil {
+			return fmt.Errorf("failed to reconcile seed kubeconfig: %w", err)
+		}
+
+		seedReconcilers := []kkpreconciling.NamedSeedReconcilerFactory{
+			seedReconciler(seed),
+		}
+
+		if err := kkpreconciling.ReconcileSeeds(ctx, seedReconcilers, seed.Namespace, seedClient); err != nil {
+			return fmt.Errorf("failed to reconcile seed: %w", err)
 		}
 	}
 
-	seedCreators := []reconciling.NamedSeedCreatorGetter{
-		seedCreator(seed),
+	configReconcilers := []kkpreconciling.NamedKubermaticConfigurationReconcilerFactory{
+		configReconciler(config),
 	}
 
-	if err := reconciling.ReconcileSeeds(ctx, seedCreators, seed.Namespace, client); err != nil {
-		return fmt.Errorf("failed to reconcile seed: %w", err)
-	}
-
-	configCreators := []reconciling.NamedKubermaticConfigurationCreatorGetter{
-		configCreator(config),
-	}
-
-	if err := reconciling.ReconcileKubermaticConfigurations(ctx, configCreators, seed.Namespace, client); err != nil {
-		return fmt.Errorf("failed to reconcile seed: %w", err)
+	if err := kkpreconciling.ReconcileKubermaticConfigurations(ctx, configReconcilers, seed.Namespace, seedClient); err != nil {
+		return fmt.Errorf("failed to reconcile Kubermatic configuration: %w", err)
 	}
 
 	return nil
@@ -158,7 +181,7 @@ func (r *Reconciler) reconcile(ctx context.Context, config *operatorv1alpha1.Kub
 // and is responsible for removing the Seed CR copy inside the seed cluster. This can end up
 // in a Retry if other components like the Kubermatic Operator still have finalizers on the
 // Seed CR copy.
-func (r *Reconciler) cleanupDeletedSeed(ctx context.Context, configInMaster *operatorv1alpha1.KubermaticConfiguration, seedInMaster *kubermaticv1.Seed, seedClient ctrlruntimeclient.Client, logger *zap.SugaredLogger) (*reconcile.Result, error) {
+func (r *Reconciler) cleanupDeletedSeed(ctx context.Context, configInMaster *kubermaticv1.KubermaticConfiguration, seedInMaster *kubermaticv1.Seed, seedClient ctrlruntimeclient.Client, logger *zap.SugaredLogger) (*reconcile.Result, error) {
 	if !kubernetes.HasAnyFinalizer(seedInMaster, CleanupFinalizer) {
 		return nil, nil
 	}
@@ -170,34 +193,46 @@ func (r *Reconciler) cleanupDeletedSeed(ctx context.Context, configInMaster *ope
 
 	// when master==seed cluster, this is the same as seedInMaster
 	seedInSeed := &kubermaticv1.Seed{}
-
 	err := seedClient.Get(ctx, seedKey, seedInSeed)
-	if err != nil && !kerrors.IsNotFound(err) {
+	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("failed to probe for %s: %w", seedKey, err)
-	}
-
-	configInSeed := &operatorv1alpha1.KubermaticConfiguration{}
-
-	err = seedClient.Get(ctx, configKey, configInSeed)
-	if err != nil && !kerrors.IsNotFound(err) {
-		return nil, fmt.Errorf("failed to probe for %s: %w", configKey, err)
 	}
 
 	// if the copy still exists, attempt to delete it unless it has only our own finalizer
 	// (we have a master==seed situation) and deleting it again would be futile.
 	if err == nil && !kubernetes.HasOnlyFinalizer(seedInSeed, CleanupFinalizer) {
-		logger.Debug("Issuing DELETE call for Seed copy now")
-		if err := seedClient.Delete(ctx, seedInSeed); err != nil {
-			return nil, fmt.Errorf("failed to delete %s: %w", seedKey, err)
+		if seedInSeed.DeletionTimestamp == nil {
+			logger.Debug("Issuing DELETE call for Seed copy now")
+			if err := seedClient.Delete(ctx, seedInSeed); err != nil {
+				return nil, fmt.Errorf("failed to delete Seed %s in seed cluster: %w", seedKey, err)
+			}
+		} else {
+			logger.Debug("Seed copy does still exist, requeuing.")
 		}
 
-		// older KKP setups do not yet sync the config into each seed, so it's fine
-		// and expected if the config doesn't yet exist
-		if configInSeed.Name != "" {
+		return &reconcile.Result{
+			// cleanup in remote seed clusters can be slow over long distances
+			RequeueAfter: 3 * time.Second,
+		}, nil
+	}
+
+	// when master==seed cluster, this is the same as configInMaster
+	configInSeed := &kubermaticv1.KubermaticConfiguration{}
+	err = seedClient.Get(ctx, configKey, configInSeed)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("failed to probe for %s: %w", configKey, err)
+	}
+
+	// if the config on the seed is not identical to the one on the master,
+	// delete it now
+	if err == nil && configInMaster.UID != configInSeed.UID {
+		if configInSeed.DeletionTimestamp == nil {
 			logger.Debug("Issuing DELETE call for KubermaticConfiguration copy now")
 			if err := seedClient.Delete(ctx, configInSeed); err != nil {
-				return nil, fmt.Errorf("failed to delete %s: %w", configKey, err)
+				return nil, fmt.Errorf("failed to delete KubermaticConfiguration %s in seed cluster: %w", configKey, err)
 			}
+		} else {
+			logger.Debug("KubermaticConfiguration copy does still exist, requeuing.")
 		}
 
 		return &reconcile.Result{
@@ -207,10 +242,7 @@ func (r *Reconciler) cleanupDeletedSeed(ctx context.Context, configInMaster *ope
 	}
 
 	// at this point either the Seed CR copy is gone or it has only our own finalizer left
-	oldSeed := seedInMaster.DeepCopy()
-	kubernetes.RemoveFinalizer(seedInMaster, CleanupFinalizer)
-
-	if err := r.Patch(ctx, seedInMaster, ctrlruntimeclient.MergeFrom(oldSeed)); err != nil {
+	if err := kubernetes.TryRemoveFinalizer(ctx, r, seedInMaster, CleanupFinalizer); err != nil {
 		return nil, fmt.Errorf("failed to remove finalizer from Seed in master cluster: %w", err)
 	}
 

@@ -19,15 +19,16 @@ package kubernetesdashboard
 import (
 	"fmt"
 
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	kubernetesdashboard "k8c.io/kubermatic/v2/pkg/resources/kubernetes-dashboard"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 var (
@@ -48,50 +49,60 @@ var (
 const (
 	scraperName      = resources.MetricsScraperDeploymentName
 	scraperImageName = "kubernetesui/metrics-scraper"
-	scraperTag       = "v1.0.3"
+	scraperTag       = "v1.0.8"
+	tmpVolumeName    = "tmp-volume"
 )
 
-// DeploymentCreator returns the function to create and update the dashboard-metrics-scraper deployment
-func DeploymentCreator() reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
+// DeploymentReconciler returns the function to create and update the dashboard-metrics-scraper deployment.
+func DeploymentReconciler(imageRewriter registry.ImageRewriter) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (string, reconciling.DeploymentReconciler) {
 		return scraperName, func(dep *appsv1.Deployment) (*appsv1.Deployment, error) {
-			dep.Name = scraperName
-			dep.Labels = resources.BaseAppLabels(scraperName, nil)
-			dep.Namespace = kubernetesdashboard.Namespace
+			baseLabels := resources.BaseAppLabels(scraperName, nil)
+			kubernetes.EnsureLabels(dep, baseLabels)
+
 			dep.Spec.Replicas = resources.Int32(2)
 			dep.Spec.Selector = &metav1.LabelSelector{
-				MatchLabels: resources.BaseAppLabels(scraperName, nil),
+				MatchLabels: baseLabels,
 			}
-			dep.Spec.Template.ObjectMeta = metav1.ObjectMeta{
-				Labels: resources.BaseAppLabels(scraperName, nil),
-			}
+
+			kubernetes.EnsureLabels(&dep.Spec.Template, baseLabels)
+			kubernetes.EnsureAnnotations(&dep.Spec.Template, map[string]string{
+				// these volumes should not block the autoscaler from evicting the pod
+				resources.ClusterAutoscalerSafeToEvictVolumesAnnotation: tmpVolumeName,
+			})
 
 			volumes := getVolumes()
 			dep.Spec.Template.Spec.Volumes = volumes
 
-			dep.Spec.Template.Spec.Containers = getContainers()
+			dep.Spec.Template.Spec.Containers = getContainers(imageRewriter)
 			err := resources.SetResourceRequirements(dep.Spec.Template.Spec.Containers, defaultResourceRequirements, nil, dep.Annotations)
 			if err != nil {
-				return nil, fmt.Errorf("failed to set resource requirements: %v", err)
+				return nil, fmt.Errorf("failed to set resource requirements: %w", err)
 			}
 
 			dep.Spec.Template.Spec.ServiceAccountName = scraperName
+
+			dep.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
+				SeccompProfile: &corev1.SeccompProfile{
+					Type: corev1.SeccompProfileTypeRuntimeDefault,
+				},
+			}
 
 			return dep, nil
 		}
 	}
 }
 
-func getContainers() []corev1.Container {
+func getContainers(imageRewriter registry.ImageRewriter) []corev1.Container {
 	return []corev1.Container{
 		{
 			Name:            scraperName,
-			Image:           fmt.Sprintf("%s/%s:%s", resources.RegistryDocker, scraperImageName, scraperTag),
+			Image:           registry.Must(imageRewriter(fmt.Sprintf("%s:%s", scraperImageName, scraperTag))),
 			ImagePullPolicy: corev1.PullIfNotPresent,
 			Command:         []string{"/metrics-sidecar"},
 			VolumeMounts: []corev1.VolumeMount{
 				{
-					Name:      "tmp-volume",
+					Name:      tmpVolumeName,
 					MountPath: "/tmp",
 				},
 			},
@@ -102,10 +113,14 @@ func getContainers() []corev1.Container {
 				},
 			},
 			SecurityContext: &corev1.SecurityContext{
-				RunAsUser:                pointer.Int64Ptr(1001),
-				RunAsGroup:               pointer.Int64Ptr(2001),
-				ReadOnlyRootFilesystem:   pointer.BoolPtr(true),
-				AllowPrivilegeEscalation: pointer.BoolPtr(false),
+				RunAsUser:                ptr.To[int64](1001),
+				RunAsGroup:               ptr.To[int64](2001),
+				RunAsNonRoot:             ptr.To(true),
+				ReadOnlyRootFilesystem:   ptr.To(true),
+				AllowPrivilegeEscalation: ptr.To(false),
+				Capabilities: &corev1.Capabilities{
+					Drop: []corev1.Capability{"ALL"},
+				},
 			},
 		},
 	}
@@ -114,7 +129,7 @@ func getContainers() []corev1.Container {
 func getVolumes() []corev1.Volume {
 	return []corev1.Volume{
 		{
-			Name: "tmp-volume",
+			Name: tmpVolumeName,
 			VolumeSource: corev1.VolumeSource{
 				EmptyDir: &corev1.EmptyDirVolumeSource{},
 			},

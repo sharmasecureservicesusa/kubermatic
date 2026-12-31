@@ -19,12 +19,10 @@ package envoymanager
 import (
 	"fmt"
 	"net"
-	"reflect"
 	"sort"
 	"strconv"
 	"time"
 
-	"github.com/pkg/errors"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -38,21 +36,27 @@ import (
 	envoyroutev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	envoylistenerlogv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/file/v3"
 	envoyhealthv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/health_check/v3"
+	envoyrouterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
+	envoytlsinspectorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
 	envoyhttpconnectionmanagerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	envoytcpfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/tcp_proxy/v3"
+	envoymatcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	envoycachetype "github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	envoycachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
-	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
+	envoyresourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	envoywellknown "github.com/envoyproxy/go-control-plane/pkg/wellknown"
 
 	"k8c.io/kubermatic/v2/pkg/resources/nodeportproxy"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
-const clusterConnectTimeout = 1 * time.Second
+const (
+	clusterConnectTimeout = 1 * time.Second
+)
 
 const (
 	UpgradeType = "CONNECT"
@@ -89,12 +93,12 @@ func newSnapshotBuilder(log *zap.SugaredLogger, portHostMappingGetter portHostMa
 }
 
 // addService adds a Service to the builder with the associated service types.
-func (sb *snapshotBuilder) addService(svc *corev1.Service, eps *corev1.Endpoints, expTypes nodeportproxy.ExposeTypes) {
+func (sb *snapshotBuilder) addService(svc *corev1.Service, epSlices *discoveryv1.EndpointSliceList, expTypes nodeportproxy.ExposeTypes) {
 	svcKey := ServiceKey(svc)
 	svcLog := sb.log.With("service", svcKey)
 	// If service has no ready pods associated, don't bother creating any
 	// configuration.
-	if len(eps.Subsets) == 0 {
+	if !hasReadyEndpoints(epSlices) {
 		svcLog.Debug("skipping service: it has no running pods")
 		return
 	}
@@ -104,7 +108,7 @@ func (sb *snapshotBuilder) addService(svc *corev1.Service, eps *corev1.Endpoints
 	}
 
 	// Exclude all ports by default, to avoid creating unused clusters.
-	var includePorts sets.String
+	var includePorts sets.Set[string]
 	// Create listeners for NodePortType
 	if expTypes.Has(nodeportproxy.NodePortType) {
 		// We only manage NodePort services so Kubernetes takes care of allocating a unique port
@@ -132,13 +136,13 @@ func (sb *snapshotBuilder) addService(svc *corev1.Service, eps *corev1.Endpoints
 
 	// Create clusters
 	sb.log.Debugw("creating clusters", "includePorts", includePorts)
-	sb.clusters = append(sb.clusters, sb.makeClusters(svc, eps, includePorts)...)
+	sb.clusters = append(sb.clusters, sb.makeClusters(svc, epSlices, includePorts)...)
 }
 
 // makeSNIFilterChains returns the FilterChains for the given service and the
 // set of ports that are exposed. Note that the set can be nil, don't try to
 // write to it before doing a nil check.
-func (sb *snapshotBuilder) makeSNIFilterChains(svcLog *zap.SugaredLogger, svc *corev1.Service) ([]*envoylistenerv3.FilterChain, sets.String) {
+func (sb *snapshotBuilder) makeSNIFilterChains(svcLog *zap.SugaredLogger, svc *corev1.Service) ([]*envoylistenerv3.FilterChain, sets.Set[string]) {
 	m, err := sb.portHostMappingGetter(svc)
 	if err != nil {
 		svcLog.Warnw("port host mapping is required with SNI expose type", "error", err)
@@ -149,26 +153,26 @@ func (sb *snapshotBuilder) makeSNIFilterChains(svcLog *zap.SugaredLogger, svc *c
 		return nil, nil
 	}
 	ports, hostnames := m.portHostSets()
-	if conflicts := hostnames.Intersection(sets.StringKeySet(sb.hostnameToService)); len(conflicts) > 0 {
-		for _, c := range conflicts.List() {
+	if conflicts := hostnames.Intersection(sets.KeySet(sb.hostnameToService)); len(conflicts) > 0 {
+		for _, c := range sets.List(conflicts) {
 			svcLog.Warnf("skipping, hostname %q already in use by service %q", c, sb.hostnameToService[c])
 			return nil, nil
 		}
 	}
 	// No conflict was detected add the hostname to the map.
 	sn := types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}
-	for _, h := range hostnames.List() {
+	for _, h := range sets.List(hostnames) {
 		sb.hostnameToService[h] = sn
 	}
 
 	svcLog.Debugw("creating sni filter chains", "portHostMapping", m)
 	// Besides the filter chains returns the ports that are exposed.
-	return makeSNIFilterChains(svc, m), ports
+	return makeSNIFilterChains(svc, m, sb.GetSNIListenerIdleTimeout()), ports
 }
 
 // build returns a new Snapshot from the resources derived by the Services
 // provided so far.
-func (sb *snapshotBuilder) build(version string) envoycachev3.Snapshot {
+func (sb *snapshotBuilder) build(version string) (*envoycachev3.Snapshot, error) {
 	l, c := sb.makeInitialResources()
 
 	l = append(l, sb.listeners...)
@@ -196,7 +200,7 @@ func makeAccessLog() []*envoyaccesslogv3.AccessLog {
 
 	accessLog := []*envoyaccesslogv3.AccessLog{
 		{
-			Name: wellknown.FileAccessLog,
+			Name: envoywellknown.FileAccessLog,
 			ConfigType: &envoyaccesslogv3.AccessLog_TypedConfig{
 				TypedConfig: stdoutAccessLog,
 			},
@@ -205,7 +209,7 @@ func makeAccessLog() []*envoyaccesslogv3.AccessLog {
 	return accessLog
 }
 
-func makeSNIFilterChains(service *corev1.Service, p portHostMapping) []*envoylistenerv3.FilterChain {
+func makeSNIFilterChains(service *corev1.Service, p portHostMapping, idleTimeout time.Duration) []*envoylistenerv3.FilterChain {
 	var sniFilterChains []*envoylistenerv3.FilterChain
 
 	serviceKey := ServiceKey(service)
@@ -220,10 +224,13 @@ func makeSNIFilterChains(service *corev1.Service, p portHostMapping) []*envoylis
 				},
 				AccessLog: makeAccessLog(),
 			}
+			if idleTimeout > 0 {
+				tcpProxyConfig.IdleTimeout = durationpb.New(idleTimeout)
+			}
 
 			tcpProxyConfigMarshalled, err := anypb.New(tcpProxyConfig)
 			if err != nil {
-				panic(errors.Wrap(err, "failed to marshal tcpProxyConfig"))
+				panic(fmt.Errorf("failed to marshal tcpProxyConfig: %w", err))
 			}
 
 			sniFilterChains = append(sniFilterChains, &envoylistenerv3.FilterChain{
@@ -248,6 +255,12 @@ func makeSNIFilterChains(service *corev1.Service, p portHostMapping) []*envoylis
 func (sb *snapshotBuilder) makeSNIListener(fcs ...*envoylistenerv3.FilterChain) *envoylistenerv3.Listener {
 	sb.log.Debugf("using a listener on port %d", sb.EnvoySNIListenerPort)
 
+	inspectorpb, err := anypb.New(&envoytlsinspectorv3.TlsInspector{})
+	if err != nil {
+		// panic as this either never occurs or cannot recover
+		panic(fmt.Errorf("failed to marshal TLS inspector: %w", err))
+	}
+
 	sniListener := &envoylistenerv3.Listener{
 		Name: "sni_listener",
 		Address: &envoycorev3.Address{
@@ -265,19 +278,27 @@ func (sb *snapshotBuilder) makeSNIListener(fcs ...*envoylistenerv3.FilterChain) 
 		// 1.17.
 		ListenerFilters: []*envoylistenerv3.ListenerFilter{
 			{
-				Name:       envoywellknown.TlsInspector,
-				ConfigType: &envoylistenerv3.ListenerFilter_TypedConfig{},
+				Name: envoywellknown.TlsInspector,
+				ConfigType: &envoylistenerv3.ListenerFilter_TypedConfig{
+					TypedConfig: inspectorpb,
+				},
 			},
 		},
 		FilterChains: fcs,
 	}
+	if sb.HasDownstreamTCPKeepalive() {
+		sniListener.TcpKeepalive = makeTCPKeepalive(
+			sb.GetDownstreamTCPKeepaliveTime(),
+			sb.GetDownstreamTCPKeepaliveInterval(),
+			sb.GetDownstreamTCPKeepaliveProbes(),
+		)
+	}
 	return sniListener
 }
 
-func (sb *snapshotBuilder) makeTunnelingVirtualHosts(service *corev1.Service) (vhs []*envoyroutev3.VirtualHost, ports sets.String) {
-
+func (sb *snapshotBuilder) makeTunnelingVirtualHosts(service *corev1.Service) (vhs []*envoyroutev3.VirtualHost, ports sets.Set[string]) {
 	serviceKey := ServiceKey(service)
-	ports = sets.NewString()
+	ports = sets.New[string]()
 
 	for _, servicePort := range service.Spec.Ports {
 		servicePortKey := ServicePortKey(serviceKey, &servicePort)
@@ -320,6 +341,20 @@ func (sb *snapshotBuilder) makeTunnelingVirtualHosts(service *corev1.Service) (v
 }
 
 func (sb *snapshotBuilder) makeTunnelingListener(vhs ...*envoyroutev3.VirtualHost) *envoylistenerv3.Listener {
+	// RejectConnectRequestEarlyData is explicitly set to false to maintain
+	// backward compatibility with Envoy 1.37.0. In 1.37.0, the runtime flag
+	// envoy.reloadable_features.reject_early_connect_data was removed and
+	// replaced with this Router filter config option. Setting to false allows
+	// early data in CONNECT requests which was the implicit default behavior
+	// before 1.37.0.
+	routerpb, err := anypb.New(&envoyrouterv3.Router{
+		RejectConnectRequestEarlyData: wrapperspb.Bool(false),
+	})
+	if err != nil {
+		// panic as this either never occurs or cannot recover
+		panic(fmt.Errorf("failed to marshal router: %w", err))
+	}
+
 	hcm := &envoyhttpconnectionmanagerv3.HttpConnectionManager{
 		CodecType:  envoyhttpconnectionmanagerv3.HttpConnectionManager_AUTO,
 		StatPrefix: "ingress_http",
@@ -332,7 +367,10 @@ func (sb *snapshotBuilder) makeTunnelingListener(vhs ...*envoyroutev3.VirtualHos
 		AccessLog: makeAccessLog(),
 		HttpFilters: []*envoyhttpconnectionmanagerv3.HttpFilter{
 			{
-				Name: wellknown.Router,
+				Name: envoywellknown.Router,
+				ConfigType: &envoyhttpconnectionmanagerv3.HttpFilter_TypedConfig{
+					TypedConfig: routerpb,
+				},
 			},
 		},
 		Http2ProtocolOptions: &envoycorev3.Http2ProtocolOptions{
@@ -344,9 +382,17 @@ func (sb *snapshotBuilder) makeTunnelingListener(vhs ...*envoyroutev3.VirtualHos
 			},
 		},
 	}
+	if sb.HasTunnelingConnectionIdleTimeout() {
+		hcm.CommonHttpProtocolOptions = &envoycorev3.HttpProtocolOptions{
+			IdleTimeout: durationpb.New(sb.GetTunnelingConnectionIdleTimeout()),
+		}
+	}
+	if sb.HasTunnelingConnectionStreamTimeout() {
+		hcm.StreamIdleTimeout = durationpb.New(sb.GetTunnelingConnectionStreamTimeout())
+	}
 	httpManagerConfigMarshalled, err := anypb.New(hcm)
 	if err != nil {
-		panic(errors.Wrap(err, "failed to marshal HTTP Connection Manager"))
+		panic(fmt.Errorf("failed to marshal HTTP Connection Manager: %w", err))
 	}
 
 	sb.log.Debugf("using a listener on port %d", sb.EnvoyTunnelingListenerPort)
@@ -377,10 +423,17 @@ func (sb *snapshotBuilder) makeTunnelingListener(vhs ...*envoyroutev3.VirtualHos
 			},
 		},
 	}
+	if sb.HasDownstreamTCPKeepalive() {
+		tunnelingListener.TcpKeepalive = makeTCPKeepalive(
+			sb.GetDownstreamTCPKeepaliveTime(),
+			sb.GetDownstreamTCPKeepaliveInterval(),
+			sb.GetDownstreamTCPKeepaliveProbes(),
+		)
+	}
 	return tunnelingListener
 }
 
-func (sb *snapshotBuilder) makeClusters(service *corev1.Service, endpoints *corev1.Endpoints, includePorts sets.String) (clusters []envoycachetype.Resource) {
+func (sb *snapshotBuilder) makeClusters(service *corev1.Service, epSlices *discoveryv1.EndpointSliceList, includePorts sets.Set[string]) (clusters []envoycachetype.Resource) {
 	serviceKey := ServiceKey(service)
 	for _, servicePort := range service.Spec.Ports {
 		if !includePorts.Has(servicePort.Name) {
@@ -388,7 +441,7 @@ func (sb *snapshotBuilder) makeClusters(service *corev1.Service, endpoints *core
 			continue
 		}
 		servicePortKey := ServicePortKey(serviceKey, &servicePort)
-		endpoints := sb.getEndpoints(service, &servicePort, corev1.ProtocolTCP, endpoints)
+		endpoints := sb.getEndpointsFromSlices(service, &servicePort, corev1.ProtocolTCP, epSlices)
 
 		// Must be sorted, otherwise we get into trouble when doing the snapshot diff later
 		sort.Slice(endpoints, func(i, j int) bool {
@@ -413,14 +466,23 @@ func (sb *snapshotBuilder) makeClusters(service *corev1.Service, endpoints *core
 				},
 			},
 		}
+		if sb.HasUpstreamTCPKeepalive() {
+			cluster.UpstreamConnectionOptions = &envoyclusterv3.UpstreamConnectionOptions{
+				TcpKeepalive: makeTCPKeepalive(
+					sb.GetUpstreamTCPKeepaliveTime(),
+					sb.GetUpstreamTCPKeepaliveProbeInterval(),
+					sb.GetUpstreamTCPKeepaliveProbeAttempts(),
+				),
+			}
+		}
 		clusters = append(clusters, cluster)
 	}
 	return
 }
 
-func (sb *snapshotBuilder) makeListenersForNodePortService(service *corev1.Service) (listeners []envoycachetype.Resource, exposedPorts sets.String) {
+func (sb *snapshotBuilder) makeListenersForNodePortService(service *corev1.Service) (listeners []envoycachetype.Resource, exposedPorts sets.Set[string]) {
 	serviceKey := ServiceKey(service)
-	exposedPorts = sets.NewString()
+	exposedPorts = sets.New[string]()
 	for _, servicePort := range service.Spec.Ports {
 		if servicePort.Protocol != corev1.ProtocolTCP {
 			sb.log.Debugw("skipping servicePort: unsupported protocol", "servicePort", serviceKey, "protocol", corev1.ProtocolTCP)
@@ -438,7 +500,7 @@ func (sb *snapshotBuilder) makeListenersForNodePortService(service *corev1.Servi
 
 		tcpProxyConfigMarshalled, err := anypb.New(tcpProxyConfig)
 		if err != nil {
-			panic(errors.Wrap(err, "failed to marshal tcpProxyConfig"))
+			panic(fmt.Errorf("failed to marshal tcpProxyConfig: %w", err))
 		}
 
 		sb.log.Debugw("creating NodePort listener", "service", serviceKey, "nodePort", servicePort.NodePort)
@@ -468,6 +530,13 @@ func (sb *snapshotBuilder) makeListenersForNodePortService(service *corev1.Servi
 					},
 				},
 			},
+		}
+		if sb.HasDownstreamTCPKeepalive() {
+			listener.TcpKeepalive = makeTCPKeepalive(
+				sb.GetDownstreamTCPKeepaliveTime(),
+				sb.GetDownstreamTCPKeepaliveInterval(),
+				sb.GetDownstreamTCPKeepaliveProbes(),
+			)
 		}
 		listeners = append(listeners, listener)
 	}
@@ -516,8 +585,12 @@ func (sb *snapshotBuilder) makeInitialResources() (listeners []envoycachetype.Re
 		Headers: []*envoyroutev3.HeaderMatcher{
 			{
 				Name: ":path",
-				HeaderMatchSpecifier: &envoyroutev3.HeaderMatcher_ExactMatch{
-					ExactMatch: "/healthz",
+				HeaderMatchSpecifier: &envoyroutev3.HeaderMatcher_StringMatch{
+					StringMatch: &envoymatcherv3.StringMatcher{
+						MatchPattern: &envoymatcherv3.StringMatcher_Exact{
+							Exact: "/healthz",
+						},
+					},
 				},
 			},
 		},
@@ -526,7 +599,13 @@ func (sb *snapshotBuilder) makeInitialResources() (listeners []envoycachetype.Re
 	healthCheckMarshalled, err := anypb.New(healthCheck)
 	if err != nil {
 		// panic as this either never occurs or cannot recover
-		panic(errors.Wrap(err, "failed to marshal HealthCheck"))
+		panic(fmt.Errorf("failed to marshal HealthCheck: %w", err))
+	}
+
+	routerpb, err := anypb.New(&envoyrouterv3.Router{})
+	if err != nil {
+		// panic as this either never occurs or cannot recover
+		panic(fmt.Errorf("failed to marshal router: %w", err))
 	}
 
 	httpConnectionManager := &envoyhttpconnectionmanagerv3.HttpConnectionManager{
@@ -567,13 +646,16 @@ func (sb *snapshotBuilder) makeInitialResources() (listeners []envoycachetype.Re
 			},
 			{
 				Name: envoywellknown.Router,
+				ConfigType: &envoyhttpconnectionmanagerv3.HttpFilter_TypedConfig{
+					TypedConfig: routerpb,
+				},
 			},
 		},
 	}
 
 	httpConnectionManagerMarshalled, err := anypb.New(httpConnectionManager)
 	if err != nil {
-		panic(errors.Wrap(err, "failed to marshal HTTPConnectionManager"))
+		panic(fmt.Errorf("failed to marshal HTTPConnectionManager: %w", err))
 	}
 
 	listener := &envoylistenerv3.Listener{
@@ -607,16 +689,49 @@ func (sb *snapshotBuilder) makeInitialResources() (listeners []envoycachetype.Re
 	return
 }
 
-// getEndpoints returns a slice of LbEndpoint pointers for a given
-// service/target port combination.
-// Based on:
-// https://github.com/kubernetes/ingress-nginx/blob/decc1346dd956a7f3edfc23c2547abbc75598e36/internal/ingress/controller/endpoints.go#L35
-func (sb *snapshotBuilder) getEndpoints(s *corev1.Service, port *corev1.ServicePort, proto corev1.Protocol,
-	eps *corev1.Endpoints) []*envoyendpointv3.LbEndpoint {
+// hasReadyEndpoints returns true if any EndpointSlice contains at least one ready endpoint.
+func hasReadyEndpoints(epSlices *discoveryv1.EndpointSliceList) bool {
+	if epSlices == nil {
+		return false
+	}
+	for _, slice := range epSlices.Items {
+		for _, endpoint := range slice.Endpoints {
+			if endpoint.Conditions.Ready != nil && *endpoint.Conditions.Ready {
+				return true
+			}
+		}
+	}
+	return false
+}
 
+func makeTCPKeepalive(keepaliveTime, keepaliveInterval time.Duration, keepaliveProbes uint32) *envoycorev3.TcpKeepalive {
+	keepalive := &envoycorev3.TcpKeepalive{}
+
+	if keepaliveProbes > 0 {
+		keepalive.KeepaliveProbes = wrapperspb.UInt32(keepaliveProbes)
+	}
+
+	if keepaliveTime > 0 {
+		if seconds := uint32(keepaliveTime / time.Second); seconds > 0 {
+			keepalive.KeepaliveTime = wrapperspb.UInt32(seconds)
+		}
+	}
+
+	if keepaliveInterval > 0 {
+		if seconds := uint32(keepaliveInterval / time.Second); seconds > 0 {
+			keepalive.KeepaliveInterval = wrapperspb.UInt32(seconds)
+		}
+	}
+
+	return keepalive
+}
+
+// getEndpointsFromSlices returns a slice of LbEndpoint pointers for a given
+// service/target port combination from EndpointSlices.
+func (sb *snapshotBuilder) getEndpointsFromSlices(s *corev1.Service, port *corev1.ServicePort, proto corev1.Protocol, epSlices *discoveryv1.EndpointSliceList) []*envoyendpointv3.LbEndpoint {
 	var upsServers []*envoyendpointv3.LbEndpoint
 
-	if s == nil || port == nil {
+	if s == nil || port == nil || epSlices == nil {
 		return upsServers
 	}
 
@@ -627,50 +742,56 @@ func (sb *snapshotBuilder) getEndpoints(s *corev1.Service, port *corev1.ServiceP
 	svcKey := ServiceKey(s)
 	serviceLog := sb.log.With("service", svcKey)
 
-	for _, ss := range eps.Subsets {
-		for _, epPort := range ss.Ports {
-
-			if !reflect.DeepEqual(epPort.Protocol, proto) {
+	for _, slice := range epSlices.Items {
+		for _, epPort := range slice.Ports {
+			if epPort.Protocol == nil || *epPort.Protocol != proto {
 				continue
 			}
 
 			var targetPort int32
 
-			if port.Name == "" {
-				// port.Name is optional if there is only one port
-				targetPort = epPort.Port
-			} else if port.Name == epPort.Name {
-				targetPort = epPort.Port
+			// port.Name is optional if there is only one port
+			if port.Name == "" || (epPort.Name != nil && port.Name == *epPort.Name) {
+				if epPort.Port != nil {
+					targetPort = *epPort.Port
+				}
 			}
 
 			if targetPort <= 0 {
 				continue
 			}
 
-			for _, epAddress := range ss.Addresses {
-				ep := net.JoinHostPort(epAddress.IP, strconv.Itoa(int(targetPort)))
-				if _, exists := processedUpstreamServers[ep]; exists {
+			for _, endpoint := range slice.Endpoints {
+				// Only include ready endpoints
+				if endpoint.Conditions.Ready == nil || !*endpoint.Conditions.Ready {
 					continue
 				}
-				ups := &envoyendpointv3.LbEndpoint{
-					HostIdentifier: &envoyendpointv3.LbEndpoint_Endpoint{
-						Endpoint: &envoyendpointv3.Endpoint{
-							Address: &envoycorev3.Address{
-								Address: &envoycorev3.Address_SocketAddress{
-									SocketAddress: &envoycorev3.SocketAddress{
-										Protocol: envoycorev3.SocketAddress_TCP,
-										Address:  epAddress.IP,
-										PortSpecifier: &envoycorev3.SocketAddress_PortValue{
-											PortValue: uint32(targetPort),
+
+				for _, address := range endpoint.Addresses {
+					ep := net.JoinHostPort(address, strconv.Itoa(int(targetPort)))
+					if _, exists := processedUpstreamServers[ep]; exists {
+						continue
+					}
+					ups := &envoyendpointv3.LbEndpoint{
+						HostIdentifier: &envoyendpointv3.LbEndpoint_Endpoint{
+							Endpoint: &envoyendpointv3.Endpoint{
+								Address: &envoycorev3.Address{
+									Address: &envoycorev3.Address_SocketAddress{
+										SocketAddress: &envoycorev3.SocketAddress{
+											Protocol: envoycorev3.SocketAddress_TCP,
+											Address:  address,
+											PortSpecifier: &envoycorev3.SocketAddress_PortValue{
+												PortValue: uint32(targetPort),
+											},
 										},
 									},
 								},
 							},
 						},
-					},
+					}
+					upsServers = append(upsServers, ups)
+					processedUpstreamServers[ep] = struct{}{}
 				}
-				upsServers = append(upsServers, ups)
-				processedUpstreamServers[ep] = struct{}{}
 			}
 		}
 	}
@@ -679,14 +800,12 @@ func (sb *snapshotBuilder) getEndpoints(s *corev1.Service, port *corev1.ServiceP
 	return upsServers
 }
 
-func newSnapshot(version string, clusters, listeners []envoycachetype.Resource) envoycachev3.Snapshot {
+func newSnapshot(version string, clusters, listeners []envoycachetype.Resource) (*envoycachev3.Snapshot, error) {
 	return envoycachev3.NewSnapshot(
 		version,
-		nil,       // endpoints
-		clusters,  // clusters
-		nil,       // routes
-		listeners, // listeners
-		nil,       // runtimes
-		nil,       // secrets
+		map[envoyresourcev3.Type][]envoycachetype.Resource{
+			envoyresourcev3.ClusterType:  clusters,
+			envoyresourcev3.ListenerType: listeners,
+		},
 	)
 }

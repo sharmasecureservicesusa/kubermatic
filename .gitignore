@@ -1,5 +1,6 @@
 !handler/fixtures/*
 **/_build
+.kube/
 *.iml*
 *.private.env.json
 .DS_Store
@@ -7,16 +8,18 @@
 .env
 .idea
 .kubeconfig
-/client-gen
-/codecgen_binary
-/deepcopy-gen
-/defaulter-gen
-/kubermatic-api
-/kubermatic-cluster-controller
 /reports
-/vendor
+*vendor
 _artifacts/*
 _build
 _cache
 _dist
 download-gocache
+/dev.*
+.envrc
+/.vscode
+_certs
+.history
+
+# this is filled during release
+charts/kubermatic-operator/crd/k8c.io

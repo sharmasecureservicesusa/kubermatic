@@ -18,13 +18,16 @@ package machinecontroller
 
 import (
 	"fmt"
-	"strings"
 
-	providerconfig "github.com/kubermatic/machine-controller/pkg/providerconfig/types"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	semverlib "github.com/Masterminds/semver/v3"
+
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/apiserver"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/machine-controller/sdk/providerconfig"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -34,109 +37,103 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
-var (
-	controllerResourceRequirements = map[string]*corev1.ResourceRequirements{
-		Name: {
-			Requests: corev1.ResourceList{
-				corev1.ResourceMemory: resource.MustParse("32Mi"),
-				corev1.ResourceCPU:    resource.MustParse("25m"),
-			},
-			Limits: corev1.ResourceList{
-				corev1.ResourceMemory: resource.MustParse("512Mi"),
-				corev1.ResourceCPU:    resource.MustParse("2"),
-			},
+var controllerResourceRequirements = map[string]*corev1.ResourceRequirements{
+	resources.MachineControllerContainerName: {
+		Requests: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("32Mi"),
+			corev1.ResourceCPU:    resource.MustParse("25m"),
 		},
-	}
-)
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+			corev1.ResourceCPU:    resource.MustParse("2"),
+		},
+	},
+}
 
 const (
-	Name = "machine-controller"
-	Tag  = "v1.35.1"
-
-	NodeLocalDNSCacheAddress = "169.254.20.10"
+	// Name is the alias for `resources.MachineControllerContainerName` for backward compatibility.
+	Name = resources.MachineControllerContainerName
+	// v1.67.0-15-g15ebb6d9b930 (15 commits after v1.67.0), updated by kkp-bump:
+	// https://github.com/kubermatic/machine-controller/compare/v1.67.0...15ebb6d9b9303bd0f86ddd8ba7cdc95eabf19203
+	Tag = "15ebb6d9b9303bd0f86ddd8ba7cdc95eabf19203"
 )
 
 type machinecontrollerData interface {
-	GetPodTemplateLabels(string, []corev1.Volume, map[string]string) (map[string]string, error)
 	GetGlobalSecretKeySelectorValue(configVar *providerconfig.GlobalSecretKeySelector, key string) (string, error)
-	ImageRegistry(string) string
+	RewriteImage(string) (string, error)
 	Cluster() *kubermaticv1.Cluster
 	ClusterIPByServiceName(string) (string, error)
 	DC() *kubermaticv1.Datacenter
 	NodeLocalDNSCacheEnabled() bool
 	Seed() *kubermaticv1.Seed
-	GetCSIMigrationFeatureGates() []string
+	GetCSIMigrationFeatureGates(version *semverlib.Version) []string
 	MachineControllerImageTag() string
 	MachineControllerImageRepository() string
+	GetEnvVars() ([]corev1.EnvVar, error)
+	SupportsFailureDomainZoneAntiAffinity() bool
 }
 
-// DeploymentCreator returns the function to create and update the machine controller deployment
-func DeploymentCreator(data machinecontrollerData) reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
+// DeploymentReconciler returns the function to create and update the machine controller deployment.
+func DeploymentReconciler(data machinecontrollerData) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (string, reconciling.DeploymentReconciler) {
 		return resources.MachineControllerDeploymentName, func(in *appsv1.Deployment) (*appsv1.Deployment, error) {
-			_, creator := DeploymentCreatorWithoutInitWrapper(data)()
+			_, creator := DeploymentReconcilerWithoutInitWrapper(data)()
 			deployment, err := creator(in)
 			if err != nil {
 				return nil, err
 			}
-			wrappedPodSpec, err := apiserver.IsRunningWrapper(data, deployment.Spec.Template.Spec, sets.NewString(Name), "Machine,cluster.k8s.io/v1alpha1")
+			deployment.Spec.Template, err = apiserver.IsRunningWrapper(data, deployment.Spec.Template, sets.New(resources.MachineControllerContainerName), "cluster.k8s.io,v1alpha1,machines,kube-system")
 			if err != nil {
-				return nil, fmt.Errorf("failed to add apiserver.IsRunningWrapper: %v", err)
+				return nil, fmt.Errorf("failed to add apiserver.IsRunningWrapper: %w", err)
 			}
-			deployment.Spec.Template.Spec = *wrappedPodSpec
 
 			return deployment, nil
 		}
 	}
 }
 
-// DeploymentCreatorWithoutInitWrapper returns the function to create and update the machine controller deployment without the
-// wrapper that checks for apiserver availabiltiy. This allows to adjust the command.
-func DeploymentCreatorWithoutInitWrapper(data machinecontrollerData) reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
+// DeploymentReconcilerWithoutInitWrapper returns the function to create and update the machine controller deployment without the
+// wrapper that checks for apiserver availability. This allows to adjust the command.
+func DeploymentReconcilerWithoutInitWrapper(data machinecontrollerData) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (string, reconciling.DeploymentReconciler) {
 		return resources.MachineControllerDeploymentName, func(dep *appsv1.Deployment) (*appsv1.Deployment, error) {
-			dep.Name = resources.MachineControllerDeploymentName
-			dep.Labels = resources.BaseAppLabels(Name, nil)
+			baseLabels := resources.BaseAppLabels(resources.MachineControllerDeploymentName, nil)
+			kubernetes.EnsureLabels(dep, baseLabels)
 
+			hostAntiAffinity := kubermaticv1.AntiAffinityType(kubermaticv1.AntiAffinityTypePreferred)
+			zoneAntiAffinity := kubermaticv1.AntiAffinityType(kubermaticv1.AntiAffinityTypePreferred)
 			dep.Spec.Replicas = resources.Int32(1)
-			dep.Spec.Selector = &metav1.LabelSelector{
-				MatchLabels: resources.BaseAppLabels(Name, nil),
-			}
-			dep.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: resources.ImagePullSecretName}}
-
-			volumes := []corev1.Volume{getKubeconfigVolume(), getCABundleVolume()}
-			dep.Spec.Template.Spec.Volumes = volumes
-
-			podLabels, err := data.GetPodTemplateLabels(Name, volumes, nil)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create pod labels: %v", err)
-			}
-
-			dep.Spec.Template.ObjectMeta = metav1.ObjectMeta{
-				Labels: podLabels,
-				Annotations: map[string]string{
-					"prometheus.io/scrape": "true",
-					"prometheus.io/path":   "/metrics",
-					"prometheus.io/port":   "8080",
-				},
-			}
-
-			clusterDNSIP := NodeLocalDNSCacheAddress
-			if !data.NodeLocalDNSCacheEnabled() {
-				clusterDNSIP, err = resources.UserClusterDNSResolverIP(data.Cluster())
-				if err != nil {
-					return nil, err
+			overrides := data.Cluster().Spec.ComponentsOverride.MachineController
+			if overrides != nil {
+				hostAntiAffinity = overrides.HostAntiAffinity
+				zoneAntiAffinity = overrides.ZoneAntiAffinity
+				if overrides.Replicas != nil {
+					dep.Spec.Replicas = overrides.Replicas
 				}
+				dep.Spec.Template.Spec.Tolerations = overrides.Tolerations
 			}
 
-			envVars, err := getEnvVars(data)
+			dep.Spec.Selector = &metav1.LabelSelector{
+				MatchLabels: baseLabels,
+			}
+
+			kubernetes.EnsureAnnotations(&dep.Spec.Template, map[string]string{
+				"prometheus.io/scrape":                 "true",
+				"prometheus.io/path":                   "/metrics",
+				"prometheus.io/port":                   "8080",
+				resources.ClusterLastRestartAnnotation: data.Cluster().Annotations[resources.ClusterLastRestartAnnotation],
+				// these volumes should not block the autoscaler from evicting the pod
+				resources.ClusterAutoscalerSafeToEvictVolumesAnnotation: "temp",
+			})
+
+			envVars, err := data.GetEnvVars()
 			if err != nil {
 				return nil, err
 			}
 
 			dep.Spec.Template.Spec.InitContainers = []corev1.Container{}
 
-			repository := data.ImageRegistry(resources.RegistryDocker) + "/kubermatic/machine-controller"
+			repository := registry.Must(data.RewriteImage(resources.RegistryQuay + "/kubermatic/machine-controller"))
 			if r := data.MachineControllerImageRepository(); r != "" {
 				repository = r
 			}
@@ -144,18 +141,29 @@ func DeploymentCreatorWithoutInitWrapper(data machinecontrollerData) reconciling
 			if t := data.MachineControllerImageTag(); t != "" {
 				tag = t
 			}
+
+			dep.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
+				RunAsNonRoot: resources.Bool(true),
+				RunAsUser:    resources.Int64(65534),
+				RunAsGroup:   resources.Int64(65534),
+				FSGroup:      resources.Int64(65534),
+				SeccompProfile: &corev1.SeccompProfile{
+					Type: corev1.SeccompProfileTypeRuntimeDefault,
+				},
+			}
+
 			dep.Spec.Template.Spec.Containers = []corev1.Container{
 				{
-					Name:    Name,
+					Name:    resources.MachineControllerContainerName,
 					Image:   repository + ":" + tag,
 					Command: []string{"/usr/local/bin/machine-controller"},
-					Args:    getFlags(clusterDNSIP, data.DC().Node, data.Cluster().Spec.ContainerRuntime),
+					Args:    getFlags(data.Cluster().Spec.Features, overrides),
 					Env: append(envVars, corev1.EnvVar{
-						Name:  "KUBECONFIG",
+						Name:  "PROBER_KUBECONFIG",
 						Value: "/etc/kubernetes/kubeconfig/kubeconfig",
 					}),
 					LivenessProbe: &corev1.Probe{
-						Handler: corev1.Handler{
+						ProbeHandler: corev1.ProbeHandler{
 							HTTPGet: &corev1.HTTPGetAction{
 								Path:   "/readyz",
 								Port:   intstr.FromInt(8085),
@@ -179,12 +187,48 @@ func DeploymentCreatorWithoutInitWrapper(data machinecontrollerData) reconciling
 							MountPath: "/etc/kubernetes/pki/ca-bundle",
 							ReadOnly:  true,
 						},
+						{
+							Name:      "temp",
+							MountPath: "/tmp",
+						},
+					},
+					SecurityContext: &corev1.SecurityContext{
+						AllowPrivilegeEscalation: resources.Bool(false),
+						ReadOnlyRootFilesystem:   resources.Bool(true),
+						Capabilities: &corev1.Capabilities{
+							Drop: []corev1.Capability{
+								corev1.Capability("ALL"),
+							},
+						},
 					},
 				},
 			}
-			err = resources.SetResourceRequirements(dep.Spec.Template.Spec.Containers, controllerResourceRequirements, nil, dep.Annotations)
+
+			dep.Spec.Template.Spec.Volumes = []corev1.Volume{
+				getKubeconfigVolume(),
+				getCABundleVolume(),
+				{
+					Name: "temp",
+					VolumeSource: corev1.VolumeSource{
+						EmptyDir: &corev1.EmptyDirVolumeSource{},
+					},
+				},
+			}
+
+			dep.Spec.Template.Spec.ServiceAccountName = serviceAccountName
+			dep.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: resources.ImagePullSecretName}}
+
+			err = resources.SetResourceRequirements(dep.Spec.Template.Spec.Containers, controllerResourceRequirements, resources.GetOverrides(data.Cluster().Spec.ComponentsOverride), dep.Annotations)
 			if err != nil {
-				return nil, fmt.Errorf("failed to set resource requirements: %v", err)
+				return nil, fmt.Errorf("failed to set resource requirements: %w", err)
+			}
+
+			if dep.Spec.Replicas != nil && *dep.Spec.Replicas > 1 {
+				dep.Spec.Template.Spec.Affinity = resources.HostnameAntiAffinity(resources.MachineControllerDeploymentName, hostAntiAffinity)
+				if data.SupportsFailureDomainZoneAntiAffinity() {
+					failureDomainZoneAntiAffinity := resources.FailureDomainZoneAntiAffinity(resources.MachineControllerDeploymentName, zoneAntiAffinity)
+					dep.Spec.Template.Spec.Affinity = resources.MergeAffinities(dep.Spec.Template.Spec.Affinity, failureDomainZoneAntiAffinity)
+				}
 			}
 
 			return dep, nil
@@ -192,101 +236,27 @@ func DeploymentCreatorWithoutInitWrapper(data machinecontrollerData) reconciling
 	}
 }
 
-func getEnvVars(data machinecontrollerData) ([]corev1.EnvVar, error) {
-	credentials, err := resources.GetCredentials(data)
-	if err != nil {
-		return nil, err
-	}
-
-	var vars []corev1.EnvVar
-	if data.Cluster().Spec.Cloud.AWS != nil {
-		vars = append(vars, corev1.EnvVar{Name: "AWS_ACCESS_KEY_ID", Value: credentials.AWS.AccessKeyID})
-		vars = append(vars, corev1.EnvVar{Name: "AWS_SECRET_ACCESS_KEY", Value: credentials.AWS.SecretAccessKey})
-	}
-	if data.Cluster().Spec.Cloud.Azure != nil {
-		vars = append(vars, corev1.EnvVar{Name: "AZURE_CLIENT_ID", Value: credentials.Azure.ClientID})
-		vars = append(vars, corev1.EnvVar{Name: "AZURE_CLIENT_SECRET", Value: credentials.Azure.ClientSecret})
-		vars = append(vars, corev1.EnvVar{Name: "AZURE_TENANT_ID", Value: credentials.Azure.TenantID})
-		vars = append(vars, corev1.EnvVar{Name: "AZURE_SUBSCRIPTION_ID", Value: credentials.Azure.SubscriptionID})
-	}
-	if data.Cluster().Spec.Cloud.Openstack != nil {
-		vars = append(vars, corev1.EnvVar{Name: "OS_AUTH_URL", Value: data.DC().Spec.Openstack.AuthURL})
-		vars = append(vars, corev1.EnvVar{Name: "OS_USER_NAME", Value: credentials.Openstack.Username})
-		vars = append(vars, corev1.EnvVar{Name: "OS_PASSWORD", Value: credentials.Openstack.Password})
-		vars = append(vars, corev1.EnvVar{Name: "OS_DOMAIN_NAME", Value: credentials.Openstack.Domain})
-		vars = append(vars, corev1.EnvVar{Name: "OS_TENANT_NAME", Value: credentials.Openstack.Tenant})
-		vars = append(vars, corev1.EnvVar{Name: "OS_TENANT_ID", Value: credentials.Openstack.TenantID})
-		vars = append(vars, corev1.EnvVar{Name: "OS_APPLICATION_CREDENTIAL_ID", Value: credentials.Openstack.ApplicationCredentialID})
-		vars = append(vars, corev1.EnvVar{Name: "OS_APPLICATION_CREDENTIAL_SECRET", Value: credentials.Openstack.ApplicationCredentialSecret})
-	}
-	if data.Cluster().Spec.Cloud.Hetzner != nil {
-		vars = append(vars, corev1.EnvVar{Name: "HZ_TOKEN", Value: credentials.Hetzner.Token})
-	}
-	if data.Cluster().Spec.Cloud.Digitalocean != nil {
-		vars = append(vars, corev1.EnvVar{Name: "DO_TOKEN", Value: credentials.Digitalocean.Token})
-	}
-	if data.Cluster().Spec.Cloud.VSphere != nil {
-		vars = append(vars, corev1.EnvVar{Name: "VSPHERE_ADDRESS", Value: data.DC().Spec.VSphere.Endpoint})
-		vars = append(vars, corev1.EnvVar{Name: "VSPHERE_USERNAME", Value: credentials.VSphere.Username})
-		vars = append(vars, corev1.EnvVar{Name: "VSPHERE_PASSWORD", Value: credentials.VSphere.Password})
-	}
-	if data.Cluster().Spec.Cloud.Packet != nil {
-		vars = append(vars, corev1.EnvVar{Name: "PACKET_API_KEY", Value: credentials.Packet.APIKey})
-		vars = append(vars, corev1.EnvVar{Name: "PACKET_PROJECT_ID", Value: credentials.Packet.ProjectID})
-	}
-	if data.Cluster().Spec.Cloud.GCP != nil {
-		vars = append(vars, corev1.EnvVar{Name: "GOOGLE_SERVICE_ACCOUNT", Value: credentials.GCP.ServiceAccount})
-	}
-	if data.Cluster().Spec.Cloud.Kubevirt != nil {
-		vars = append(vars, corev1.EnvVar{Name: "KUBEVIRT_KUBECONFIG", Value: credentials.Kubevirt.KubeConfig})
-	}
-	if data.Cluster().Spec.Cloud.Alibaba != nil {
-		vars = append(vars, corev1.EnvVar{Name: "ALIBABA_ACCESS_KEY_ID", Value: credentials.Alibaba.AccessKeyID})
-		vars = append(vars, corev1.EnvVar{Name: "ALIBABA_ACCESS_KEY_SECRET", Value: credentials.Alibaba.AccessKeySecret})
-	}
-	if data.Cluster().Spec.Cloud.Anexia != nil {
-		vars = append(vars, corev1.EnvVar{Name: "ANEXIA_TOKEN", Value: credentials.Anexia.Token})
-	}
-	vars = append(vars, resources.GetHTTPProxyEnvVarsFromSeed(data.Seed(), data.Cluster().Address.InternalName)...)
-	return vars, nil
-}
-
-func getFlags(clusterDNSIP string, nodeSettings *kubermaticv1.NodeSettings, cri string) []string {
+func getFlags(features map[string]bool, overrides *kubermaticv1.MachineControllerSettings) []string {
 	flags := []string{
 		"-kubeconfig", "/etc/kubernetes/kubeconfig/kubeconfig",
-		"-logtostderr",
-		"-v", "4",
-		"-cluster-dns", clusterDNSIP,
 		"-health-probe-address", "0.0.0.0:8085",
 		"-metrics-address", "0.0.0.0:8080",
 		"-ca-bundle", "/etc/kubernetes/pki/ca-bundle/ca-bundle.pem",
 		"-node-csr-approver",
 	}
 
-	if nodeSettings != nil {
-		if len(nodeSettings.InsecureRegistries) > 0 {
-			flags = append(flags, "-node-insecure-registries", strings.Join(nodeSettings.InsecureRegistries, ","))
-		}
-		if len(nodeSettings.RegistryMirrors) > 0 {
-			flags = append(flags, "-node-registry-mirrors", strings.Join(nodeSettings.RegistryMirrors, ","))
-		}
-		if !nodeSettings.HTTPProxy.Empty() {
-			flags = append(flags, "-node-http-proxy", nodeSettings.HTTPProxy.String())
-		}
-		if !nodeSettings.NoProxy.Empty() {
-			flags = append(flags, "-node-no-proxy", nodeSettings.NoProxy.String())
-		}
-		if nodeSettings.PauseImage != "" {
-			flags = append(flags, "-node-pause-image", nodeSettings.PauseImage)
-		}
-		// TODO(kron4eg): deprecate and remove this
-		if nodeSettings.HyperkubeImage != "" {
-			flags = append(flags, "-node-hyperkube-image", nodeSettings.HyperkubeImage)
-		}
+	externalCloudProvider := features[kubermaticv1.ClusterFeatureExternalCloudProvider]
+	if externalCloudProvider {
+		flags = append(flags, "-node-external-cloud-provider")
 	}
 
-	if cri != "" {
-		flags = append(flags, "-node-container-runtime", cri)
+	if overrides != nil && overrides.SkipEvictionAfter != nil {
+		flags = append(flags, "-skip-eviction-after", overrides.SkipEvictionAfter.Duration.String())
+	}
+
+	// 0 means "disabled"; passing it on would make machine-controller immediately delete every MachineSet-owned machine without a Node.
+	if overrides != nil && overrides.JoinClusterTimeout != nil && overrides.JoinClusterTimeout.Duration > 0 {
+		flags = append(flags, "-join-cluster-timeout", overrides.JoinClusterTimeout.Duration.String())
 	}
 
 	return flags

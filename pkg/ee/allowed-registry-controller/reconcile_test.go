@@ -1,9 +1,9 @@
-// +build ee
+//go:build ee
 
 /*
                   Kubermatic Enterprise Read-Only License
                          Version 1.0 ("KERO-1.0”)
-                     Copyright © 2021 Loodse GmbH
+                     Copyright © 2021 Kubermatic GmbH
 
    1.	You may only view, read and display for studying purposes the source
       code of the software licensed under this license, and, to the extent
@@ -22,38 +22,36 @@
    END OF TERMS AND CONDITIONS
 */
 
-package allowedregistrycontroller_test
+package allowedregistrycontroller
 
 import (
 	"context"
-	"reflect"
+	"encoding/json"
 	"testing"
 	"time"
 
-	constrainttemplatev1beta1 "github.com/open-policy-agent/frameworks/constraint/pkg/apis/templates/v1beta1"
+	constrainttemplatev1 "github.com/open-policy-agent/frameworks/constraint/pkg/apis/templates/v1"
+	regoschema "github.com/open-policy-agent/frameworks/constraint/pkg/client/drivers/rego/schema"
+	"github.com/open-policy-agent/frameworks/constraint/pkg/core/templates"
 
-	v1 "k8c.io/kubermatic/v2/pkg/api/v1"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	allowedregistrycontroller "k8c.io/kubermatic/v2/pkg/ee/allowed-registry-controller"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 const testNamespace = "kubermatic"
 
 func TestReconcile(t *testing.T) {
-
 	testCases := []struct {
 		name                  string
 		allowedRegistry       []*kubermaticv1.AllowedRegistry
@@ -66,10 +64,9 @@ func TestReconcile(t *testing.T) {
 			name:               "scenario 1: sync allowedlist to seed cluster",
 			allowedRegistry:    []*kubermaticv1.AllowedRegistry{genAllowedRegistry("quay", "quay.io", false)},
 			expectedCT:         genConstraintTemplate(),
-			expectedConstraint: genWRConstraint(sets.NewString("quay.io")),
-			masterClient: fakectrlruntimeclient.
+			expectedConstraint: genWRConstraint(sets.New("quay.io")),
+			masterClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				WithObjects(genAllowedRegistry("quay", "quay.io", false)).
 				Build(),
 		},
@@ -77,12 +74,11 @@ func TestReconcile(t *testing.T) {
 			name:               "scenario 2: cleanup allowedlist on seed cluster when master ct is being terminated",
 			allowedRegistry:    []*kubermaticv1.AllowedRegistry{genAllowedRegistry("quay", "quay.io", true)},
 			expectedCT:         genConstraintTemplate(),
-			expectedConstraint: genWRConstraint(sets.NewString()),
-			masterClient: fakectrlruntimeclient.
+			expectedConstraint: genWRConstraint(sets.New[string]()),
+			masterClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				WithObjects(genAllowedRegistry("quay", "quay.io", true),
-					genConstraintTemplate(), genWRConstraint(sets.NewString("quay.io"))).
+					genConstraintTemplate(), genWRConstraint(sets.New("quay.io"))).
 				Build(),
 		},
 		{
@@ -92,10 +88,9 @@ func TestReconcile(t *testing.T) {
 				genAllowedRegistry("myreg", "https://myregistry.com", false),
 			},
 			expectedCT:         genConstraintTemplate(),
-			expectedConstraint: genWRConstraint(sets.NewString("quay.io", "https://myregistry.com")),
-			masterClient: fakectrlruntimeclient.
+			expectedConstraint: genWRConstraint(sets.New("quay.io", "https://myregistry.com")),
+			masterClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				WithObjects(
 					genAllowedRegistry("quay", "quay.io", false),
 					genAllowedRegistry("myreg", "https://myregistry.com", false)).
@@ -109,10 +104,9 @@ func TestReconcile(t *testing.T) {
 			},
 			allowedRegistryUpdate: genAllowedRegistry("quay", "quay.io-edited", false),
 			expectedCT:            genConstraintTemplate(),
-			expectedConstraint:    genWRConstraint(sets.NewString("quay.io-edited", "https://myregistry.com")),
-			masterClient: fakectrlruntimeclient.
+			expectedConstraint:    genWRConstraint(sets.New("quay.io-edited", "https://myregistry.com")),
+			masterClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				WithObjects(
 					genAllowedRegistry("quay", "quay.io", false),
 					genAllowedRegistry("myreg", "https://myregistry.com", false)).
@@ -124,9 +118,9 @@ func TestReconcile(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 
-			r := allowedregistrycontroller.NewReconciler(
+			r := NewReconciler(
 				kubermaticlog.Logger,
-				&record.FakeRecorder{},
+				&events.FakeRecorder{},
 				tc.masterClient,
 				testNamespace,
 			)
@@ -163,12 +157,12 @@ func TestReconcile(t *testing.T) {
 				t.Fatalf("failed to get constraint template: %v", err)
 			}
 
-			if !reflect.DeepEqual(ct.Spec, tc.expectedCT.Spec) {
-				t.Fatalf(" diff: %s", diff.ObjectGoPrintSideBySide(ct, tc.expectedCT))
-			}
+			ct.ResourceVersion = ""
+			ct.APIVersion = ""
+			ct.Kind = ""
 
-			if !reflect.DeepEqual(ct.Name, tc.expectedCT.Name) {
-				t.Fatalf(" diff: %s", diff.ObjectGoPrintSideBySide(ct, tc.expectedCT))
+			if !diff.SemanticallyEqual(tc.expectedCT, ct) {
+				t.Fatalf("Objects differ:\n%v", diff.ObjectDiff(tc.expectedCT, ct))
 			}
 
 			// check Constraint
@@ -181,12 +175,12 @@ func TestReconcile(t *testing.T) {
 				t.Fatalf("failed to get constraint: %v", err)
 			}
 
-			if !equality.Semantic.DeepEqual(constraint.Spec, tc.expectedConstraint.Spec) {
-				t.Fatalf(" diff: %s", diff.ObjectGoPrintSideBySide(constraint.Spec, tc.expectedConstraint.Spec))
-			}
+			constraint.ResourceVersion = ""
+			constraint.APIVersion = ""
+			constraint.Kind = ""
 
-			if !reflect.DeepEqual(constraint.Name, tc.expectedConstraint.Name) {
-				t.Fatalf(" diff: %s", diff.ObjectGoPrintSideBySide(constraint.Name, tc.expectedConstraint.Name))
+			if !diff.SemanticallyEqual(tc.expectedConstraint, constraint) {
+				t.Fatalf("Objects differ:\n%v", diff.ObjectDiff(tc.expectedConstraint, constraint))
 			}
 		})
 	}
@@ -195,17 +189,19 @@ func TestReconcile(t *testing.T) {
 func genConstraintTemplate() *kubermaticv1.ConstraintTemplate {
 	ct := &kubermaticv1.ConstraintTemplate{}
 
-	ct.Name = allowedregistrycontroller.AllowedRegistryCTName
+	ct.Name = AllowedRegistryCTName
 	ct.Spec = kubermaticv1.ConstraintTemplateSpec{
-		CRD: constrainttemplatev1beta1.CRD{
-			Spec: constrainttemplatev1beta1.CRDSpec{
-				Names: constrainttemplatev1beta1.Names{
-					Kind: allowedregistrycontroller.AllowedRegistryCTName,
+		CRD: constrainttemplatev1.CRD{
+			Spec: constrainttemplatev1.CRDSpec{
+				Names: constrainttemplatev1.Names{
+					Kind: AllowedRegistryCTName,
 				},
-				Validation: &constrainttemplatev1beta1.Validation{
+				Validation: &constrainttemplatev1.Validation{
+					LegacySchema: ptr.To(false),
 					OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
+						Type: "object",
 						Properties: map[string]apiextensionsv1.JSONSchemaProps{
-							allowedregistrycontroller.AllowedRegistryField: {
+							AllowedRegistryField: {
 								Type: "array",
 								Items: &apiextensionsv1.JSONSchemaPropsOrArray{
 									Schema: &apiextensionsv1.JSONSchemaProps{
@@ -218,10 +214,19 @@ func genConstraintTemplate() *kubermaticv1.ConstraintTemplate {
 				},
 			},
 		},
-		Targets: []constrainttemplatev1beta1.Target{
+		Targets: []constrainttemplatev1.Target{
 			{
 				Target: "admission.k8s.gatekeeper.sh",
-				Rego:   "package allowedregistry\n\nviolation[{\"msg\": msg}] {\n  container := input.review.object.spec.containers[_]\n  satisfied := [good | repo = input.parameters.allowed_registry[_] ; good = startswith(container.image, repo)]\n  not any(satisfied)\n  msg := sprintf(\"container <%v> has an invalid image registry <%v>, allowed image registries are %v\", [container.name, container.image, input.parameters.allowed_registry])\n}\nviolation[{\"msg\": msg}] {\n  container := input.review.object.spec.initContainers[_]\n  satisfied := [good | repo = input.parameters.allowed_registry[_] ; good = startswith(container.image, repo)]\n  not any(satisfied)\n  msg := sprintf(\"container <%v> has an invalid image registry <%v>, allowed image registries are %v\", [container.name, container.image, input.parameters.allowed_registry])\n}",
+				Code: []constrainttemplatev1.Code{
+					{
+						Engine: regoschema.Name,
+						Source: &templates.Anything{
+							Value: (&regoschema.Source{
+								Rego: regoSource,
+							}).ToUnstructured(),
+						},
+					},
+				},
 			},
 		},
 	}
@@ -239,24 +244,21 @@ func genAllowedRegistry(name, registry string, deleted bool) *kubermaticv1.Allow
 	if deleted {
 		deleteTime := metav1.NewTime(time.Now())
 		wr.DeletionTimestamp = &deleteTime
-		wr.Finalizers = append(wr.Finalizers, v1.AllowedRegistryCleanupFinalizer)
+		wr.Finalizers = append(wr.Finalizers, cleanupFinalizer)
 	}
 
 	return wr
 }
 
-func genWRConstraint(registrySet sets.String) *kubermaticv1.Constraint {
+func genWRConstraint(registrySet sets.Set[string]) *kubermaticv1.Constraint {
 	ct := &kubermaticv1.Constraint{}
-	ct.Name = allowedregistrycontroller.AllowedRegistryCTName
+	ct.Name = AllowedRegistryCTName
 	ct.Namespace = testNamespace
 
-	interfaceList := []interface{}{}
-	for _, registry := range registrySet.List() {
-		interfaceList = append(interfaceList, registry)
-	}
+	jsonRegSet, _ := json.Marshal(sets.List(registrySet))
 
 	ct.Spec = kubermaticv1.ConstraintSpec{
-		ConstraintType: allowedregistrycontroller.AllowedRegistryCTName,
+		ConstraintType: AllowedRegistryCTName,
 		Match: kubermaticv1.Match{
 			Kinds: []kubermaticv1.Kind{
 				{
@@ -265,8 +267,8 @@ func genWRConstraint(registrySet sets.String) *kubermaticv1.Constraint {
 				},
 			},
 		},
-		Parameters: kubermaticv1.Parameters{
-			allowedregistrycontroller.AllowedRegistryField: interfaceList,
+		Parameters: map[string]json.RawMessage{
+			AllowedRegistryField: jsonRegSet,
 		},
 		Disabled: registrySet.Len() == 0,
 	}

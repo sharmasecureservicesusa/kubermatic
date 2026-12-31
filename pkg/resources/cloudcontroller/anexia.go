@@ -20,68 +20,60 @@ import (
 	"fmt"
 
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
-	"k8c.io/kubermatic/v2/pkg/resources/vpnsidecar"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 )
 
-const AnexiaCCMDeploymentName = "anx-cloud-controller-manager"
+// Anexia CCM is sourced from
+// https://github.com/anexia-it/k8s-anexia-ccm/releases
 
-func anexiaDeploymentCreator(data *resources.TemplateData) reconciling.NamedDeploymentCreatorGetter {
+const (
+	AnexiaCCMDeploymentName = "anx-cloud-controller-manager"
+	anexiaCCMVersion        = "1.5.9"
+)
 
-	return func() (name string, create reconciling.DeploymentCreator) {
+func anexiaDeploymentReconciler(data *resources.TemplateData) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (name string, create reconciling.DeploymentReconciler) {
 		return AnexiaCCMDeploymentName, func(deployment *appsv1.Deployment) (*appsv1.Deployment, error) {
-			deployment.Labels = resources.BaseAppLabels(AnexiaCCMDeploymentName, nil)
 			deployment.Spec.Replicas = resources.Int32(1)
 
-			deployment.Spec.Selector = &metav1.LabelSelector{
-				MatchLabels: resources.BaseAppLabels(AnexiaCCMDeploymentName, nil),
-			}
-
-			podLabels, err := data.GetPodTemplateLabels(AnexiaCCMDeploymentName, deployment.Spec.Template.Spec.Volumes, nil)
-			if err != nil {
-				return nil, fmt.Errorf("unable to get pod template labels: %w", err)
-			}
-
-			deployment.Spec.Template.ObjectMeta = metav1.ObjectMeta{
-				Labels: podLabels,
-			}
-
-			f := false
-			deployment.Spec.Template.Spec.AutomountServiceAccountToken = &f
-
-			openvpnSidecar, err := vpnsidecar.OpenVPNSidecarContainer(data, openvpnClientContainerName)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get openvpn sidecar: %v", err)
-			}
-
-			credentials, err := resources.GetCredentials(data)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get credentials: %v", err)
-			}
-
-			deployment.Spec.Template.Spec.Volumes = getVolumes()
-
+			deployment.Spec.Template.Spec.AutomountServiceAccountToken = ptr.To(false)
+			deployment.Spec.Template.Spec.Volumes = getVolumes(data.IsKonnectivityEnabled(), true)
 			deployment.Spec.Template.Spec.Containers = []corev1.Container{
-				*openvpnSidecar,
 				{
 					Name:  ccmContainerName,
-					Image: data.ImageRegistry(resources.RegistryAnexia) + "/anexia/anx-cloud-controller-manager:0.1.0",
+					Image: registry.Must(data.RewriteImage("anx-cr.io/anexia/anx-cloud-controller-manager:" + anexiaCCMVersion)),
 					Command: []string{
 						"/app/ccm",
 						"--cloud-provider=anexia",
+						"--cloud-config=/etc/kubernetes/cloud/config",
+						fmt.Sprintf("--cluster-name=%s", data.Cluster().Spec.HumanReadableName),
 						"--kubeconfig=/etc/kubernetes/kubeconfig/kubeconfig",
 					},
-					Env: []corev1.EnvVar{
-						{
-							Name:  "ANEXIA_TOKEN",
-							Value: credentials.Anexia.Token,
+					Env: append(
+						getEnvVars(),
+						corev1.EnvVar{
+							Name: "ANEXIA_TOKEN",
+							ValueFrom: &corev1.EnvVarSource{
+								SecretKeyRef: &corev1.SecretKeySelector{
+									LocalObjectReference: corev1.LocalObjectReference{
+										Name: resources.ClusterCloudCredentialsSecretName,
+									},
+									Key: resources.AnexiaToken,
+								},
+							},
 						},
-					},
+						corev1.EnvVar{
+							Name:  "ANEXIA_AUTO_DISCOVER_LOAD_BALANCER",
+							Value: "true",
+						},
+					),
+					VolumeMounts: getVolumeMounts(true),
 					Ports: []corev1.ContainerPort{
 						{
 							Name:          "http",
@@ -90,7 +82,7 @@ func anexiaDeploymentCreator(data *resources.TemplateData) reconciling.NamedDepl
 						},
 					},
 					LivenessProbe: &corev1.Probe{
-						Handler: corev1.Handler{
+						ProbeHandler: corev1.ProbeHandler{
 							HTTPGet: &corev1.HTTPGetAction{
 								Path:   "/healthz",
 								Port:   intstr.FromString("http"),
@@ -104,7 +96,7 @@ func anexiaDeploymentCreator(data *resources.TemplateData) reconciling.NamedDepl
 						FailureThreshold:    3,
 					},
 					ReadinessProbe: &corev1.Probe{
-						Handler: corev1.Handler{
+						ProbeHandler: corev1.ProbeHandler{
 							HTTPGet: &corev1.HTTPGetAction{
 								Path:   "/healthz",
 								Port:   intstr.FromString("http"),
@@ -117,13 +109,9 @@ func anexiaDeploymentCreator(data *resources.TemplateData) reconciling.NamedDepl
 						SuccessThreshold:    1,
 						FailureThreshold:    3,
 					},
-					VolumeMounts: getVolumeMounts(),
 				},
 			}
 
-			if err != nil {
-				return nil, err
-			}
 			return deployment, nil
 		}
 	}

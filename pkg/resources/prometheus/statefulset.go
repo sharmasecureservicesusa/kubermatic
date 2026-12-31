@@ -19,8 +19,10 @@ package prometheus
 import (
 	"fmt"
 
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -31,30 +33,28 @@ import (
 
 const (
 	name = "prometheus"
-	tag  = "v2.29.1"
+	tag  = "v2.51.1"
 
 	volumeConfigName = "config"
 	volumeDataName   = "data"
 )
 
-var (
-	defaultResourceRequirements = map[string]*corev1.ResourceRequirements{
-		name: {
-			Requests: corev1.ResourceList{
-				corev1.ResourceMemory: resource.MustParse("256Mi"),
-				corev1.ResourceCPU:    resource.MustParse("50m"),
-			},
-			Limits: corev1.ResourceList{
-				corev1.ResourceMemory: resource.MustParse("1Gi"),
-				corev1.ResourceCPU:    resource.MustParse("100m"),
-			},
+var defaultResourceRequirements = map[string]*corev1.ResourceRequirements{
+	name: {
+		Requests: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+			corev1.ResourceCPU:    resource.MustParse("100m"),
 		},
-	}
-)
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("1Gi"),
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+		},
+	},
+}
 
-// StatefulSetCreator returns the function to reconcile the Prometheus StatefulSet
-func StatefulSetCreator(data *resources.TemplateData) reconciling.NamedStatefulSetCreatorGetter {
-	return func() (string, reconciling.StatefulSetCreator) {
+// StatefulSetReconciler returns the function to reconcile the Prometheus StatefulSet.
+func StatefulSetReconciler(data *resources.TemplateData) reconciling.NamedStatefulSetReconcilerFactory {
+	return func() (string, reconciling.StatefulSetReconciler) {
 		return resources.PrometheusStatefulSetName, func(existing *appsv1.StatefulSet) (*appsv1.StatefulSet, error) {
 			var set *appsv1.StatefulSet
 			if existing != nil {
@@ -63,27 +63,29 @@ func StatefulSetCreator(data *resources.TemplateData) reconciling.NamedStatefulS
 				set = &appsv1.StatefulSet{}
 			}
 
-			set.Name = resources.PrometheusStatefulSetName
-			set.OwnerReferences = []metav1.OwnerReference{data.GetClusterRef()}
-
 			requiredBaseLabels := map[string]string{"cluster": data.Cluster().Name}
-			set.Labels = resources.BaseAppLabels(name, requiredBaseLabels)
+			baseLabels := resources.BaseAppLabels(name, requiredBaseLabels)
+
+			kubernetes.EnsureLabels(set, baseLabels)
 			set.Spec.Selector = &metav1.LabelSelector{
-				MatchLabels: resources.BaseAppLabels(name, requiredBaseLabels),
+				MatchLabels: baseLabels,
 			}
 
 			set.Spec.Replicas = resources.Int32(1)
+			override := data.Cluster().Spec.ComponentsOverride.Prometheus
+			if override.Replicas != nil {
+				set.Spec.Replicas = override.Replicas
+			}
+			set.Spec.Template.Spec.Tolerations = override.Tolerations
+
 			set.Spec.UpdateStrategy.Type = appsv1.RollingUpdateStatefulSetStrategyType
 
-			volumes := getVolumes()
-			podLabels, err := data.GetPodTemplateLabels(name, volumes, requiredBaseLabels)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create pod labels: %v", err)
-			}
+			kubernetes.EnsureAnnotations(&set.Spec.Template, map[string]string{
+				resources.ClusterLastRestartAnnotation: data.Cluster().Annotations[resources.ClusterLastRestartAnnotation],
+				// these volumes should not block the autoscaler from evicting the pod
+				resources.ClusterAutoscalerSafeToEvictVolumesAnnotation: volumeDataName,
+			})
 
-			set.Spec.Template.ObjectMeta = metav1.ObjectMeta{
-				Labels: podLabels,
-			}
 			set.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyAlways
 			set.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
 				FSGroup:      resources.Int64(2000),
@@ -99,7 +101,7 @@ func StatefulSetCreator(data *resources.TemplateData) reconciling.NamedStatefulS
 			set.Spec.Template.Spec.Containers = []corev1.Container{
 				{
 					Name:  resources.PrometheusStatefulSetName,
-					Image: data.ImageRegistry(resources.RegistryQuay) + "/prometheus/prometheus:" + tag,
+					Image: registry.Must(data.RewriteImage(resources.RegistryQuay + "/prometheus/prometheus:" + tag)),
 					Args: []string{
 						"--config.file=/etc/prometheus/config/prometheus.yaml",
 						"--storage.tsdb.path=/var/prometheus/data",
@@ -144,7 +146,7 @@ func StatefulSetCreator(data *resources.TemplateData) reconciling.NamedStatefulS
 						FailureThreshold:    10,
 						InitialDelaySeconds: 30,
 						SuccessThreshold:    1,
-						Handler: corev1.Handler{
+						ProbeHandler: corev1.ProbeHandler{
 							HTTPGet: &corev1.HTTPGetAction{
 								Path:   "/-/healthy",
 								Port:   intstr.FromString("web"),
@@ -158,7 +160,7 @@ func StatefulSetCreator(data *resources.TemplateData) reconciling.NamedStatefulS
 						FailureThreshold:    6,
 						InitialDelaySeconds: 5,
 						SuccessThreshold:    1,
-						Handler: corev1.Handler{
+						ProbeHandler: corev1.ProbeHandler{
 							HTTPGet: &corev1.HTTPGetAction{
 								Path:   "/-/ready",
 								Port:   intstr.FromString("web"),
@@ -168,11 +170,21 @@ func StatefulSetCreator(data *resources.TemplateData) reconciling.NamedStatefulS
 					},
 				},
 			}
-			err = resources.SetResourceRequirements(set.Spec.Template.Spec.Containers, defaultResourceRequirements, resources.GetOverrides(data.Cluster().Spec.ComponentsOverride), set.Annotations)
+
+			set.Spec.Template.Spec.Volumes = getVolumes()
+
+			err := resources.SetResourceRequirements(set.Spec.Template.Spec.Containers, defaultResourceRequirements, resources.GetOverrides(data.Cluster().Spec.ComponentsOverride), set.Annotations)
 			if err != nil {
-				return nil, fmt.Errorf("failed to set resource requirements: %v", err)
+				return nil, fmt.Errorf("failed to set resource requirements: %w", err)
 			}
-			set.Spec.Template.Spec.Volumes = volumes
+
+			if set.Spec.Replicas != nil && *set.Spec.Replicas > 1 {
+				set.Spec.Template.Spec.Affinity = resources.HostnameAntiAffinity(name, override.HostAntiAffinity)
+				if data.SupportsFailureDomainZoneAntiAffinity() {
+					failureDomainZoneAntiAffinity := resources.FailureDomainZoneAntiAffinity(name, override.ZoneAntiAffinity)
+					set.Spec.Template.Spec.Affinity = resources.MergeAffinities(set.Spec.Template.Spec.Affinity, failureDomainZoneAntiAffinity)
+				}
+			}
 
 			return set, nil
 		}

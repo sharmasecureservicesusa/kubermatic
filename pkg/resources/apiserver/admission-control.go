@@ -19,16 +19,18 @@ package apiserver
 import (
 	"fmt"
 
-	"gopkg.in/yaml.v2"
+	"gopkg.in/yaml.v3"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 const podNodeSelectorFileName = "podnodeselector.yaml"
+const eventRateLimitFileName = "eventconfig.yaml"
 
 // AdmissionConfiguration provides versioned configuration for admission controllers.
 type AdmissionConfiguration struct {
@@ -51,8 +53,21 @@ type AdmissionPluginConfiguration struct {
 	Path string `yaml:"path"`
 }
 
-func AdmissionControlCreator(data *resources.TemplateData) reconciling.NamedConfigMapCreatorGetter {
-	return func() (string, reconciling.ConfigMapCreator) {
+type EventConfiguration struct {
+	Kind       string       `yaml:"kind"`
+	APIVersion string       `yaml:"apiVersion"`
+	Limits     []EventLimit `yaml:"limits"`
+}
+
+type EventLimit struct {
+	Type      string `yaml:"type"`
+	QPS       int32  `yaml:"qps"`
+	Burst     int32  `yaml:"burst"`
+	CacheSize int32  `yaml:"cacheSize,omitempty"`
+}
+
+func AdmissionControlReconciler(data *resources.TemplateData) reconciling.NamedConfigMapReconcilerFactory {
+	return func() (string, reconciling.ConfigMapReconciler) {
 		return resources.AdmissionControlConfigMapName, func(cm *corev1.ConfigMap) (*corev1.ConfigMap, error) {
 			if cm.Data == nil {
 				cm.Data = map[string]string{}
@@ -78,6 +93,20 @@ func AdmissionControlCreator(data *resources.TemplateData) reconciling.NamedConf
 				cm.Data[podNodeSelectorFileName] = podNodeConfig
 			}
 
+			if useEventRateLimitAdmissionPlugin(data) {
+				eventRateLimit := AdmissionPluginConfiguration{
+					Name: resources.EventRateLimitAdmissionPlugin,
+					Path: fmt.Sprintf("/etc/kubernetes/adm-control/%s", eventRateLimitFileName),
+				}
+				admissionConfiguration.Plugins = append(admissionConfiguration.Plugins, eventRateLimit)
+
+				eventRateLimitConfig, err := getEventRateLimitConfiguration(data)
+				if err != nil {
+					return nil, err
+				}
+				cm.Data[eventRateLimitFileName] = eventRateLimitConfig
+			}
+
 			rawAdmissionConfiguration, err := yaml.Marshal(admissionConfiguration)
 			if err != nil {
 				return nil, err
@@ -91,8 +120,12 @@ func AdmissionControlCreator(data *resources.TemplateData) reconciling.NamedConf
 }
 
 func usePodNodeSelectorAdmissionPlugin(data *resources.TemplateData) bool {
-	admissionPlugins := sets.NewString(data.Cluster().Spec.AdmissionPlugins...)
+	admissionPlugins := sets.New(data.Cluster().Spec.AdmissionPlugins...)
 	return data.Cluster().Spec.UsePodNodeSelectorAdmissionPlugin || admissionPlugins.Has(resources.PodNodeSelectorAdmissionPlugin)
+}
+
+func useEventRateLimitAdmissionPlugin(data *resources.TemplateData) bool {
+	return data.Cluster().Spec.IsEventRateLimitAdmissionPluginEnabled()
 }
 
 func getPodNodeSelectorAdmissionPluginConfig(data *resources.TemplateData) (string, error) {
@@ -112,4 +145,37 @@ func getPodNodeSelectorAdmissionPluginConfig(data *resources.TemplateData) (stri
 	}
 
 	return string(rawPodNodeConfig), nil
+}
+
+func getEventRateLimitConfiguration(data *resources.TemplateData) (string, error) {
+	config := EventConfiguration{
+		Kind:       "Configuration",
+		APIVersion: "eventratelimit.admission.k8s.io/v1alpha1",
+	}
+
+	rateLimitConfig := data.Cluster().Spec.EventRateLimitConfig
+	if rateLimitConfig != nil {
+		addEventLimit := func(limitType kubermaticv1.EventRateLimitType, item *kubermaticv1.EventRateLimitConfigItem) {
+			if item != nil {
+				config.Limits = append(config.Limits, EventLimit{
+					Type:      string(limitType),
+					QPS:       item.QPS,
+					Burst:     item.Burst,
+					CacheSize: item.CacheSize,
+				})
+			}
+		}
+
+		addEventLimit(kubermaticv1.EventRateLimitTypeServer, rateLimitConfig.Server)
+		addEventLimit(kubermaticv1.EventRateLimitTypeNamespace, rateLimitConfig.Namespace)
+		addEventLimit(kubermaticv1.EventRateLimitTypeUser, rateLimitConfig.User)
+		addEventLimit(kubermaticv1.EventRateLimitTypeSourceAndObject, rateLimitConfig.SourceAndObject)
+	}
+
+	rawConfig, err := yaml.Marshal(config)
+	if err != nil {
+		return "", err
+	}
+
+	return string(rawConfig), nil
 }

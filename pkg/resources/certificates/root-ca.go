@@ -21,17 +21,18 @@ import (
 	"fmt"
 	"time"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates/triple"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	certutil "k8s.io/client-go/util/cert"
+	"k8s.io/client-go/util/keyutil"
 )
 
-// GetCACreator returns a function to create a secret containing a CA with the specified name
-func GetCACreator(commonName string) reconciling.SecretCreator {
+// GetCAReconciler returns a function to create a secret containing a CA with the specified name.
+func GetCAReconciler(commonName string, keyConfig triple.KeyConfig) reconciling.SecretReconciler {
 	return func(se *corev1.Secret) (*corev1.Secret, error) {
 		if se.Data == nil {
 			se.Data = map[string][]byte{}
@@ -41,7 +42,7 @@ func GetCACreator(commonName string) reconciling.SecretCreator {
 		if certPEM, exists := se.Data[resources.CACertSecretKey]; exists {
 			certs, err := certutil.ParseCertsPEM(certPEM)
 			if err != nil {
-				return se, fmt.Errorf("certificate is not valid PEM-encoded: %v", err)
+				return se, fmt.Errorf("certificate is not valid PEM-encoded: %w", err)
 			}
 
 			if time.Now().After(certs[0].NotAfter) {
@@ -51,32 +52,52 @@ func GetCACreator(commonName string) reconciling.SecretCreator {
 			return se, nil
 		}
 
-		caKp, err := triple.NewCA(commonName)
+		caKp, err := triple.NewCAWithConfig(commonName, keyConfig)
 		if err != nil {
-			return nil, fmt.Errorf("unable to create a new CA: %v", err)
+			return nil, fmt.Errorf("unable to create a new %s CA: %w", keyConfig, err)
 		}
 
-		se.Data[resources.CAKeySecretKey] = triple.EncodePrivateKeyPEM(caKp.Key)
+		keyPEM, err := keyutil.MarshalPrivateKeyToPEM(caKp.Key)
+		if err != nil {
+			return nil, fmt.Errorf("unable to encode the CA key: %w", err)
+		}
+
+		se.Data[resources.CAKeySecretKey] = keyPEM
 		se.Data[resources.CACertSecretKey] = triple.EncodeCertPEM(caKp.Cert)
 
 		return se, nil
 	}
 }
 
-type caCreatorData interface {
+type caReconcilerData interface {
 	Cluster() *kubermaticv1.Cluster
 }
 
-// RootCACreator returns a function to create a secret with the root ca
-func RootCACreator(data caCreatorData) reconciling.NamedSecretCreatorGetter {
-	return func() (string, reconciling.SecretCreator) {
-		return resources.CASecretName, GetCACreator(fmt.Sprintf("root-ca.%s", data.Cluster().Address.ExternalName))
+// RootCAReconciler returns a function to create a secret with the root ca.
+func RootCAReconciler(data caReconcilerData) reconciling.NamedSecretReconcilerFactory {
+	return func() (string, reconciling.SecretReconciler) {
+		return resources.CASecretName, clusterCAReconciler(data, fmt.Sprintf("root-ca.%s", data.Cluster().Status.Address.ExternalName))
 	}
 }
 
-// FrontProxyCACreator returns a function to create a secret with front proxy ca
-func FrontProxyCACreator() reconciling.NamedSecretCreatorGetter {
-	return func() (string, reconciling.SecretCreator) {
-		return resources.FrontProxyCASecretName, GetCACreator("front-proxy-ca")
+// FrontProxyCAReconciler returns a function to create a secret with front proxy ca.
+func FrontProxyCAReconciler(data caReconcilerData) reconciling.NamedSecretReconcilerFactory {
+	return func() (string, reconciling.SecretReconciler) {
+		return resources.FrontProxyCASecretName, clusterCAReconciler(data, "front-proxy-ca")
+	}
+}
+
+// clusterCAReconciler resolves the key configuration that was frozen into the
+// cluster when it was created. The lookup happens inside the reconciler so that
+// an unusable configuration surfaces as a reconcile error instead of a panic
+// while the reconciler list is being built.
+func clusterCAReconciler(data caReconcilerData, commonName string) reconciling.SecretReconciler {
+	return func(se *corev1.Secret) (*corev1.Secret, error) {
+		keyConfig, err := CertificateKeyConfig(data.Cluster())
+		if err != nil {
+			return nil, err
+		}
+
+		return GetCAReconciler(commonName, keyConfig)(se)
 	}
 }

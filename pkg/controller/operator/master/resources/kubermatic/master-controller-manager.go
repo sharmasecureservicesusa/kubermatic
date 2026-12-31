@@ -18,16 +18,18 @@ package kubermatic
 
 import (
 	"fmt"
+	"strings"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/controller/operator/common"
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
-	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/features"
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	policyv1beta1 "k8s.io/api/policy/v1beta1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
@@ -38,49 +40,37 @@ func masterControllerManagerPodLabels() map[string]string {
 	}
 }
 
-func MasterControllerManagerDeploymentCreator(cfg *operatorv1alpha1.KubermaticConfiguration, workerName string, versions kubermatic.Versions) reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
+func MasterControllerManagerDeploymentReconciler(cfg *kubermaticv1.KubermaticConfiguration, workerName string, versions kubermatic.Versions, httprouteWatchNamespaces []string) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (string, reconciling.DeploymentReconciler) {
 		return common.MasterControllerManagerDeploymentName, func(d *appsv1.Deployment) (*appsv1.Deployment, error) {
+			labels := masterControllerManagerPodLabels()
+
 			d.Spec.Replicas = cfg.Spec.MasterController.Replicas
 			d.Spec.Selector = &metav1.LabelSelector{
-				MatchLabels: masterControllerManagerPodLabels(),
+				MatchLabels: labels,
 			}
 
-			d.Spec.Template.Labels = d.Spec.Selector.MatchLabels
-			d.Spec.Template.Annotations = map[string]string{
+			kubernetes.EnsureLabels(&d.Spec.Template, labels)
+			kubernetes.EnsureAnnotations(&d.Spec.Template, map[string]string{
 				"prometheus.io/scrape": "true",
 				"prometheus.io/port":   "8085",
 				"fluentbit.io/parser":  "json_iso",
-			}
+			})
 
 			d.Spec.Template.Spec.ServiceAccountName = serviceAccountName
-
-			d.Spec.Template.Spec.Volumes = []corev1.Volume{
-				{
-					Name: "webhook-serving-cert",
-					VolumeSource: corev1.VolumeSource{
-						Secret: &corev1.SecretVolumeSource{
-							SecretName: common.WebhookServingCertSecretName,
-						},
-					},
-				},
-			}
 
 			args := []string{
 				"-logtostderr",
 				"-internal-address=0.0.0.0:8085",
 				"-worker-count=20",
-				"-admissionwebhook-cert-dir=/opt/webhook-serving-cert/",
 				fmt.Sprintf("-namespace=%s", cfg.Namespace),
 				fmt.Sprintf("-pprof-listen-address=%s", *cfg.Spec.MasterController.PProfEndpoint),
-				fmt.Sprintf("-admissionwebhook-cert-name=%s", resources.ServingCertSecretKey),
-				fmt.Sprintf("-admissionwebhook-key-name=%s", resources.ServingCertKeySecretKey),
 				fmt.Sprintf("-feature-gates=%s", common.StringifyFeatureGates(cfg)),
+				fmt.Sprintf("-overwrite-registry=%s", cfg.Spec.UserCluster.OverwriteRegistry),
 			}
 
-			// Only EE does support dynamic-datacenters
-			if versions.KubermaticEdition.IsEE() {
-				args = append(args, "-dynamic-datacenters=true")
+			if cfg.Spec.FeatureGates[features.HTTPRouteGatewaySync] && len(httprouteWatchNamespaces) > 0 {
+				args = append(args, fmt.Sprintf("-httproute-watch-namespaces=%s", strings.Join(httprouteWatchNamespaces, ",")))
 			}
 
 			if cfg.Spec.MasterController.DebugLog {
@@ -93,13 +83,14 @@ func MasterControllerManagerDeploymentCreator(cfg *operatorv1alpha1.KubermaticCo
 				args = append(args, fmt.Sprintf("-worker-name=%s", workerName))
 			}
 
+			d.Spec.Template.Spec.SecurityContext = &common.PodSecurityContext
 			d.Spec.Template.Spec.Containers = []corev1.Container{
 				{
 					Name:    "controller-manager",
-					Image:   cfg.Spec.MasterController.DockerRepository + ":" + versions.Kubermatic,
+					Image:   cfg.Spec.MasterController.DockerRepository + ":" + versions.KubermaticContainerTag,
 					Command: []string{"master-controller-manager"},
 					Args:    args,
-					Env:     common.ProxyEnvironmentVars(cfg),
+					Env:     common.KubermaticProxyEnvironmentVars(&cfg.Spec.Proxy),
 					Ports: []corev1.ContainerPort{
 						{
 							Name:          "metrics",
@@ -107,30 +98,32 @@ func MasterControllerManagerDeploymentCreator(cfg *operatorv1alpha1.KubermaticCo
 							Protocol:      corev1.ProtocolTCP,
 						},
 					},
-					VolumeMounts: []corev1.VolumeMount{
-						{
-							Name:      "webhook-serving-cert",
-							MountPath: "/opt/webhook-serving-cert/",
-							ReadOnly:  true,
-						},
-					},
-					Resources: cfg.Spec.MasterController.Resources,
+					Resources:       cfg.Spec.MasterController.Resources,
+					SecurityContext: &common.ContainerSecurityContext,
 				},
 			}
+
+			common.ApplyPodScheduling(&d.Spec.Template.Spec, cfg.Spec.MasterController.PodSchedulingConfigurations)
 
 			return d, nil
 		}
 	}
 }
 
-func MasterControllerManagerPDBCreator(cfg *operatorv1alpha1.KubermaticConfiguration) reconciling.NamedPodDisruptionBudgetCreatorGetter {
+func MasterControllerManagerPDBReconciler(cfg *kubermaticv1.KubermaticConfiguration) reconciling.NamedPodDisruptionBudgetReconcilerFactory {
 	name := "kubermatic-master-controller-manager"
 
-	return func() (string, reconciling.PodDisruptionBudgetCreator) {
-		return name, func(pdb *policyv1beta1.PodDisruptionBudget) (*policyv1beta1.PodDisruptionBudget, error) {
-			min := intstr.FromInt(1)
+	return func() (string, reconciling.PodDisruptionBudgetReconciler) {
+		return name, func(pdb *policyv1.PodDisruptionBudget) (*policyv1.PodDisruptionBudget, error) {
+			// To prevent the PDB from blocking node rotations, we accept
+			// 0 minAvailable if the replica count is only 1.
+			// NB: The cfg is defaulted, so Replicas==nil cannot happen.
+			minReplicas := intstr.FromInt(1)
+			if cfg.Spec.MasterController.Replicas != nil && *cfg.Spec.MasterController.Replicas < 2 {
+				minReplicas = intstr.FromInt(0)
+			}
 
-			pdb.Spec.MinAvailable = &min
+			pdb.Spec.MinAvailable = &minReplicas
 			pdb.Spec.Selector = &metav1.LabelSelector{
 				MatchLabels: masterControllerManagerPodLabels(),
 			}

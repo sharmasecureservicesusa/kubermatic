@@ -27,39 +27,64 @@ import (
 // on CREATE, UPDATE and DELETE events. For UPDATE events, the filter is applied
 // to both the old and new object and OR's the result.
 func Factory(filter func(o ctrlruntimeclient.Object) bool) predicate.Funcs {
+	return TypedFactory(filter)
+}
+
+func TypedFactory[T ctrlruntimeclient.Object](filter func(o T) bool) predicate.TypedFuncs[T] {
 	if filter == nil {
-		return predicate.Funcs{}
+		return predicate.TypedFuncs[T]{}
 	}
 
-	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool {
+	return predicate.TypedFuncs[T]{
+		CreateFunc: func(e event.TypedCreateEvent[T]) bool {
 			return filter(e.Object)
 		},
-		UpdateFunc: func(e event.UpdateEvent) bool {
+		UpdateFunc: func(e event.TypedUpdateEvent[T]) bool {
 			return filter(e.ObjectOld) || filter(e.ObjectNew)
 		},
-		DeleteFunc: func(e event.DeleteEvent) bool {
+		DeleteFunc: func(e event.TypedDeleteEvent[T]) bool {
 			return filter(e.Object)
 		},
 	}
 }
 
-// ByNamespace returns a predicate func that only includes objects in the given namespace
+// MultiFactory returns a predicate func that applies the given filter functions
+// to the respective events for CREATE, UPDATE and DELETE. For UPDATE events, the
+// filter is applied to both the old and new object and OR's the result.
+func MultiFactory(createFilter func(o ctrlruntimeclient.Object) bool, updateFilter func(o ctrlruntimeclient.Object) bool, deleteFilter func(o ctrlruntimeclient.Object) bool) predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return createFilter(e.Object)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return updateFilter(e.ObjectOld) || updateFilter(e.ObjectNew)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return deleteFilter(e.Object)
+		},
+	}
+}
+
+// ByNamespace returns a predicate func that only includes objects in the given namespace.
 func ByNamespace(namespace string) predicate.Funcs {
 	return Factory(func(o ctrlruntimeclient.Object) bool {
 		return o.GetNamespace() == namespace
 	})
 }
 
-// ByName returns a predicate func that only includes objects in the given names
+// ByName returns a predicate func that only includes objects in the given names.
 func ByName(names ...string) predicate.Funcs {
-	namesSet := sets.NewString(names...)
-	return Factory(func(o ctrlruntimeclient.Object) bool {
+	return TypedByName[ctrlruntimeclient.Object](names...)
+}
+
+func TypedByName[T ctrlruntimeclient.Object](names ...string) predicate.TypedFuncs[T] {
+	namesSet := sets.New(names...)
+	return TypedFactory(func(o T) bool {
 		return namesSet.Has(o.GetName())
 	})
 }
 
-// ByLabel returns a predicate func that only includes objects with the given label
+// ByLabel returns a predicate func that only includes objects with the given label.
 func ByLabel(key, value string) predicate.Funcs {
 	return Factory(func(o ctrlruntimeclient.Object) bool {
 		labels := o.GetLabels()
@@ -72,4 +97,53 @@ func ByLabel(key, value string) predicate.Funcs {
 		}
 		return false
 	})
+}
+
+// ByLabel returns a predicate func that only includes objects that have a specific label key (value is ignored).
+func ByLabelExists(key string) predicate.Funcs {
+	return Factory(func(o ctrlruntimeclient.Object) bool {
+		labels := o.GetLabels()
+		if labels != nil {
+			if _, ok := labels[key]; ok {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// ByAnnotation returns a predicate func that only includes objects with the given annotation.
+func ByAnnotation(key, value string, checkValue bool) predicate.Funcs {
+	return Factory(func(o ctrlruntimeclient.Object) bool {
+		annotations := o.GetAnnotations()
+		if annotations != nil {
+			if existingValue, ok := annotations[key]; ok {
+				if !checkValue {
+					return true
+				}
+				if existingValue == value {
+					return true
+				}
+			}
+		}
+		return false
+	})
+}
+
+// SkipCreateEvents returns a predicate that filters out Create events.
+// This is useful for secondary watches where the initial informer cache fill
+// generates synthetic Create events for all existing objects. With thousands
+// of objects, the expensive mapper calls during cache fill can exceed the
+// controller-runtime CacheSyncTimeout (2 minutes).
+func SkipCreateEvents() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return false
+		},
+	}
+}
+
+// TrueFilter is a helper filter implementation that always returns true, e.g. for use with MultiFactory.
+func TrueFilter(_ ctrlruntimeclient.Object) bool {
+	return true
 }

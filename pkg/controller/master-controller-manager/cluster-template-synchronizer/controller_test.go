@@ -18,30 +18,26 @@ package clustertemplatesynchronizer
 
 import (
 	"context"
-	"reflect"
 	"testing"
 	"time"
 
-	v1 "k8c.io/kubermatic/v2/pkg/api/v1"
-	"k8c.io/kubermatic/v2/pkg/crd/client/clientset/versioned/scheme"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	"k8c.io/kubermatic/v2/pkg/handler/test"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
+	"k8c.io/kubermatic/v2/pkg/test/generator"
 
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/diff"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 const clusterTemplateName = "cluster-template-test"
 
 func TestReconcile(t *testing.T) {
-
 	testCases := []struct {
 		name                    string
 		requestName             string
@@ -53,29 +49,25 @@ func TestReconcile(t *testing.T) {
 			name:                    "scenario 1: sync cluster template from master cluster to seed cluster",
 			requestName:             clusterTemplateName,
 			expectedClusterTemplate: generateClusterTemplate(clusterTemplateName, false),
-			masterClient: fakectrlruntimeclient.
+			masterClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
-				WithObjects(generateClusterTemplate(clusterTemplateName, false), test.GenTestSeed()).
+				WithObjects(generateClusterTemplate(clusterTemplateName, false), generator.GenTestSeed()).
 				Build(),
-			seedClient: fakectrlruntimeclient.
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				Build(),
 		},
 		{
 			name:                    "scenario 2: cleanup cluster template on the seed cluster when master cluster template is being terminated",
 			requestName:             clusterTemplateName,
 			expectedClusterTemplate: nil,
-			masterClient: fakectrlruntimeclient.
+			masterClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
-				WithObjects(generateClusterTemplate(clusterTemplateName, true), test.GenTestSeed()).
+				WithObjects(generateClusterTemplate(clusterTemplateName, true), generator.GenTestSeed()).
 				Build(),
-			seedClient: fakectrlruntimeclient.
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
-				WithObjects(generateClusterTemplate(clusterTemplateName, false), test.GenTestSeed()).
+				WithObjects(generateClusterTemplate(clusterTemplateName, false), generator.GenTestSeed()).
 				Build(),
 		},
 	}
@@ -85,7 +77,7 @@ func TestReconcile(t *testing.T) {
 			ctx := context.Background()
 			r := &reconciler{
 				log:          kubermaticlog.Logger,
-				recorder:     &record.FakeRecorder{},
+				recorder:     &events.FakeRecorder{},
 				masterClient: tc.masterClient,
 				seedClients:  map[string]ctrlruntimeclient.Client{"first": tc.seedClient},
 			}
@@ -100,18 +92,20 @@ func TestReconcile(t *testing.T) {
 			if tc.expectedClusterTemplate == nil {
 				if err == nil {
 					t.Fatal("failed clean up template on the seed cluster")
-				} else if !errors.IsNotFound(err) {
+				} else if !apierrors.IsNotFound(err) {
 					t.Fatalf("failed to get template: %v", err)
 				}
 			} else {
 				if err != nil {
 					t.Fatalf("failed to get template: %v", err)
 				}
-				if !reflect.DeepEqual(seedClusterTemplate.Spec, tc.expectedClusterTemplate.Spec) {
-					t.Fatalf("diff: %s", diff.ObjectGoPrintSideBySide(seedClusterTemplate, tc.expectedClusterTemplate))
-				}
-				if !reflect.DeepEqual(seedClusterTemplate.Name, tc.expectedClusterTemplate.Name) {
-					t.Fatalf("diff: %s", diff.ObjectGoPrintSideBySide(seedClusterTemplate, tc.expectedClusterTemplate))
+
+				seedClusterTemplate.ResourceVersion = ""
+				seedClusterTemplate.APIVersion = ""
+				seedClusterTemplate.Kind = ""
+
+				if !diff.SemanticallyEqual(tc.expectedClusterTemplate, seedClusterTemplate) {
+					t.Fatalf("Objects differ:\n%v", diff.ObjectDiff(tc.expectedClusterTemplate, seedClusterTemplate))
 				}
 			}
 		})
@@ -124,13 +118,13 @@ func generateClusterTemplate(name string, deleted bool) *kubermaticv1.ClusterTem
 			Name: name,
 		},
 		Spec: kubermaticv1.ClusterSpec{
-			Cloud: test.GenDefaultCluster().Spec.Cloud,
+			Cloud: generator.GenDefaultCluster().Spec.Cloud,
 		},
 	}
 	if deleted {
 		deleteTime := metav1.NewTime(time.Now())
 		ct.DeletionTimestamp = &deleteTime
-		ct.Finalizers = append(ct.Finalizers, v1.ClusterTemplateSeedCleanupFinalizer)
+		ct.Finalizers = append(ct.Finalizers, cleanupFinalizer)
 	}
 	return ct
 }

@@ -19,7 +19,7 @@ package testing
 import (
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"reflect"
 	"sync"
@@ -31,6 +31,7 @@ import (
 	"github.com/gophercloud/gophercloud/openstack/networking/v2/extensions/layer3/routers"
 	"github.com/gophercloud/gophercloud/openstack/networking/v2/extensions/security/groups"
 	"github.com/gophercloud/gophercloud/openstack/networking/v2/extensions/security/rules"
+	"github.com/gophercloud/gophercloud/openstack/networking/v2/extensions/subnetpools"
 	"github.com/gophercloud/gophercloud/openstack/networking/v2/networks"
 	"github.com/gophercloud/gophercloud/openstack/networking/v2/ports"
 	"github.com/gophercloud/gophercloud/openstack/networking/v2/subnets"
@@ -198,7 +199,9 @@ func (s *SecGroupRule) SubResources() []ResourceBuilder {
 	return nil
 }
 
-type Subnet subnets.Subnet
+type Subnet struct {
+	subnets.Subnet
+}
 
 func (s Subnet) GetID() string {
 	return s.ID
@@ -249,6 +252,51 @@ func (s *Subnet) CreateResponse() ([]byte, error) {
 }
 
 func (s *Subnet) SubResources() []ResourceBuilder {
+	return nil
+}
+
+type SubnetPool subnetpools.SubnetPool
+
+func (s SubnetPool) GetID() string {
+	return s.ID
+}
+
+func (s SubnetPool) GetName() string {
+	return s.Name
+}
+
+func (s SubnetPool) GetType() string {
+	return "subnetpools"
+}
+
+func (s SubnetPool) GetPath() string {
+	return "/subnetpools"
+}
+
+func (s *SubnetPool) FromCreateRequest(c []byte) (Resource, error) {
+	createOpts := struct {
+		subnetpools.CreateOpts `json:"subnetPool"`
+	}{}
+	err := json.Unmarshal(c, &createOpts)
+	if err != nil {
+		return nil, err
+	}
+	s.ID = SubnetPoolID
+	s.Description = createOpts.Description
+	s.ProjectID = createOpts.ProjectID
+	return s, nil
+}
+
+func (s *SubnetPool) CreateResponse() ([]byte, error) {
+	res := struct {
+		SubnetPool *SubnetPool `json:"subnetPool"`
+	}{
+		SubnetPool: s,
+	}
+	return json.Marshal(res)
+}
+
+func (s *SubnetPool) SubResources() []ResourceBuilder {
 	return nil
 }
 
@@ -356,8 +404,39 @@ func (r *Router) SubResources() []ResourceBuilder {
 		func() Resource {
 			return &InterfaceInfo{routerID: r.ID}
 		},
+		func() Resource { return &ResourceTags{resourceID: r.ID, resourceType: "routers"} },
 	}
 }
+
+type ResourceTags struct {
+	resourceID   string
+	resourceType string
+	Tags         []string `json:"tags"`
+}
+
+func (t ResourceTags) GetType() string { return "tags" }
+func (t ResourceTags) GetID() string   { return t.resourceID }
+func (t ResourceTags) GetName() string { return t.resourceID }
+
+func (t ResourceTags) GetPath() string {
+	return fmt.Sprintf("/%s/%s/tags", t.resourceType, t.resourceID)
+}
+func (t *ResourceTags) FromCreateRequest(c []byte) (Resource, error) {
+	// expect {"tags": ["foo","bar",...]}
+	var body struct {
+		Tags []string `json:"tags"`
+	}
+	if err := json.Unmarshal(c, &body); err != nil {
+		return nil, err
+	}
+	t.Tags = body.Tags
+	return t, nil
+}
+
+func (t *ResourceTags) CreateResponse() ([]byte, error) {
+	return json.Marshal(struct{ Tags []string }{t.Tags})
+}
+func (t *ResourceTags) SubResources() []ResourceBuilder { return nil }
 
 type InterfaceInfo struct {
 	routers.InterfaceInfo
@@ -426,6 +505,7 @@ func NewSimulator(t *testing.T) *Simulator {
 	}).
 		Register(func() Resource { return &Network{} }).
 		Register(func() Resource { return &Subnet{} }).
+		Register(func() Resource { return &SubnetPool{} }).
 		Register(func() Resource { return &SecGroup{} }).
 		Register(func() Resource { return &SecGroupRule{} }).
 		Register(func() Resource { return &Router{} }).
@@ -504,7 +584,7 @@ func (s *Simulator) Handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintln(w, string(out))
 	case http.MethodPost:
-		reqBody, err := ioutil.ReadAll(r.Body)
+		reqBody, err := io.ReadAll(r.Body)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprintln(w, err.Error())
@@ -529,7 +609,7 @@ func (s *Simulator) Handle(w http.ResponseWriter, r *http.Request) {
 		s.resources[r.URL.Path] = append(s.resources[r.URL.Path], newRes)
 		s.Unlock()
 	case http.MethodPut:
-		reqBody, err := ioutil.ReadAll(r.Body)
+		reqBody, err := io.ReadAll(r.Body)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprintln(w, err.Error())

@@ -1,4 +1,4 @@
-// +build !ee
+//go:build !ee
 
 /*
 Copyright 2020 The Kubermatic Kubernetes Platform contributors.
@@ -19,24 +19,41 @@ limitations under the License.
 package main
 
 import (
-	"github.com/sirupsen/logrus"
-	"github.com/urfave/cli"
+	"context"
 
-	kubermaticversion "k8c.io/kubermatic/v2/pkg/version/kubermatic"
+	"github.com/sirupsen/logrus"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+
+	kubermaticmaster "k8c.io/kubermatic/v2/pkg/install/stack/kubermatic-master"
+	"k8c.io/kubermatic/v2/pkg/provider"
+	"k8c.io/kubermatic/v2/pkg/provider/kubernetes"
+	kubermatic "k8c.io/kubermatic/v2/pkg/version/kubermatic"
+
+	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func commands(logger *logrus.Logger, versions kubermaticversion.Versions) []cli.Command {
-	return []cli.Command{
-		VersionCommand(logger, versions),
+func addCommands(cmd *cobra.Command, logger *logrus.Logger, versions kubermatic.Versions) {
+	cmd.AddCommand(
+		ConvertKubeconfigCommand(logger),
 		DeployCommand(logger, versions),
 		PrintCommand(),
-		ConvertKubeconfigCommand(logger),
-	}
+		VersionCommand(logger, versions),
+		MirrorImagesCommand(logger, versions),
+		ListImagesCommand(logger, versions),
+		MirrorBinariesCommand(logger, versions),
+		LocalCommand(logger),
+	)
 }
 
-func flags() []cli.Flag {
-	return []cli.Flag{
-		verboseFlag,
-		chartsDirectoryFlag,
-	}
+func seedsGetterFactory(ctx context.Context, client ctrlruntimeclient.Client) (provider.SeedsGetter, error) {
+	return kubernetes.SeedsGetterFactory(ctx, client, kubermaticmaster.KubermaticOperatorNamespace)
+}
+
+func seedKubeconfigGetterFactory(ctx context.Context, client ctrlruntimeclient.Client) (provider.SeedKubeconfigGetter, error) {
+	return kubernetes.SeedKubeconfigGetterFactory(ctx, client)
+}
+
+// flags to be only used in CE edition.
+func wrapDeployFlags(flagset *pflag.FlagSet, opt *DeployOptions) {
 }

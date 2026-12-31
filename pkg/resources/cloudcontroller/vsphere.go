@@ -17,23 +17,21 @@ limitations under the License.
 package cloudcontroller
 
 import (
-	"fmt"
-
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/sdk/v2/semver"
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
-	"k8c.io/kubermatic/v2/pkg/resources/vpnsidecar"
-	"k8c.io/kubermatic/v2/pkg/semver"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 const (
-	vsphereCCMDeploymentName = "vsphere-cloud-controller-manager"
+	VSphereCCMDeploymentName = "vsphere-cloud-controller-manager"
 )
 
 var (
@@ -49,83 +47,64 @@ var (
 	}
 )
 
-func vsphereDeploymentCreator(data *resources.TemplateData) reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
-		return vsphereCCMDeploymentName, func(dep *appsv1.Deployment) (*appsv1.Deployment, error) {
-			dep.Name = vsphereCCMDeploymentName
-			dep.Labels = resources.BaseAppLabels(vsphereCCMDeploymentName, nil)
-
-			dep.Spec.Selector = &metav1.LabelSelector{
-				MatchLabels: resources.BaseAppLabels(vsphereCCMDeploymentName, nil),
-			}
-
-			podLabels, err := data.GetPodTemplateLabels(vsphereCCMDeploymentName, dep.Spec.Template.Spec.Volumes, map[string]string{
+func vsphereDeploymentReconciler(data *resources.TemplateData) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (string, reconciling.DeploymentReconciler) {
+		return VSphereCCMDeploymentName, func(dep *appsv1.Deployment) (*appsv1.Deployment, error) {
+			kubernetes.EnsureLabels(&dep.Spec.Template, map[string]string{
 				"component": "cloud-controller-manager",
 				"tier":      "control-plane",
 			})
-			if err != nil {
-				return nil, err
-			}
-			dep.Spec.Template.ObjectMeta = metav1.ObjectMeta{
-				Labels: podLabels,
-			}
 
+			var err error
 			dep.Spec.Template.Spec.DNSPolicy, dep.Spec.Template.Spec.DNSConfig, err =
 				resources.UserClusterDNSPolicyAndConfig(data)
 			if err != nil {
 				return nil, err
 			}
-			dep.Spec.Template.Spec.AutomountServiceAccountToken = pointer.BoolPtr(false)
 
-			version, err := getVsphereCPIVersion(data.Cluster().Spec.Version)
-			if err != nil {
-				return nil, err
-			}
-			openvpnSidecar, err := vpnsidecar.OpenVPNSidecarContainer(data, openvpnClientContainerName)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get openvpn sidecar: %v", err)
-			}
-			container := getCPIContainer(version, data)
+			container := getVSphereCCMContainer(data)
+
+			dep.Spec.Template.Spec.AutomountServiceAccountToken = ptr.To(false)
+			dep.Spec.Template.Spec.Volumes = getVolumes(data.IsKonnectivityEnabled(), true)
 			dep.Spec.Template.Spec.Containers = []corev1.Container{
 				container,
-				*openvpnSidecar,
 			}
-
-			dep.Spec.Template.Spec.Volumes = append(getVolumes(), corev1.Volume{
-				Name: resources.CloudConfigConfigMapName,
-				VolumeSource: corev1.VolumeSource{
-					ConfigMap: &corev1.ConfigMapVolumeSource{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: resources.CloudConfigConfigMapName,
-						},
-					},
-				},
-			})
 
 			return dep, nil
 		}
 	}
 }
 
-func getCPIContainer(version string, data *resources.TemplateData) corev1.Container {
-	controllerManagerImage := fmt.Sprintf("%s/cloud-provider-vsphere/cpi/release/manager:v%s", data.ImageRegistry(resources.RegistryGCR), version)
+func getVSphereCCMContainer(data *resources.TemplateData) corev1.Container {
+	clusterVersion := data.Cluster().Status.Versions.ControlPlane
+	version := VSphereCCMVersion(clusterVersion)
+	repository := ccmRepository(clusterVersion)
+
+	controllerManagerImage := registry.Must(data.RewriteImage(repository + ":v" + version))
 	c := corev1.Container{
 		Name:  ccmContainerName,
 		Image: controllerManagerImage,
+		SecurityContext: &corev1.SecurityContext{
+			RunAsUser: ptr.To[int64](1001),
+		},
 		Command: []string{
 			"/bin/vsphere-cloud-controller-manager",
 		},
 		Args: []string{
 			"--v=2",
 			"--cloud-provider=vsphere",
-			"--cloud-config=/etc/cloud/config",
+			"--cloud-config=/etc/kubernetes/cloud/config",
 			"--kubeconfig=/etc/kubernetes/kubeconfig/kubeconfig",
 		},
-		VolumeMounts: append(getVolumeMounts(), corev1.VolumeMount{
-			MountPath: "/etc/cloud",
-			Name:      resources.CloudConfigConfigMapName,
-		}),
-		Resources: vsphereCPIResourceRequirements,
+		Env:          getEnvVars(),
+		VolumeMounts: getVolumeMounts(true),
+		Resources:    vsphereCPIResourceRequirements,
+	}
+	if data.Cluster().IsDualStack() {
+		c.Env = append(c.Env, corev1.EnvVar{
+			Name:  "ENABLE_ALPHA_DUAL_STACK",
+			Value: "true",
+		})
 	}
 	if data.Cluster().Spec.Features[kubermaticv1.ClusterFeatureCCMClusterName] {
 		c.Args = append(c.Args, "--cluster-name", data.Cluster().Name)
@@ -134,19 +113,33 @@ func getCPIContainer(version string, data *resources.TemplateData) corev1.Contai
 	return c
 }
 
-const latestVsphereCPIVersion = "1.21.0"
+var registryCutoff = semver.NewSemverOrDie("1.28.0")
 
-func getVsphereCPIVersion(version semver.Semver) (string, error) {
-	switch version.Minor() {
-	case 19:
-		return "1.19.1", nil
-	case 20:
-		return "1.20.0", nil
-	case 21:
-		fallthrough
-	case 22:
-		fallthrough
+func ccmRepository(version semver.Semver) string {
+	// See https://github.com/kubermatic/kubermatic/issues/13719 for why we have mirrored pre-1.28 images.
+	if version.LessThan(registryCutoff) {
+		return resources.RegistryQuay + "/kubermatic/mirror/cloud-provider-vsphere/ccm"
+	}
+
+	return resources.RegistryK8S + "/cloud-pv-vsphere/cloud-provider-vsphere"
+}
+
+func VSphereCCMVersion(version semver.Semver) string {
+	// https://github.com/kubernetes/cloud-provider-vsphere/releases
+	// gcrane ls --json registry.k8s.io/cloud-pv-vsphere/cloud-provider-vsphere | jq -r '.tags[]'
+
+	switch version.MajorMinor() {
+	case v133:
+		return "1.33.1"
+	case v134:
+		return "1.34.0"
+	case v135:
+		return "1.35.1"
+	case v136:
+		return "1.36.0"
+	case v137:
+		return "1.37.0"
 	default:
-		return latestVsphereCPIVersion, nil
+		return "1.36.0"
 	}
 }

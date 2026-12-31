@@ -1,4 +1,4 @@
-// +build integration
+//go:build integration
 
 /*
 Copyright 2020 The Kubermatic Kubernetes Platform contributors.
@@ -19,45 +19,46 @@ limitations under the License.
 package vsphere
 
 import (
+	"context"
+	"strings"
 	"testing"
 
-	"github.com/go-test/deep"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 )
 
 func TestGetPossibleVMNetworks(t *testing.T) {
-	tests := []struct {
-		name                 string
-		expectedNetworkInfos []NetworkInfo
-	}{
-		{
-			name: "get all networks",
-			expectedNetworkInfos: []NetworkInfo{
-				{
-					AbsolutePath: "/kubermatic-e2e/network/e2e-networks/subfolder/e2e-distributed-port-group",
-					RelativePath: "e2e-networks/subfolder/e2e-distributed-port-group",
-					Type:         "DistributedVirtualPortgroup",
-					Name:         "e2e-distributed-port-group",
-				},
-				{
-					AbsolutePath: "/kubermatic-e2e/network/e2e-networks/subfolder/e2e-distributed-switch-uplinks",
-					RelativePath: "e2e-networks/subfolder/e2e-distributed-switch-uplinks",
-					Type:         "DistributedVirtualPortgroup",
-					Name:         "e2e-distributed-switch-uplinks",
-				},
-			},
-		},
+	sim := vSphereSimulator{t: t}
+	sim.setUp()
+	defer sim.tearDown()
+
+	dc := &kubermaticv1.DatacenterSpecVSphere{}
+	sim.fillClientInfo(dc)
+
+	networks, err := GetNetworks(context.Background(), dc, sim.username(), sim.password(), nil)
+	if err != nil {
+		t.Fatalf("GetNetworks failed: %v", err)
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			networkInfos, err := GetNetworks(getTestDC(), vSphereUsername, vSpherePassword, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+	if len(networks) == 0 {
+		t.Fatal("expected at least one network, got none")
+	}
 
-			if diff := deep.Equal(test.expectedNetworkInfos, networkInfos); diff != nil {
-				t.Errorf("Got network infos differ from expected ones. Diff: %v", diff)
-			}
-		})
+	const expectedPathPrefix = "/DC0/network/"
+	for _, n := range networks {
+		if n.Name == "" {
+			t.Error("network Name should not be empty")
+		}
+		if n.AbsolutePath == "" {
+			t.Error("network AbsolutePath should not be empty")
+		}
+		if n.RelativePath == "" {
+			t.Error("network RelativePath should not be empty")
+		}
+		if n.Type == "" {
+			t.Error("network Type should not be empty")
+		}
+		if !strings.HasPrefix(n.AbsolutePath, expectedPathPrefix) {
+			t.Errorf("expected AbsolutePath to start with %q, got %s", expectedPathPrefix, n.AbsolutePath)
+		}
 	}
 }

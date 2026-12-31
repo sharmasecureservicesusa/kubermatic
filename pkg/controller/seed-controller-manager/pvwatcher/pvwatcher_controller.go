@@ -18,45 +18,44 @@ package pvwatcher
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
 	"go.uber.org/zap"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	predicateutils "k8c.io/kubermatic/v2/pkg/controller/util/predicate"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/provider/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
 
 	corev1 "k8s.io/api/core/v1"
-	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
-	ControllerName = "kubermatic_volume_watcher_controller"
+	ControllerName = "kkp-persistent-volume-watcher"
 )
 
 type Reconciler struct {
+	ctrlruntimeclient.Client
+
 	log        *zap.SugaredLogger
 	workerName string
-	ctrlruntimeclient.Client
-	recorder record.EventRecorder
+	recorder   events.EventRecorder
 }
 
-// add the controller
+// add the controller.
 func Add(
-
 	log *zap.SugaredLogger,
 	mgr manager.Manager,
 	numWorkers int,
@@ -64,47 +63,41 @@ func Add(
 ) error {
 	log = log.Named(ControllerName)
 	reconciler := &Reconciler{
+		Client:     mgr.GetClient(),
 		log:        log,
 		workerName: workerName,
-		Client:     mgr.GetClient(),
-		recorder:   mgr.GetEventRecorderFor(ControllerName),
+		recorder:   mgr.GetEventRecorder(ControllerName),
 	}
 
-	c, err := controller.New(ControllerName, mgr, controller.Options{
-		Reconciler:              reconciler,
-		MaxConcurrentReconciles: numWorkers,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to create controller: %v", err)
-	}
 	// reconcile PVCs in ClaimLost phase only
-	LostClaimPredicates := predicate.Funcs{
+	lostClaimPredicates := predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			new := e.ObjectNew.(*corev1.PersistentVolumeClaim)
-			return new.Status.Phase == corev1.ClaimLost
+			newObj := e.ObjectNew.(*corev1.PersistentVolumeClaim)
+			return newObj.Status.Phase == corev1.ClaimLost
 		},
 	}
 
-	if err := c.Watch(&source.Kind{Type: &corev1.PersistentVolumeClaim{}}, &handler.EnqueueRequestForObject{},
-		LostClaimPredicates,
-		predicateutils.ByLabel(resources.AppLabelKey, resources.EtcdStatefulSetName)); err != nil {
-		return fmt.Errorf("failed to create watch for PersistentVolumeClaims: %v", err)
-	}
-	return nil
+	_, err := builder.ControllerManagedBy(mgr).
+		Named(ControllerName).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: numWorkers,
+		}).
+		For(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(lostClaimPredicates, predicateutils.ByLabel(resources.AppLabelKey, resources.EtcdStatefulSetName))).
+		Build(reconciler)
+
+	return err
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
-	log := r.log.With("request", request)
-	log.Debug("Processing")
+	log := r.log.With("pvc", request)
+	log.Debug("Reconciling")
 
-	cluster := &kubermaticv1.Cluster{}
-	clusterName := strings.ReplaceAll(request.Namespace, "cluster-", "")
-	if err := r.Get(ctx, types.NamespacedName{Name: clusterName}, cluster); err != nil {
-		if kerrors.IsNotFound(err) {
-			log.Debug("Skipping because the cluster is already gone")
-			return reconcile.Result{}, nil
-		}
+	cluster, err := kubernetes.ClusterFromNamespace(ctx, r, request.Namespace)
+	if err != nil {
 		return reconcile.Result{}, err
+	}
+	if cluster == nil {
+		return reconcile.Result{}, nil
 	}
 	if cluster.Labels[kubermaticv1.WorkerNameLabelKey] != r.workerName || cluster.Spec.Pause {
 		return reconcile.Result{}, nil
@@ -114,8 +107,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 	}
 	result, err := r.reconcile(ctx, log, request)
 	if err != nil {
-		log.Errorw("Reconciling failed", zap.Error(err))
-		r.recorder.Event(cluster, corev1.EventTypeWarning, "ReconcilingError", err.Error())
+		r.recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ReconcilingError", "Reconciling", err.Error())
 	}
 
 	return result, err
@@ -124,7 +116,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 func (r *Reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, request reconcile.Request) (reconcile.Result, error) {
 	pvc := &corev1.PersistentVolumeClaim{}
 	if err := r.Get(ctx, types.NamespacedName{Name: request.Name, Namespace: request.Namespace}, pvc); err != nil {
-		if kerrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return reconcile.Result{}, nil
 		}
 		return reconcile.Result{}, err
@@ -139,12 +131,12 @@ func (r *Reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, requ
 	if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: pvc.Namespace}, pvcPod); err != nil {
 		return reconcile.Result{}, err
 	}
-	if err := r.Delete(ctx, pvcPod); err != nil && !kerrors.IsNotFound(err) {
+	if err := r.Delete(ctx, pvcPod); err != nil && !apierrors.IsNotFound(err) {
 		return reconcile.Result{}, err
 	}
 
 	// When the pod is deleted and recreated it, it will be stuck in PodPending phase
-	if err := wait.Poll(5*time.Second, 30*time.Second, func() (bool, error) {
+	if err := wait.PollUntilContextTimeout(ctx, 5*time.Second, 30*time.Second, false, func(ctx context.Context) (bool, error) {
 		if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: pvc.Namespace}, pvcPod); err != nil {
 			return false, err
 		}
@@ -154,13 +146,13 @@ func (r *Reconciler) reconcile(ctx context.Context, log *zap.SugaredLogger, requ
 	}
 
 	// delete the pvc, make sure it's deleted
-	if err := r.Delete(ctx, pvc); err != nil && !kerrors.IsNotFound(err) {
+	if err := r.Delete(ctx, pvc); err != nil && !apierrors.IsNotFound(err) {
 		return reconcile.Result{}, err
 	}
 
-	if err := wait.Poll(5*time.Second, 30*time.Second, func() (bool, error) {
+	if err := wait.PollUntilContextTimeout(ctx, 5*time.Second, 30*time.Second, false, func(ctx context.Context) (bool, error) {
 		err := r.Get(ctx, types.NamespacedName{Name: pvc.Name, Namespace: pvc.Namespace}, pvc)
-		if err != nil && kerrors.IsNotFound(err) {
+		if err != nil && apierrors.IsNotFound(err) {
 			return true, nil
 		}
 		return false, err

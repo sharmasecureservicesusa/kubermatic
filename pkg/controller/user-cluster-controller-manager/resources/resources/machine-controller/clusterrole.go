@@ -18,7 +18,7 @@ package machinecontroller
 
 import (
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 )
@@ -27,9 +27,9 @@ const (
 	Name = "machine-controller"
 )
 
-// ClusterRole returns a cluster role for the machine controller (user-cluster)
-func ClusterRoleCreator() reconciling.NamedClusterRoleCreatorGetter {
-	return func() (string, reconciling.ClusterRoleCreator) {
+// ClusterRole returns a cluster role for the machine controller (user-cluster).
+func ClusterRoleReconciler() reconciling.NamedClusterRoleReconcilerFactory {
+	return func() (string, reconciling.ClusterRoleReconciler) {
 		return resources.MachineControllerClusterRoleName, func(cr *rbacv1.ClusterRole) (*rbacv1.ClusterRole, error) {
 			cr.Labels = resources.BaseAppLabels(Name, nil)
 
@@ -58,11 +58,11 @@ func ClusterRoleCreator() reconciling.NamedClusterRoleCreatorGetter {
 				{
 					APIGroups: []string{""},
 					Resources: []string{"pods"},
-					Verbs:     []string{"list", "get"},
+					Verbs:     []string{"list", "get", "delete"},
 				},
 				{
 					APIGroups: []string{""},
-					Resources: []string{"persistentvolumes", "secrets", "configmaps"},
+					Resources: []string{"persistentvolumes", "persistentvolumeclaims", "secrets", "configmaps"},
 					Verbs:     []string{"list", "get", "watch"},
 				},
 				{
@@ -98,6 +98,17 @@ func ClusterRoleCreator() reconciling.NamedClusterRoleCreatorGetter {
 					Resources:     []string{"signers"},
 					ResourceNames: []string{"kubernetes.io/kubelet-serving"},
 					Verbs:         []string{"approve"},
+				},
+				{
+					// Used to find the kube-apiserver address if the cluster-info ConfigMap is unavailable.
+					APIGroups: []string{"discovery.k8s.io"},
+					Resources: []string{"endpointslices"},
+					Verbs:     []string{"get", "list", "watch"},
+				},
+				{
+					APIGroups: []string{"storage.k8s.io"},
+					Resources: []string{"volumeattachments"},
+					Verbs:     []string{"list", "get", "watch"},
 				},
 			}
 			return cr, nil

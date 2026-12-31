@@ -17,24 +17,29 @@ limitations under the License.
 package vpa
 
 import (
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// See https://github.com/kubernetes/autoscaler/blob/vertical-pod-autoscaler-1.0.0/vertical-pod-autoscaler/deploy/vpa-rbac.yaml
+// for the original source of these rules.
+
 const (
 	MetricsReaderRoleName       = "system:vpa-metrics-reader"
 	TargetReaderRoleName        = "system:vpa-target-reader"
 	ActorRoleName               = "system:vpa-actor"
+	StatusActorRoleName         = "system:vpa-status-actor"
 	CheckpointActorRoleName     = "system:vpa-checkpoint-actor"
 	EvictionerRoleName          = "system:vpa-evictioner"
 	AdmissionControllerRoleName = "system:vpa-admission-controller"
+	StatusReaderRoleName        = "system:vpa-status-reader"
 )
 
-func ClusterRoleCreators() []reconciling.NamedClusterRoleCreatorGetter {
-	return []reconciling.NamedClusterRoleCreatorGetter{
-		clusterRoleCreator(MetricsReaderRoleName, []rbacv1.PolicyRule{
+func ClusterRoleReconcilers() []reconciling.NamedClusterRoleReconcilerFactory {
+	return []reconciling.NamedClusterRoleReconcilerFactory{
+		clusterRoleReconciler(MetricsReaderRoleName, []rbacv1.PolicyRule{
 			{
 				APIGroups: []string{"metrics.k8s.io"},
 				Resources: []string{"pods"},
@@ -42,28 +47,10 @@ func ClusterRoleCreators() []reconciling.NamedClusterRoleCreatorGetter {
 			},
 		}),
 
-		clusterRoleCreator(TargetReaderRoleName, []rbacv1.PolicyRule{
+		clusterRoleReconciler(ActorRoleName, []rbacv1.PolicyRule{
 			{
 				APIGroups: []string{""},
-				Resources: []string{"replicationcontrollers"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"apps"},
-				Resources: []string{"daemonsets", "deployments", "replicasets", "statefulsets"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-			{
-				APIGroups: []string{"batch"},
-				Resources: []string{"jobs"},
-				Verbs:     []string{"get", "list", "watch"},
-			},
-		}),
-
-		clusterRoleCreator(ActorRoleName, []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{"pods", "nodes"},
+				Resources: []string{"pods", "nodes", "limitranges"},
 				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
@@ -74,16 +61,24 @@ func ClusterRoleCreators() []reconciling.NamedClusterRoleCreatorGetter {
 			{
 				APIGroups: []string{"poc.autoscaling.k8s.io"},
 				Resources: []string{"verticalpodautoscalers"},
-				Verbs:     []string{"get", "list", "watch", "patch"},
+				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
 				APIGroups: []string{"autoscaling.k8s.io"},
 				Resources: []string{"verticalpodautoscalers"},
-				Verbs:     []string{"get", "list", "watch", "patch"},
+				Verbs:     []string{"get", "list", "watch"},
 			},
 		}),
 
-		clusterRoleCreator(CheckpointActorRoleName, []rbacv1.PolicyRule{
+		clusterRoleReconciler(StatusActorRoleName, []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{"autoscaling.k8s.io"},
+				Resources: []string{"verticalpodautoscalers", "verticalpodautoscalers/status"},
+				Verbs:     []string{"get", "patch"},
+			},
+		}),
+
+		clusterRoleReconciler(CheckpointActorRoleName, []rbacv1.PolicyRule{
 			{
 				APIGroups: []string{""},
 				Resources: []string{"namespaces"},
@@ -101,23 +96,46 @@ func ClusterRoleCreators() []reconciling.NamedClusterRoleCreatorGetter {
 			},
 		}),
 
-		clusterRoleCreator(EvictionerRoleName, []rbacv1.PolicyRule{
+		clusterRoleReconciler(EvictionerRoleName, []rbacv1.PolicyRule{
 			{
 				APIGroups: []string{""},
 				Resources: []string{"pods/eviction"},
 				Verbs:     []string{"create"},
 			},
 			{
-				APIGroups: []string{"extensions"},
+				APIGroups: []string{"apps", "extensions"},
 				Resources: []string{"replicasets"},
 				Verbs:     []string{"get"},
 			},
 		}),
 
-		clusterRoleCreator(AdmissionControllerRoleName, []rbacv1.PolicyRule{
+		clusterRoleReconciler(TargetReaderRoleName, []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{"*"},
+				Resources: []string{"*/scale"},
+				Verbs:     []string{"get", "watch"},
+			},
 			{
 				APIGroups: []string{""},
-				Resources: []string{"pods", "configmaps", "nodes"},
+				Resources: []string{"replicationcontrollers"},
+				Verbs:     []string{"get", "list", "watch"},
+			},
+			{
+				APIGroups: []string{"apps"},
+				Resources: []string{"daemonsets", "deployments", "replicasets", "statefulsets"},
+				Verbs:     []string{"get", "list", "watch"},
+			},
+			{
+				APIGroups: []string{"batch"},
+				Resources: []string{"jobs", "cronjobs"},
+				Verbs:     []string{"get", "list", "watch"},
+			},
+		}),
+
+		clusterRoleReconciler(AdmissionControllerRoleName, []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{""},
+				Resources: []string{"pods", "configmaps", "nodes", "limitranges"},
 				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
@@ -135,12 +153,25 @@ func ClusterRoleCreators() []reconciling.NamedClusterRoleCreatorGetter {
 				Resources: []string{"verticalpodautoscalers"},
 				Verbs:     []string{"get", "list", "watch"},
 			},
+			{
+				APIGroups: []string{"coordination.k8s.io"},
+				Resources: []string{"leases"},
+				Verbs:     []string{"create", "update", "get", "list", "watch"},
+			},
+		}),
+
+		clusterRoleReconciler(StatusReaderRoleName, []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{"coordination.k8s.io"},
+				Resources: []string{"leases"},
+				Verbs:     []string{"get", "list", "watch"},
+			},
 		}),
 	}
 }
 
-func clusterRoleCreator(name string, rules []rbacv1.PolicyRule) reconciling.NamedClusterRoleCreatorGetter {
-	return func() (string, reconciling.ClusterRoleCreator) {
+func clusterRoleReconciler(name string, rules []rbacv1.PolicyRule) reconciling.NamedClusterRoleReconcilerFactory {
+	return func() (string, reconciling.ClusterRoleReconciler) {
 		return name, func(cr *rbacv1.ClusterRole) (*rbacv1.ClusterRole, error) {
 			cr.Rules = rules
 			return cr, nil
@@ -148,7 +179,7 @@ func clusterRoleCreator(name string, rules []rbacv1.PolicyRule) reconciling.Name
 	}
 }
 
-func ClusterRoleBindingCreators() []reconciling.NamedClusterRoleBindingCreatorGetter {
+func ClusterRoleBindingReconcilers() []reconciling.NamedClusterRoleBindingReconcilerFactory {
 	recommender := rbacv1.Subject{
 		Kind:      "ServiceAccount",
 		Name:      RecommenderName,
@@ -167,8 +198,8 @@ func ClusterRoleBindingCreators() []reconciling.NamedClusterRoleBindingCreatorGe
 		Namespace: metav1.NamespaceSystem,
 	}
 
-	return []reconciling.NamedClusterRoleBindingCreatorGetter{
-		clusterRoleBindingCreator(MetricsReaderRoleName, rbacv1.RoleRef{
+	return []reconciling.NamedClusterRoleBindingReconcilerFactory{
+		clusterRoleBindingReconciler(MetricsReaderRoleName, rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",
 			Kind:     "ClusterRole",
 			Name:     MetricsReaderRoleName,
@@ -176,7 +207,32 @@ func ClusterRoleBindingCreators() []reconciling.NamedClusterRoleBindingCreatorGe
 			recommender,
 		}),
 
-		clusterRoleBindingCreator(TargetReaderRoleName, rbacv1.RoleRef{
+		clusterRoleBindingReconciler(ActorRoleName, rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "ClusterRole",
+			Name:     ActorRoleName,
+		}, []rbacv1.Subject{
+			recommender,
+			updater,
+		}),
+
+		clusterRoleBindingReconciler(StatusActorRoleName, rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "ClusterRole",
+			Name:     StatusActorRoleName,
+		}, []rbacv1.Subject{
+			recommender,
+		}),
+
+		clusterRoleBindingReconciler(CheckpointActorRoleName, rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "ClusterRole",
+			Name:     CheckpointActorRoleName,
+		}, []rbacv1.Subject{
+			recommender,
+		}),
+
+		clusterRoleBindingReconciler(TargetReaderRoleName, rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",
 			Kind:     "ClusterRole",
 			Name:     TargetReaderRoleName,
@@ -186,24 +242,7 @@ func ClusterRoleBindingCreators() []reconciling.NamedClusterRoleBindingCreatorGe
 			admissionController,
 		}),
 
-		clusterRoleBindingCreator(ActorRoleName, rbacv1.RoleRef{
-			APIGroup: "rbac.authorization.k8s.io",
-			Kind:     "ClusterRole",
-			Name:     ActorRoleName,
-		}, []rbacv1.Subject{
-			recommender,
-			updater,
-		}),
-
-		clusterRoleBindingCreator(CheckpointActorRoleName, rbacv1.RoleRef{
-			APIGroup: "rbac.authorization.k8s.io",
-			Kind:     "ClusterRole",
-			Name:     CheckpointActorRoleName,
-		}, []rbacv1.Subject{
-			recommender,
-		}),
-
-		clusterRoleBindingCreator(EvictionerRoleName, rbacv1.RoleRef{
+		clusterRoleBindingReconciler(EvictionerRoleName, rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",
 			Kind:     "ClusterRole",
 			Name:     EvictionerRoleName,
@@ -211,18 +250,26 @@ func ClusterRoleBindingCreators() []reconciling.NamedClusterRoleBindingCreatorGe
 			updater,
 		}),
 
-		clusterRoleBindingCreator(AdmissionControllerRoleName, rbacv1.RoleRef{
+		clusterRoleBindingReconciler(AdmissionControllerRoleName, rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",
 			Kind:     "ClusterRole",
 			Name:     AdmissionControllerRoleName,
 		}, []rbacv1.Subject{
 			admissionController,
 		}),
+
+		clusterRoleBindingReconciler(StatusReaderRoleName, rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "ClusterRole",
+			Name:     StatusReaderRoleName,
+		}, []rbacv1.Subject{
+			updater,
+		}),
 	}
 }
 
-func clusterRoleBindingCreator(name string, roleRef rbacv1.RoleRef, subjects []rbacv1.Subject) reconciling.NamedClusterRoleBindingCreatorGetter {
-	return func() (string, reconciling.ClusterRoleBindingCreator) {
+func clusterRoleBindingReconciler(name string, roleRef rbacv1.RoleRef, subjects []rbacv1.Subject) reconciling.NamedClusterRoleBindingReconcilerFactory {
+	return func() (string, reconciling.ClusterRoleBindingReconciler) {
 		return name, func(crb *rbacv1.ClusterRoleBinding) (*rbacv1.ClusterRoleBinding, error) {
 			crb.RoleRef = roleRef
 			crb.Subjects = subjects

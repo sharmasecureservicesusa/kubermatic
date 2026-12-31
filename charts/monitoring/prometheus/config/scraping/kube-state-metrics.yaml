@@ -24,14 +24,14 @@ kubernetes_sd_configs:
     names:
     - '{{ .Release.Namespace }}'
 relabel_configs:
-- source_labels: [__meta_kubernetes_service_label_app]
+- source_labels: [__meta_kubernetes_service_label_app_kubernetes_io_name]
   separator: ;
   regex: kube-state-metrics
   replacement: $1
   action: keep
 - source_labels: [__meta_kubernetes_endpoint_port_name]
   separator: ;
-  regex: http-metrics
+  regex: http
   replacement: $1
   action: keep
 - source_labels: [__meta_kubernetes_namespace]
@@ -58,7 +58,7 @@ relabel_configs:
   target_label: job
   replacement: ${1}
   action: replace
-- source_labels: [__meta_kubernetes_service_label_app]
+- source_labels: [__meta_kubernetes_service_label_app_kubernetes_io_name]
   separator: ;
   regex: (.+)
   target_label: job
@@ -67,7 +67,7 @@ relabel_configs:
 - separator: ;
   regex: (.*)
   target_label: endpoint
-  replacement: http-metrics
+  replacement: http
   action: replace
 metric_relabel_configs:
 - source_labels: [namespace]

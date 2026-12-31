@@ -1,0 +1,2592 @@
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks-index/templates/networkpolicy.yaml
+kind: NetworkPolicy
+apiVersion: networking.k8s.io/v1
+metadata:
+  name: release-name-memcached-blocks-index
+  namespace: "default"
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks-index
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-index-6.14.0
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/managed-by: Helm
+      app.kubernetes.io/name: memcached-blocks-index
+      app.kubernetes.io/version: 1.6.24
+      helm.sh/chart: memcached-blocks-index-6.14.0
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - {}
+  ingress:
+    - ports:
+        - port: 11211
+        - port: 9150
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks-metadata/templates/networkpolicy.yaml
+kind: NetworkPolicy
+apiVersion: networking.k8s.io/v1
+metadata:
+  name: release-name-memcached-blocks-metadata
+  namespace: "default"
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks-metadata
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-metadata-6.14.0
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/managed-by: Helm
+      app.kubernetes.io/name: memcached-blocks-metadata
+      app.kubernetes.io/version: 1.6.24
+      helm.sh/chart: memcached-blocks-metadata-6.14.0
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - {}
+  ingress:
+    - ports:
+        - port: 11211
+        - port: 9150
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks/templates/networkpolicy.yaml
+kind: NetworkPolicy
+apiVersion: networking.k8s.io/v1
+metadata:
+  name: release-name-memcached-blocks
+  namespace: "default"
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-6.14.0
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/managed-by: Helm
+      app.kubernetes.io/name: memcached-blocks
+      app.kubernetes.io/version: 1.6.24
+      helm.sh/chart: memcached-blocks-6.14.0
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - {}
+  ingress:
+    - ports:
+        - port: 11211
+        - port: 9150
+
+---
+# Source: cortex/charts/cortex/charts/memcached-frontend/templates/networkpolicy.yaml
+kind: NetworkPolicy
+apiVersion: networking.k8s.io/v1
+metadata:
+  name: release-name-memcached-frontend
+  namespace: "default"
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-frontend
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-frontend-6.14.0
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/managed-by: Helm
+      app.kubernetes.io/name: memcached-frontend
+      app.kubernetes.io/version: 1.6.24
+      helm.sh/chart: memcached-frontend-6.14.0
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - {}
+  ingress:
+    - ports:
+        - port: 11211
+        - port: 9150
+
+---
+# Source: cortex/charts/cortex/templates/alertmanager/alertmanager-poddisruptionbudget.yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: release-name-cortex-alertmanager
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: alertmanager
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: alertmanager
+  maxUnavailable: 1
+
+---
+# Source: cortex/charts/cortex/templates/distributor/distributor-poddisruptionbudget.yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: release-name-cortex-distributor
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: distributor
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: distributor
+  maxUnavailable: 30%
+
+---
+# Source: cortex/charts/cortex/templates/ingester/ingester-poddisruptionbudget.yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: release-name-cortex-ingester
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: ingester
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: ingester
+  maxUnavailable: 1
+
+---
+# Source: cortex/charts/cortex/templates/querier/querier-poddisruptionbudget.yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: release-name-cortex-querier
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: querier
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: querier
+  maxUnavailable: 30%
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks-index/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+automountServiceAccountToken: false
+metadata:
+  name: release-name-memcached-blocks-index
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks-index
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-index-6.14.0
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks-metadata/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+automountServiceAccountToken: false
+metadata:
+  name: release-name-memcached-blocks-metadata
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks-metadata
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-metadata-6.14.0
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+automountServiceAccountToken: false
+metadata:
+  name: release-name-memcached-blocks
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-6.14.0
+
+---
+# Source: cortex/charts/cortex/charts/memcached-frontend/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+automountServiceAccountToken: false
+metadata:
+  name: release-name-memcached-frontend
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-frontend
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-frontend-6.14.0
+
+---
+# Source: cortex/charts/cortex/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: release-name-cortex
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    {}
+automountServiceAccountToken: true
+
+---
+# Source: cortex/charts/cortex/templates/secret.yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: release-name-cortex
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+data:
+  cortex.yaml: YWxlcnRtYW5hZ2VyOgogIGNsdXN0ZXI6CiAgICBsaXN0ZW5fYWRkcmVzczogMC4wLjAuMDo5MDk0CiAgZGF0YV9kaXI6IC9kYXRhL2NvcnRleC9hbGVydC1kYXRhCiAgZW5hYmxlX2FwaTogdHJ1ZQogIGV4dGVybmFsX3VybDogL2FwaS9wcm9tL2FsZXJ0bWFuYWdlcgphbGVydG1hbmFnZXJfc3RvcmFnZToKICBzMzoKICAgIGJ1Y2tldF9uYW1lOiBhbGVydG1hbmFnZXIKICAgIGVuZHBvaW50OiBtaW5pbzo5MDAwCiAgICBpbnNlY3VyZTogdHJ1ZQphcGk6CiAgcHJvbWV0aGV1c19odHRwX3ByZWZpeDogL3Byb21ldGhldXMKICByZXNwb25zZV9jb21wcmVzc2lvbl9lbmFibGVkOiB0cnVlCmF1dGhfZW5hYmxlZDogdHJ1ZQpibG9ja3Nfc3RvcmFnZToKICBidWNrZXRfc3RvcmU6CiAgICBidWNrZXRfaW5kZXg6CiAgICAgIGVuYWJsZWQ6IHRydWUKICAgIGlnbm9yZV9kZWxldGlvbl9tYXJrX2RlbGF5OiAxaAogICAgc3luY19kaXI6IC9kYXRhCiAgczM6CiAgICBidWNrZXRfbmFtZTogY29ydGV4CiAgICBlbmRwb2ludDogbWluaW86OTAwMAogICAgaW5zZWN1cmU6IHRydWUKICB0c2RiOgogICAgY2xvc2VfaWRsZV90c2RiX3RpbWVvdXQ6IDM2NW0KICAgIGRpcjogL2RhdGEKICAgIGZsdXNoX2Jsb2Nrc19vbl9zaHV0ZG93bjogdHJ1ZQogICAgcmV0ZW50aW9uX3BlcmlvZDogMzY1bQogICAgd2FsX2NvbXByZXNzaW9uX3R5cGU6IHpzdGQKY29tcGFjdG9yOgogIGJsb2Nrc19mZXRjaF9jb25jdXJyZW5jeTogMTAKICBkYXRhX2RpcjogL2RhdGEvY29ydGV4L2NvbXBhY3RvcgogIHNoYXJkaW5nX2VuYWJsZWQ6IHRydWUKICBzaGFyZGluZ19yaW5nOgogICAga3ZzdG9yZToKICAgICAgc3RvcmU6IG1lbWJlcmxpc3QKZGlzdHJpYnV0b3I6CiAgaGFfdHJhY2tlcjoKICAgIGVuYWJsZV9oYV90cmFja2VyOiB0cnVlCiAgICBrdnN0b3JlOgogICAgICBjb25zdWw6CiAgICAgICAgaG9zdDogY29uc3VsLWNvbnN1bC1zZXJ2ZXI6ODUwMAogICAgICBzdG9yZTogY29uc3VsCiAgcG9vbDoKICAgIGhlYWx0aF9jaGVja19pbmdlc3RlcnM6IHRydWUKICByaW5nOgogICAga3ZzdG9yZToKICAgICAgc3RvcmU6IG1lbWJlcmxpc3QKICBzaGFyZF9ieV9hbGxfbGFiZWxzOiB0cnVlCmZyb250ZW5kOgogIGxvZ19xdWVyaWVzX2xvbmdlcl90aGFuOiAxMHMKaW5nZXN0ZXI6CiAgbGlmZWN5Y2xlcjoKICAgIGZpbmFsX3NsZWVwOiAzMHMKICAgIGpvaW5fYWZ0ZXI6IDEwcwogICAgb2JzZXJ2ZV9wZXJpb2Q6IDEwcwogICAgcmluZzoKICAgICAga3ZzdG9yZToKICAgICAgICBzdG9yZTogbWVtYmVybGlzdAogICAgICByZXBsaWNhdGlvbl9mYWN0b3I6IDMKaW5nZXN0ZXJfY2xpZW50OgogIGdycGNfY2xpZW50X2NvbmZpZzoKICAgIG1heF9yZWN2X21zZ19zaXplOiAxMDQ4NTc2MAogICAgbWF4X3NlbmRfbXNnX3NpemU6IDEwNDg1NzYwCmxpbWl0czoKICBhY2NlcHRfaGFfc2FtcGxlczogdHJ1ZQogIGVuZm9yY2VfbWV0cmljX25hbWU6IHRydWUKICBtYXhfbGFiZWxfbmFtZXNfcGVyX3NlcmllczogNDAKICBtYXhfcXVlcnlfbG9va2JhY2s6IDBzCiAgb3V0X29mX29yZGVyX3RpbWVfd2luZG93OiAxMG0KICByZWplY3Rfb2xkX3NhbXBsZXM6IHRydWUKICByZWplY3Rfb2xkX3NhbXBsZXNfbWF4X2FnZTogMTY4aAptZW1iZXJsaXN0OgogIGJpbmRfcG9ydDogNzk0NgogIGpvaW5fbWVtYmVyczoKICAtIGNvcnRleC1pbmdlc3Rlci1oZWFkbGVzcwpxdWVyaWVyOgogIGFjdGl2ZV9xdWVyeV90cmFja2VyX2RpcjogL2RhdGEvYWN0aXZlLXF1ZXJ5LXRyYWNrZXIKICBxdWVyeV9pbmdlc3RlcnNfd2l0aGluOiAzNjVtCiAgcXVlcnlfc3RvcmVfYWZ0ZXI6IDM2MG0KICBzdG9yZV9nYXRld2F5X2FkZHJlc3NlczogfC0KICAgIGRucytyZWxlYXNlLW5hbWUtY29ydGV4LXN0b3JlLWdhdGV3YXktaGVhZGxlc3M6OTA5NQpxdWVyeV9yYW5nZToKICBhbGlnbl9xdWVyaWVzX3dpdGhfc3RlcDogZmFsc2UKICBjYWNoZV9yZXN1bHRzOiB0cnVlCiAgcmVzdWx0c19jYWNoZToKICAgIGNhY2hlOgogICAgICBtZW1jYWNoZWQ6CiAgICAgICAgZXhwaXJhdGlvbjogMWgKICAgICAgbWVtY2FjaGVkX2NsaWVudDoKICAgICAgICB0aW1lb3V0OiAxcwogIHNwbGl0X3F1ZXJpZXNfYnlfaW50ZXJ2YWw6IDI0aApydWxlcjoKICBlbmFibGVfYWxlcnRtYW5hZ2VyX2Rpc2NvdmVyeTogdHJ1ZQogIGVuYWJsZV9hcGk6IHRydWUKICByaW5nOgogICAga3ZzdG9yZToKICAgICAgc3RvcmU6IG1lbWJlcmxpc3QKcnVsZXJfc3RvcmFnZToKICBzMzoKICAgIGJ1Y2tldF9uYW1lOiBjb3J0ZXgtcnVsZXIKICAgIGVuZHBvaW50OiBtaW5pbzo5MDAwCiAgICBpbnNlY3VyZTogdHJ1ZQpydW50aW1lX2NvbmZpZzoKICBmaWxlOiAvZXRjL2NvcnRleC1ydW50aW1lLWNvbmZpZy9ydW50aW1lX2NvbmZpZy55YW1sCnNlcnZlcjoKICBncnBjX2xpc3Rlbl9wb3J0OiA5MDk1CiAgZ3JwY19zZXJ2ZXJfbWF4X2NvbmN1cnJlbnRfc3RyZWFtczogMTAwMDAKICBncnBjX3NlcnZlcl9tYXhfcmVjdl9tc2dfc2l6ZTogMTA0ODU3NjAKICBncnBjX3NlcnZlcl9tYXhfc2VuZF9tc2dfc2l6ZTogMTA0ODU3NjAKICBodHRwX2xpc3Rlbl9wb3J0OiA4MDgwCnN0b3JlX2dhdGV3YXk6CiAgc2hhcmRpbmdfZW5hYmxlZDogZmFsc2U=
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks-index/templates/metrics-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-memcached-blocks-index-metrics
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks-index
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-index-6.14.0
+    app.kubernetes.io/component: metrics
+  annotations:
+    prometheus.io/port: "9150"
+    prometheus.io/scrape: "true"
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  ports:
+    - name: metrics
+      port: 9150
+      targetPort: metrics
+  selector:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/name: memcached-blocks-index
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks-index/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-memcached-blocks-index
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks-index
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-index-6.14.0
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - name: memcache
+      port: 11211
+      targetPort: memcache
+      nodePort: null
+  selector:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/name: memcached-blocks-index
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks-metadata/templates/metrics-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-memcached-blocks-metadata-metrics
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks-metadata
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-metadata-6.14.0
+    app.kubernetes.io/component: metrics
+  annotations:
+    prometheus.io/port: "9150"
+    prometheus.io/scrape: "true"
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  ports:
+    - name: metrics
+      port: 9150
+      targetPort: metrics
+  selector:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/name: memcached-blocks-metadata
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks-metadata/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-memcached-blocks-metadata
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks-metadata
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-metadata-6.14.0
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - name: memcache
+      port: 11211
+      targetPort: memcache
+      nodePort: null
+  selector:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/name: memcached-blocks-metadata
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks/templates/metrics-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-memcached-blocks-metrics
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-6.14.0
+    app.kubernetes.io/component: metrics
+  annotations:
+    prometheus.io/port: "9150"
+    prometheus.io/scrape: "true"
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  ports:
+    - name: metrics
+      port: 9150
+      targetPort: metrics
+  selector:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/name: memcached-blocks
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-memcached-blocks
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-6.14.0
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - name: memcache
+      port: 11211
+      targetPort: memcache
+      nodePort: null
+  selector:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/name: memcached-blocks
+
+---
+# Source: cortex/charts/cortex/charts/memcached-frontend/templates/metrics-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-memcached-frontend-metrics
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-frontend
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-frontend-6.14.0
+    app.kubernetes.io/component: metrics
+  annotations:
+    prometheus.io/port: "9150"
+    prometheus.io/scrape: "true"
+spec:
+  type: ClusterIP
+  sessionAffinity: None
+  ports:
+    - name: metrics
+      port: 9150
+      targetPort: metrics
+  selector:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/name: memcached-frontend
+
+---
+# Source: cortex/charts/cortex/charts/memcached-frontend/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-memcached-frontend
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-frontend
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-frontend-6.14.0
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - name: memcache
+      port: 11211
+      targetPort: memcache
+      nodePort: null
+  selector:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/name: memcached-frontend
+
+---
+# Source: cortex/charts/cortex/templates/alertmanager/alertmanager-svc-headless.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-alertmanager-headless
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: alertmanager
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - port: 8080
+      protocol: TCP
+      name: http-metrics
+      targetPort: http-metrics
+    - port: 9095
+      protocol: TCP
+      name: grpc
+      targetPort: grpc
+    - port: 9094
+      protocol: UDP
+      name: alert-clu-udp
+      targetPort: alert-clu-udp
+    - port: 9094
+      protocol: TCP
+      name: alert-clu-tcp
+      targetPort: alert-clu-tcp
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: alertmanager
+---
+# Source: cortex/charts/cortex/templates/alertmanager/alertmanager-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-alertmanager
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: alertmanager
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      protocol: TCP
+      name: http-metrics
+      targetPort: http-metrics
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: alertmanager
+---
+# Source: cortex/charts/cortex/templates/compactor/compactor-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-compactor
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: compactor
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      protocol: TCP
+      name: http-metrics
+      targetPort: http-metrics
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: compactor
+---
+# Source: cortex/charts/cortex/templates/distributor/distributor-svc-headless.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-distributor-headless
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: distributor
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - port: 9095
+      protocol: TCP
+      name: grpc
+      targetPort: grpc
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: distributor
+---
+# Source: cortex/charts/cortex/templates/distributor/distributor-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-distributor
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: distributor
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      protocol: TCP
+      name: http-metrics
+      targetPort: http-metrics
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: distributor
+---
+# Source: cortex/charts/cortex/templates/ingester/ingester-svc-headless.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-ingester-headless
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: ingester
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - port: 9095
+      protocol: TCP
+      name: grpc
+      targetPort: grpc
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: ingester
+---
+# Source: cortex/charts/cortex/templates/ingester/ingester-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-ingester
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: ingester
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      protocol: TCP
+      name: http-metrics
+      targetPort: http-metrics
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: ingester
+---
+# Source: cortex/charts/cortex/templates/querier/querier-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-querier
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: querier
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      protocol: TCP
+      name: http-metrics
+      targetPort: http-metrics
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: querier
+---
+# Source: cortex/charts/cortex/templates/query-frontend/query-frontend-svc-headless.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-query-frontend-headless
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: query-frontend
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - port: 9095
+      protocol: TCP
+      name: grpc
+      targetPort: grpc
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: query-frontend
+---
+# Source: cortex/charts/cortex/templates/query-frontend/query-frontend-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-query-frontend
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: query-frontend
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      protocol: TCP
+      name: http-metrics
+      targetPort: http-metrics
+    - port: 9095
+      protocol: TCP
+      name: grpc
+      targetPort: grpc
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: query-frontend
+---
+# Source: cortex/charts/cortex/templates/ruler/ruler-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-ruler
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: ruler
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      protocol: TCP
+      name: http-metrics
+      targetPort: http-metrics
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: ruler
+
+---
+# Source: cortex/charts/cortex/templates/store-gateway/store-gateway-svc-headless.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-store-gateway-headless
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: store-gateway
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - port: 9095
+      protocol: TCP
+      name: grpc
+      targetPort: grpc
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: store-gateway
+---
+# Source: cortex/charts/cortex/templates/store-gateway/store-gateway-svc.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-store-gateway
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: store-gateway
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      protocol: TCP
+      name: http-metrics
+      targetPort: http-metrics
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/component: store-gateway
+---
+# Source: cortex/charts/cortex/templates/svc-memberlist-headless.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-name-cortex-memberlist
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    {}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - port: 7946
+      protocol: TCP
+      appProtocol: tcp
+      name: gossip
+      targetPort: gossip
+  selector:
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/part-of: memberlist
+
+---
+# Source: cortex/templates/cortex-alertmanager-headless-kkp.yaml
+# Copyright 2022 The Kubermatic Kubernetes Platform contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# This is a KKP-specific headless alertmanager service, used to work around
+# the Cortex helm chart bug in chart versions below v1.0.0
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: cortex-alertmanager-headless-kkp
+spec:
+  clusterIP: None
+  internalTrafficPolicy: Cluster
+  ports:
+  - name: http-metrics
+    port: 8080
+    protocol: TCP
+    targetPort: http-metrics
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/component: alertmanager
+    app.kubernetes.io/instance: cortex
+    app.kubernetes.io/name: cortex
+  sessionAffinity: None
+  type: ClusterIP
+
+---
+# Source: cortex/charts/cortex/templates/distributor/distributor-dep.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: release-name-cortex-distributor
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: distributor
+    app.kubernetes.io/part-of: memberlist
+  annotations:
+    {}
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: distributor
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        helm.sh/chart: cortex-3.4.0
+        app.kubernetes.io/name: cortex
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/version: "v1.21.1"
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/component: distributor
+        app.kubernetes.io/part-of: memberlist
+      annotations:
+        checksum/config: 634b477f1fd2fd657974aacf600ed749aa9b3b11202e61526d6618f5b35d75f1
+        cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: storage
+        prometheus.io/port: "8080"
+        prometheus.io/scrape: "true"
+    spec:
+      serviceAccountName: release-name-cortex
+      initContainers:
+        []
+      containers:
+        - name: distributor
+          image: "quay.io/cortexproject/cortex:v1.21.1"
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-target=distributor"
+            - "-config.file=/etc/cortex/cortex.yaml"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/cortex
+            - name: runtime-config
+              mountPath: /etc/cortex-runtime-config
+            - name: storage
+              mountPath: "/data"
+              subPath: 
+          ports:
+            - name: http-metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: gossip
+              containerPort: 7946
+              protocol: TCP
+            - name: grpc
+              containerPort: 9095
+              protocol: TCP
+          startupProbe:
+            failureThreshold: 10
+            httpGet:
+              path: /ready
+              port: http-metrics
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          resources:
+            {}
+          securityContext:
+            readOnlyRootFilesystem: true
+      nodeSelector:
+        {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app.kubernetes.io/component
+                  operator: In
+                  values:
+                  - distributor
+              topologyKey: kubernetes.io/hostname
+            weight: 100
+      tolerations:
+        []
+      terminationGracePeriodSeconds: 60
+      volumes:
+        - name: config
+          secret:
+            secretName: release-name-cortex
+        - name: runtime-config
+          configMap:
+            name: release-name-cortex-runtime-config
+        - name: storage
+          emptyDir: {}
+
+---
+# Source: cortex/charts/cortex/templates/querier/querier-dep.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: release-name-cortex-querier
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: querier
+  annotations:
+    {}
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: querier
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        helm.sh/chart: cortex-3.4.0
+        app.kubernetes.io/name: cortex
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/version: "v1.21.1"
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/component: querier
+      annotations:
+        checksum/config: 634b477f1fd2fd657974aacf600ed749aa9b3b11202e61526d6618f5b35d75f1
+        cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: storage
+        prometheus.io/port: "8080"
+        prometheus.io/scrape: "true"
+    spec:
+      serviceAccountName: release-name-cortex
+      initContainers:
+        []
+      containers:
+        - name: querier
+          image: "quay.io/cortexproject/cortex:v1.21.1"
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-target=querier"
+            - "-config.file=/etc/cortex/cortex.yaml"
+            - "-querier.frontend-address=release-name-cortex-query-frontend-headless.default.svc.cluster.local:9095"
+            
+            - "-blocks-storage.bucket-store.index-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.index-cache.memcached.addresses=dns+release-name-memcached-blocks-index.default.svc.cluster.local:11211"
+            - "-blocks-storage.bucket-store.chunks-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.chunks-cache.memcached.addresses=dns+release-name-memcached-blocks.default.svc.cluster.local:11211"
+            - "-blocks-storage.bucket-store.metadata-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.metadata-cache.memcached.addresses=dns+release-name-memcached-blocks-metadata.default.svc.cluster.local:11211"
+            - "-blocks-storage.s3.access-key-id=$(ACCESS_KEY)"
+            - "-blocks-storage.s3.secret-access-key=$(SECRET_KEY)"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/cortex
+            - name: runtime-config
+              mountPath: /etc/cortex-runtime-config
+            - name: storage
+              mountPath: "/data"
+              subPath: 
+          ports:
+            - name: http-metrics
+              containerPort: 8080
+              protocol: TCP
+          startupProbe:
+            failureThreshold: 10
+            httpGet:
+              path: /ready
+              port: http-metrics
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          resources:
+            requests:
+              cpu: 5m
+          securityContext:
+            readOnlyRootFilesystem: true
+          env:
+            - name: ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: rootUser
+                  name: minio
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: rootPassword
+                  name: minio
+      nodeSelector:
+        {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app.kubernetes.io/component
+                  operator: In
+                  values:
+                  - ingester
+                  - querier
+              topologyKey: kubernetes.io/hostname
+            weight: 100
+      tolerations:
+        []
+      terminationGracePeriodSeconds: 180
+      volumes:
+        - name: config
+          secret:
+            secretName: release-name-cortex
+        - name: runtime-config
+          configMap:
+            name: release-name-cortex-runtime-config
+        - name: storage
+          emptyDir: {}
+---
+# Source: cortex/charts/cortex/templates/query-frontend/query-frontend-dep.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: release-name-cortex-query-frontend
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: query-frontend
+  annotations:
+    {}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: query-frontend
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        helm.sh/chart: cortex-3.4.0
+        app.kubernetes.io/name: cortex
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/version: "v1.21.1"
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/component: query-frontend
+      annotations:
+        checksum/config: 634b477f1fd2fd657974aacf600ed749aa9b3b11202e61526d6618f5b35d75f1
+        prometheus.io/port: "8080"
+        prometheus.io/scrape: "true"
+    spec:
+      serviceAccountName: release-name-cortex
+      initContainers:
+        []
+      containers:
+        - name: query-frontend
+          image: "quay.io/cortexproject/cortex:v1.21.1"
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-target=query-frontend"
+            - "-config.file=/etc/cortex/cortex.yaml"
+            
+            - "-frontend.memcached.addresses=dns+release-name-memcached-frontend.default.svc.cluster.local:11211"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/cortex
+            - name: runtime-config
+              mountPath: /etc/cortex-runtime-config
+          ports:
+            - name: http-metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: grpc
+              containerPort: 9095
+              protocol: TCP
+          startupProbe:
+            failureThreshold: 10
+            httpGet:
+              path: /ready
+              port: http-metrics
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          resources:
+            requests:
+              cpu: 5m
+          securityContext:
+            readOnlyRootFilesystem: true
+      nodeSelector:
+        {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app.kubernetes.io/component
+                  operator: In
+                  values:
+                  - query-frontend
+              topologyKey: kubernetes.io/hostname
+            weight: 100
+      tolerations:
+        []
+      terminationGracePeriodSeconds: 180
+      volumes:
+        - name: config
+          secret:
+            secretName: release-name-cortex
+        - name: runtime-config
+          configMap:
+            name: release-name-cortex-runtime-config
+---
+# Source: cortex/charts/cortex/templates/ruler/ruler-dep.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: release-name-cortex-ruler
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: ruler
+    app.kubernetes.io/part-of: memberlist
+  annotations:
+    {}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: ruler
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        helm.sh/chart: cortex-3.4.0
+        app.kubernetes.io/name: cortex
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/version: "v1.21.1"
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/component: ruler
+        app.kubernetes.io/part-of: memberlist
+      annotations:
+        checksum/config: 634b477f1fd2fd657974aacf600ed749aa9b3b11202e61526d6618f5b35d75f1
+        cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: storage,tmp
+        prometheus.io/port: "8080"
+        prometheus.io/scrape: "true"
+    spec:
+      serviceAccountName: release-name-cortex
+      initContainers:
+        []
+      containers:
+        - name: rules
+          image: "quay.io/cortexproject/cortex:v1.21.1"
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-target=ruler"
+            - "-config.file=/etc/cortex/cortex.yaml"
+            - "-ruler.alertmanager-url=http://_http-metrics._tcp.release-name-cortex-alertmanager-headless.default.svc.cluster.local/api/prom/alertmanager/"
+            
+            - "-blocks-storage.bucket-store.index-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.index-cache.memcached.addresses=dns+release-name-memcached-blocks-index.default.svc.cluster.local:11211"
+            - "-blocks-storage.bucket-store.chunks-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.chunks-cache.memcached.addresses=dns+release-name-memcached-blocks.default.svc.cluster.local:11211"
+            - "-blocks-storage.bucket-store.metadata-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.metadata-cache.memcached.addresses=dns+release-name-memcached-blocks-metadata.default.svc.cluster.local:11211"
+            - "-ruler-storage.s3.access-key-id=$(ACCESS_KEY)"
+            - "-ruler-storage.s3.secret-access-key=$(SECRET_KEY)"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/cortex
+            - name: runtime-config
+              mountPath: /etc/cortex-runtime-config
+            - name: storage
+              mountPath: /data
+            - name: tmp
+              mountPath: /rules
+          ports:
+            - name: http-metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: gossip
+              containerPort: 7946
+              protocol: TCP
+          startupProbe:
+            failureThreshold: 10
+            httpGet:
+              path: /ready
+              port: http-metrics
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          resources:
+            requests:
+              cpu: 5m
+          securityContext:
+            readOnlyRootFilesystem: true
+          env:
+            - name: ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: rootUser
+                  name: minio
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: rootPassword
+                  name: minio
+      nodeSelector:
+        {}
+      affinity:
+        {}
+      tolerations:
+        []
+      terminationGracePeriodSeconds: 180
+      volumes:
+        - name: config
+          secret:
+            secretName: release-name-cortex
+        - name: runtime-config
+          configMap:
+            name: release-name-cortex-runtime-config
+        - name: tmp
+          emptyDir: {}
+        - name: storage
+          emptyDir: {}
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks-index/templates/statefulset.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: release-name-memcached-blocks-index
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks-index
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-index-6.14.0
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/name: memcached-blocks-index
+  replicas: 2
+  podManagementPolicy: "Parallel"
+  serviceName: release-name-memcached-blocks-index
+  updateStrategy:
+    rollingUpdate: {}
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/name: memcached-blocks-index
+        app.kubernetes.io/version: 1.6.24
+        helm.sh/chart: memcached-blocks-index-6.14.0
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: tmp
+        prometheus.io/port: '9150'
+        prometheus.io/scrape: "true"
+    spec:
+      
+      automountServiceAccountToken: false
+      affinity:
+        podAffinity:
+          
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: release-name
+                    app.kubernetes.io/name: memcached-blocks-index
+                topologyKey: kubernetes.io/hostname
+              weight: 1
+        nodeAffinity:
+          
+      securityContext:
+        fsGroup: 1001
+        fsGroupChangePolicy: Always
+        supplementalGroups: []
+        sysctls: []
+      serviceAccountName: release-name-memcached-blocks-index
+      containers:
+        - name: memcached
+          image: docker.io/memcached:1.6.45
+          imagePullPolicy: "IfNotPresent"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: false
+            runAsGroup: 1001
+            runAsNonRoot: true
+            runAsUser: 1001
+            seLinuxOptions: null
+            seccompProfile:
+              type: RuntimeDefault
+          args:
+            - -m 1024
+          env:
+            - name: BITNAMI_DEBUG
+              value: "false"
+            - name: MEMCACHED_PORT_NUMBER
+              value: "11211"
+          ports:
+            - name: memcache
+              containerPort: 11211
+          livenessProbe:
+            failureThreshold: 6
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 5
+            tcpSocket:
+              port: memcache
+          readinessProbe:
+            failureThreshold: 6
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            successThreshold: 1
+            timeoutSeconds: 3
+            tcpSocket:
+              port: memcache
+          resources:
+            requests:
+              cpu: 5m
+          volumeMounts:
+            - name: empty-dir
+              mountPath: /opt/bitnami/memcached/conf
+              subPath: app-conf-dir
+            - name: empty-dir
+              mountPath: /tmp
+              subPath: tmp-dir
+        - name: metrics
+          image: docker.io/prom/memcached-exporter:v0.17.0
+          imagePullPolicy: "IfNotPresent"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsGroup: 1001
+            runAsNonRoot: true
+            runAsUser: 1001
+            seLinuxOptions: null
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: metrics
+              containerPort: 9150
+          livenessProbe:
+            failureThreshold: 3
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 5
+            httpGet:
+              path: /metrics
+              port: 9150
+          readinessProbe:
+            failureThreshold: 3
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 3
+            httpGet:
+              path: /metrics
+              port: 9150
+      volumes:
+        - name: empty-dir
+          emptyDir: {}
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks-metadata/templates/statefulset.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: release-name-memcached-blocks-metadata
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks-metadata
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-metadata-6.14.0
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/name: memcached-blocks-metadata
+  replicas: 2
+  podManagementPolicy: "Parallel"
+  serviceName: release-name-memcached-blocks-metadata
+  updateStrategy:
+    rollingUpdate: {}
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/name: memcached-blocks-metadata
+        app.kubernetes.io/version: 1.6.24
+        helm.sh/chart: memcached-blocks-metadata-6.14.0
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: tmp
+        prometheus.io/port: '9150'
+        prometheus.io/scrape: "true"
+    spec:
+      
+      automountServiceAccountToken: false
+      affinity:
+        podAffinity:
+          
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: release-name
+                    app.kubernetes.io/name: memcached-blocks-metadata
+                topologyKey: kubernetes.io/hostname
+              weight: 1
+        nodeAffinity:
+          
+      securityContext:
+        fsGroup: 1001
+        fsGroupChangePolicy: Always
+        supplementalGroups: []
+        sysctls: []
+      serviceAccountName: release-name-memcached-blocks-metadata
+      containers:
+        - name: memcached
+          image: docker.io/memcached:1.6.45
+          imagePullPolicy: "IfNotPresent"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: false
+            runAsGroup: 1001
+            runAsNonRoot: true
+            runAsUser: 1001
+            seLinuxOptions: null
+            seccompProfile:
+              type: RuntimeDefault
+          args:
+            - -m 1024
+          env:
+            - name: BITNAMI_DEBUG
+              value: "false"
+            - name: MEMCACHED_PORT_NUMBER
+              value: "11211"
+          ports:
+            - name: memcache
+              containerPort: 11211
+          livenessProbe:
+            failureThreshold: 6
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 5
+            tcpSocket:
+              port: memcache
+          readinessProbe:
+            failureThreshold: 6
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            successThreshold: 1
+            timeoutSeconds: 3
+            tcpSocket:
+              port: memcache
+          resources:
+            requests:
+              cpu: 5m
+          volumeMounts:
+            - name: empty-dir
+              mountPath: /opt/bitnami/memcached/conf
+              subPath: app-conf-dir
+            - name: empty-dir
+              mountPath: /tmp
+              subPath: tmp-dir
+        - name: metrics
+          image: docker.io/prom/memcached-exporter:v0.17.0
+          imagePullPolicy: "IfNotPresent"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsGroup: 1001
+            runAsNonRoot: true
+            runAsUser: 1001
+            seLinuxOptions: null
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: metrics
+              containerPort: 9150
+          livenessProbe:
+            failureThreshold: 3
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 5
+            httpGet:
+              path: /metrics
+              port: 9150
+          readinessProbe:
+            failureThreshold: 3
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 3
+            httpGet:
+              path: /metrics
+              port: 9150
+      volumes:
+        - name: empty-dir
+          emptyDir: {}
+
+---
+# Source: cortex/charts/cortex/charts/memcached-blocks/templates/statefulset.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: release-name-memcached-blocks
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-blocks
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-blocks-6.14.0
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/name: memcached-blocks
+  replicas: 2
+  podManagementPolicy: "Parallel"
+  serviceName: release-name-memcached-blocks
+  updateStrategy:
+    rollingUpdate: {}
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/name: memcached-blocks
+        app.kubernetes.io/version: 1.6.24
+        helm.sh/chart: memcached-blocks-6.14.0
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: tmp
+        prometheus.io/port: '9150'
+        prometheus.io/scrape: "true"
+    spec:
+      
+      automountServiceAccountToken: false
+      affinity:
+        podAffinity:
+          
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: release-name
+                    app.kubernetes.io/name: memcached-blocks
+                topologyKey: kubernetes.io/hostname
+              weight: 1
+        nodeAffinity:
+          
+      securityContext:
+        fsGroup: 1001
+        fsGroupChangePolicy: Always
+        supplementalGroups: []
+        sysctls: []
+      serviceAccountName: release-name-memcached-blocks
+      containers:
+        - name: memcached
+          image: docker.io/memcached:1.6.45
+          imagePullPolicy: "IfNotPresent"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: false
+            runAsGroup: 1001
+            runAsNonRoot: true
+            runAsUser: 1001
+            seLinuxOptions: null
+            seccompProfile:
+              type: RuntimeDefault
+          args:
+            - -m 1024
+          env:
+            - name: BITNAMI_DEBUG
+              value: "false"
+            - name: MEMCACHED_PORT_NUMBER
+              value: "11211"
+          ports:
+            - name: memcache
+              containerPort: 11211
+          livenessProbe:
+            failureThreshold: 6
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 5
+            tcpSocket:
+              port: memcache
+          readinessProbe:
+            failureThreshold: 6
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            successThreshold: 1
+            timeoutSeconds: 3
+            tcpSocket:
+              port: memcache
+          resources:
+            requests:
+              cpu: 5m
+          volumeMounts:
+            - name: empty-dir
+              mountPath: /opt/bitnami/memcached/conf
+              subPath: app-conf-dir
+            - name: empty-dir
+              mountPath: /tmp
+              subPath: tmp-dir
+        - name: metrics
+          image: docker.io/prom/memcached-exporter:v0.17.0
+          imagePullPolicy: "IfNotPresent"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsGroup: 1001
+            runAsNonRoot: true
+            runAsUser: 1001
+            seLinuxOptions: null
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: metrics
+              containerPort: 9150
+          livenessProbe:
+            failureThreshold: 3
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 5
+            httpGet:
+              path: /metrics
+              port: 9150
+          readinessProbe:
+            failureThreshold: 3
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 3
+            httpGet:
+              path: /metrics
+              port: 9150
+      volumes:
+        - name: empty-dir
+          emptyDir: {}
+
+---
+# Source: cortex/charts/cortex/charts/memcached-frontend/templates/statefulset.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: release-name-memcached-frontend
+  namespace: default
+  labels:
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: memcached-frontend
+    app.kubernetes.io/version: 1.6.24
+    helm.sh/chart: memcached-frontend-6.14.0
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/name: memcached-frontend
+  replicas: 2
+  podManagementPolicy: "Parallel"
+  serviceName: release-name-memcached-frontend
+  updateStrategy:
+    rollingUpdate: {}
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/name: memcached-frontend
+        app.kubernetes.io/version: 1.6.24
+        helm.sh/chart: memcached-frontend-6.14.0
+      annotations:
+        prometheus.io/port: '9150'
+        prometheus.io/scrape: "true"
+    spec:
+      
+      automountServiceAccountToken: false
+      affinity:
+        podAffinity:
+          
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: release-name
+                    app.kubernetes.io/name: memcached-frontend
+                topologyKey: kubernetes.io/hostname
+              weight: 1
+        nodeAffinity:
+          
+      securityContext:
+        fsGroup: 1001
+        fsGroupChangePolicy: Always
+        supplementalGroups: []
+        sysctls: []
+      serviceAccountName: release-name-memcached-frontend
+      containers:
+        - name: memcached
+          image: docker.io/memcached:1.6.45
+          imagePullPolicy: "IfNotPresent"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: false
+            runAsGroup: 1001
+            runAsNonRoot: true
+            runAsUser: 1001
+            seLinuxOptions: null
+            seccompProfile:
+              type: RuntimeDefault
+          args:
+            - -m 1024
+          env:
+            - name: BITNAMI_DEBUG
+              value: "false"
+            - name: MEMCACHED_PORT_NUMBER
+              value: "11211"
+          ports:
+            - name: memcache
+              containerPort: 11211
+          livenessProbe:
+            failureThreshold: 6
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 5
+            tcpSocket:
+              port: memcache
+          readinessProbe:
+            failureThreshold: 6
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            successThreshold: 1
+            timeoutSeconds: 3
+            tcpSocket:
+              port: memcache
+          volumeMounts:
+            - name: empty-dir
+              mountPath: /opt/bitnami/memcached/conf
+              subPath: app-conf-dir
+            - name: empty-dir
+              mountPath: /tmp
+              subPath: tmp-dir
+        - name: metrics
+          image: docker.io/prom/memcached-exporter:v0.17.0
+          imagePullPolicy: "IfNotPresent"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsGroup: 1001
+            runAsNonRoot: true
+            runAsUser: 1001
+            seLinuxOptions: null
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: metrics
+              containerPort: 9150
+          livenessProbe:
+            failureThreshold: 3
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 5
+            httpGet:
+              path: /metrics
+              port: 9150
+          readinessProbe:
+            failureThreshold: 3
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 3
+            httpGet:
+              path: /metrics
+              port: 9150
+      volumes:
+        - name: empty-dir
+          emptyDir: {}
+
+---
+# Source: cortex/charts/cortex/templates/alertmanager/alertmanager-statefulset.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: release-name-cortex-alertmanager
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: alertmanager
+    app.kubernetes.io/part-of: memberlist
+  annotations:
+    {}
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: alertmanager
+  updateStrategy:
+    type: RollingUpdate
+  serviceName: release-name-cortex-alertmanager-headless
+  volumeClaimTemplates:
+    - metadata:
+        name: storage
+      spec:
+        storageClassName: "kubermatic-fast"
+        accessModes:
+          
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: "2Gi"
+  template:
+    metadata:
+      labels:
+        helm.sh/chart: cortex-3.4.0
+        app.kubernetes.io/name: cortex
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/version: "v1.21.1"
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/component: alertmanager
+        app.kubernetes.io/part-of: memberlist
+      annotations:
+        checksum/config: 634b477f1fd2fd657974aacf600ed749aa9b3b11202e61526d6618f5b35d75f1
+        prometheus.io/port: "8080"
+        prometheus.io/scrape: "true"
+    spec:
+      serviceAccountName: release-name-cortex
+      initContainers:
+        []
+      nodeSelector:
+        {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: target
+                  operator: In
+                  values:
+                  - alertmanager
+              topologyKey: kubernetes.io/hostname
+            weight: 100
+      tolerations:
+        []
+      terminationGracePeriodSeconds: 60
+      volumes:
+        - name: config
+          secret:
+            secretName: release-name-cortex
+        - name: runtime-config
+          configMap:
+            name: release-name-cortex-runtime-config
+      containers:
+        - name: alertmanager
+          image: "quay.io/cortexproject/cortex:v1.21.1"
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-target=alertmanager"
+            - "-config.file=/etc/cortex/cortex.yaml"
+            - "-alertmanager.cluster.peers=release-name-cortex-alertmanager-0.release-name-cortex-alertmanager-headless.default.svc.cluster.local:9094,release-name-cortex-alertmanager-1.release-name-cortex-alertmanager-headless.default.svc.cluster.local:9094"
+            - "-alertmanager-storage.s3.access-key-id=$(ACCESS_KEY)"
+            - "-alertmanager-storage.s3.secret-access-key=$(SECRET_KEY)"
+          volumeMounts:
+            - mountPath: /tmp
+              name: storage
+            - name: config
+              mountPath: /etc/cortex
+            - name: runtime-config
+              mountPath: /etc/cortex-runtime-config
+            - name: storage
+              mountPath: "/data"
+          ports:
+            - name: http-metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: gossip
+              containerPort: 7946
+              protocol: TCP
+            - name: grpc
+              containerPort: 9095
+              protocol: TCP
+            - containerPort: 9094
+              name: alert-clu-tcp
+              protocol: TCP
+            - containerPort: 9094
+              name: alert-clu-udp
+              protocol: UDP
+          startupProbe:
+            failureThreshold: 10
+            httpGet:
+              path: /ready
+              port: http-metrics
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          resources:
+            {}
+          securityContext:
+            readOnlyRootFilesystem: true
+          env:
+            - name: ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: rootUser
+                  name: minio
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: rootPassword
+                  name: minio
+---
+# Source: cortex/charts/cortex/templates/compactor/compactor-statefulset.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: release-name-cortex-compactor
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: compactor
+    app.kubernetes.io/part-of: memberlist
+  annotations:
+    {}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: compactor
+  updateStrategy:
+    type: RollingUpdate
+  serviceName: release-name-cortex-compactor
+  volumeClaimTemplates:
+    - metadata:
+        name: storage
+      spec:
+        storageClassName: "kubermatic-fast"
+        accessModes:
+          
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: "2Gi"
+  template:
+    metadata:
+      labels:
+        helm.sh/chart: cortex-3.4.0
+        app.kubernetes.io/name: cortex
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/version: "v1.21.1"
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/component: compactor
+        app.kubernetes.io/part-of: memberlist
+      annotations:
+        checksum/config: 634b477f1fd2fd657974aacf600ed749aa9b3b11202e61526d6618f5b35d75f1
+        prometheus.io/port: "8080"
+        prometheus.io/scrape: "true"
+    spec:
+      serviceAccountName: release-name-cortex
+      initContainers:
+        []
+      nodeSelector:
+        {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app.kubernetes.io/component
+                  operator: In
+                  values:
+                  - compactor
+              topologyKey: kubernetes.io/hostname
+            weight: 100
+      tolerations:
+        []
+      terminationGracePeriodSeconds: 240
+      volumes:
+        - name: config
+          secret:
+            secretName: release-name-cortex
+        - name: runtime-config
+          configMap:
+            name: release-name-cortex-runtime-config
+      containers:
+        - name: compactor
+          image: "quay.io/cortexproject/cortex:v1.21.1"
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-target=compactor"
+            - "-config.file=/etc/cortex/cortex.yaml"
+            
+            - "-blocks-storage.bucket-store.index-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.index-cache.memcached.addresses=dns+release-name-memcached-blocks-index.default.svc.cluster.local:11211"
+            - "-blocks-storage.bucket-store.chunks-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.chunks-cache.memcached.addresses=dns+release-name-memcached-blocks.default.svc.cluster.local:11211"
+            - "-blocks-storage.bucket-store.metadata-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.metadata-cache.memcached.addresses=dns+release-name-memcached-blocks-metadata.default.svc.cluster.local:11211"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/cortex
+            - name: runtime-config
+              mountPath: /etc/cortex-runtime-config
+            - name: storage
+              mountPath: "/data"
+          ports:
+            - name: http-metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: gossip
+              containerPort: 7946
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          resources:
+            {}
+          securityContext:
+            readOnlyRootFilesystem: true
+---
+# Source: cortex/charts/cortex/templates/ingester/ingester-statefulset.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: release-name-cortex-ingester
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: ingester
+    app.kubernetes.io/part-of: memberlist
+  annotations:
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: ingester
+  updateStrategy:
+    type: RollingUpdate
+  podManagementPolicy: "OrderedReady"
+  serviceName: release-name-cortex-ingester-headless
+  volumeClaimTemplates:
+    - metadata:
+        name: storage
+      spec:
+        storageClassName: "kubermatic-fast"
+        accessModes:
+          
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: "10Gi"
+  template:
+    metadata:
+      labels:
+        helm.sh/chart: cortex-3.4.0
+        app.kubernetes.io/name: cortex
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/version: "v1.21.1"
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/component: ingester
+        app.kubernetes.io/part-of: memberlist
+      annotations:
+        checksum/config: 634b477f1fd2fd657974aacf600ed749aa9b3b11202e61526d6618f5b35d75f1
+        prometheus.io/port: "8080"
+        prometheus.io/scrape: "true"
+    spec:
+      serviceAccountName: release-name-cortex
+      initContainers:
+        []
+      nodeSelector:
+        {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app.kubernetes.io/component
+                  operator: In
+                  values:
+                  - ingester
+                  - querier
+              topologyKey: kubernetes.io/hostname
+            weight: 100
+      tolerations:
+        []
+      terminationGracePeriodSeconds: 240
+      volumes:
+        - name: config
+          secret:
+            secretName: release-name-cortex
+        - name: runtime-config
+          configMap:
+            name: release-name-cortex-runtime-config
+      containers:
+        - name: ingester
+          image: "quay.io/cortexproject/cortex:v1.21.1"
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-target=ingester"
+            - "-config.file=/etc/cortex/cortex.yaml"
+            
+            - "-blocks-storage.bucket-store.index-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.index-cache.memcached.addresses=dns+release-name-memcached-blocks-index.default.svc.cluster.local:11211"
+            - "-blocks-storage.bucket-store.chunks-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.chunks-cache.memcached.addresses=dns+release-name-memcached-blocks.default.svc.cluster.local:11211"
+            - "-blocks-storage.bucket-store.metadata-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.metadata-cache.memcached.addresses=dns+release-name-memcached-blocks-metadata.default.svc.cluster.local:11211"
+            - "-blocks-storage.s3.access-key-id=$(ACCESS_KEY)"
+            - "-blocks-storage.s3.secret-access-key=$(SECRET_KEY)"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/cortex
+            - name: runtime-config
+              mountPath: /etc/cortex-runtime-config
+            - name: storage
+              mountPath: "/data"
+          ports:
+            - name: http-metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: grpc
+              containerPort: 9095
+              protocol: TCP
+            - name: gossip
+              containerPort: 7946
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          resources:
+            {}
+          securityContext:
+            readOnlyRootFilesystem: true
+          env:
+            - name: ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: rootUser
+                  name: minio
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: rootPassword
+                  name: minio
+          lifecycle:
+            preStop:
+              httpGet:
+                path: /ingester/shutdown
+                port: http-metrics
+---
+# Source: cortex/charts/cortex/templates/store-gateway/store-gateway-statefulset.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: release-name-cortex-store-gateway
+  namespace: default
+  labels:
+    helm.sh/chart: cortex-3.4.0
+    app.kubernetes.io/name: cortex
+    app.kubernetes.io/instance: release-name
+    app.kubernetes.io/version: "v1.21.1"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: store-gateway
+    app.kubernetes.io/part-of: memberlist
+  annotations:
+    {}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortex
+      app.kubernetes.io/instance: release-name
+      app.kubernetes.io/component: store-gateway
+  updateStrategy:
+    type: RollingUpdate
+  podManagementPolicy: "OrderedReady"
+  serviceName: release-name-cortex-store-gateway-headless
+  volumeClaimTemplates:
+    - metadata:
+        name: storage
+      spec:
+        storageClassName: "kubermatic-fast"
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: "2Gi"
+  template:
+    metadata:
+      labels:
+        helm.sh/chart: cortex-3.4.0
+        app.kubernetes.io/name: cortex
+        app.kubernetes.io/instance: release-name
+        app.kubernetes.io/version: "v1.21.1"
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/component: store-gateway
+        app.kubernetes.io/part-of: memberlist
+      annotations:
+        checksum/config: 634b477f1fd2fd657974aacf600ed749aa9b3b11202e61526d6618f5b35d75f1
+        prometheus.io/port: "8080"
+        prometheus.io/scrape: "true"
+    spec:
+      serviceAccountName: release-name-cortex
+      initContainers:
+        []
+      nodeSelector:
+        {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app.kubernetes.io/component
+                  operator: In
+                  values:
+                  - store-gateway
+              topologyKey: kubernetes.io/hostname
+            weight: 100
+      tolerations:
+        []
+      terminationGracePeriodSeconds: 240
+      volumes:
+        - name: config
+          secret:
+            secretName: release-name-cortex
+        - name: runtime-config
+          configMap:
+            name: release-name-cortex-runtime-config
+      containers:
+        - name: store-gateway
+          image: "quay.io/cortexproject/cortex:v1.21.1"
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-target=store-gateway"
+            - "-config.file=/etc/cortex/cortex.yaml"
+            
+            - "-blocks-storage.bucket-store.index-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.index-cache.memcached.addresses=dns+release-name-memcached-blocks-index.default.svc.cluster.local:11211"
+            - "-blocks-storage.bucket-store.chunks-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.chunks-cache.memcached.addresses=dns+release-name-memcached-blocks.default.svc.cluster.local:11211"
+            - "-blocks-storage.bucket-store.metadata-cache.backend=memcached"
+            - "-blocks-storage.bucket-store.metadata-cache.memcached.addresses=dns+release-name-memcached-blocks-metadata.default.svc.cluster.local:11211"
+            - "-blocks-storage.s3.access-key-id=$(ACCESS_KEY)"
+            - "-blocks-storage.s3.secret-access-key=$(SECRET_KEY)"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/cortex
+            - name: runtime-config
+              mountPath: /etc/cortex-runtime-config
+            - name: storage
+              mountPath: "/data"
+          ports:
+            - name: http-metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: grpc
+              containerPort: 9095
+              protocol: TCP
+            - name: gossip
+              containerPort: 7946
+              protocol: TCP
+          startupProbe:
+            failureThreshold: 60
+            httpGet:
+              path: /ready
+              port: http-metrics
+              scheme: HTTP
+            initialDelaySeconds: 120
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http-metrics
+          resources:
+            requests:
+              cpu: 5m
+          securityContext:
+            readOnlyRootFilesystem: true
+          env:
+            - name: ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: rootUser
+                  name: minio
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: rootPassword
+                  name: minio

@@ -17,6 +17,7 @@ limitations under the License.
 package openstack
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -27,43 +28,49 @@ import (
 
 	"github.com/gophercloud/gophercloud"
 	goopenstack "github.com/gophercloud/gophercloud/openstack"
-	osavailabilityzones "github.com/gophercloud/gophercloud/openstack/compute/v2/extensions/availabilityzones"
 	osflavors "github.com/gophercloud/gophercloud/openstack/compute/v2/flavors"
-	osprojects "github.com/gophercloud/gophercloud/openstack/identity/v3/projects"
-	ossecuritygroups "github.com/gophercloud/gophercloud/openstack/networking/v2/extensions/security/groups"
-	osecuritygrouprules "github.com/gophercloud/gophercloud/openstack/networking/v2/extensions/security/rules"
-	osnetworks "github.com/gophercloud/gophercloud/openstack/networking/v2/networks"
 	ossubnets "github.com/gophercloud/gophercloud/openstack/networking/v2/subnets"
 	"github.com/gophercloud/gophercloud/pagination"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/provider"
 	"k8c.io/kubermatic/v2/pkg/resources"
-
-	"k8s.io/klog"
+	"k8c.io/machine-controller/sdk/providerconfig"
 )
 
 const (
-	// SecurityGroupCleanupFinalizer will instruct the deletion of the security group
-	SecurityGroupCleanupFinalizer = "kubermatic.io/cleanup-openstack-security-group"
+	// SecurityGroupCleanupFinalizer will instruct the deletion of the security group.
+	SecurityGroupCleanupFinalizer = "kubermatic.k8c.io/cleanup-openstack-security-group"
 	// OldNetworkCleanupFinalizer will instruct the deletion of all network components. Router, Network, Subnet
-	// Deprecated: Got split into dedicated finalizers
-	OldNetworkCleanupFinalizer = "kubermatic.io/cleanup-openstack-network"
+	//
+	// Deprecated: Got split into dedicated finalizers.
+	OldNetworkCleanupFinalizer = "kubermatic.k8c.io/cleanup-openstack-network"
 
-	// NetworkCleanupFinalizer will instruct the deletion of the network
-	NetworkCleanupFinalizer = "kubermatic.io/cleanup-openstack-network-v2"
-	// SubnetCleanupFinalizer will instruct the deletion of the subnet
-	SubnetCleanupFinalizer = "kubermatic.io/cleanup-openstack-subnet-v2"
-	// RouterCleanupFinalizer will instruct the deletion of the router
-	RouterCleanupFinalizer = "kubermatic.io/cleanup-openstack-router-v2"
-	// RouterSubnetLinkCleanupFinalizer will instruct the deletion of the link between the router and the subnet
-	RouterSubnetLinkCleanupFinalizer = "kubermatic.io/cleanup-openstack-router-subnet-link-v2"
+	// NetworkCleanupFinalizer will instruct the deletion of the network.
+	NetworkCleanupFinalizer = "kubermatic.k8c.io/cleanup-openstack-network-v2"
+	// SubnetCleanupFinalizer will instruct the deletion of the IPv4 subnet.
+	SubnetCleanupFinalizer = "kubermatic.k8c.io/cleanup-openstack-subnet-v2"
+	// IPv6SubnetCleanupFinalizer will instruct the deletion of the IPv6 subnet.
+	IPv6SubnetCleanupFinalizer = "kubermatic.k8c.io/cleanup-openstack-subnet-ipv6"
+	// RouterCleanupFinalizer will instruct the deletion of the router.
+	RouterCleanupFinalizer = "kubermatic.k8c.io/cleanup-openstack-router-v2"
+	// RouterSubnetLinkCleanupFinalizer will instruct the deletion of the link between the router and the IPv4 subnet.
+	RouterSubnetLinkCleanupFinalizer = "kubermatic.k8c.io/cleanup-openstack-router-subnet-link-v2"
+	// RouterIPv6SubnetLinkCleanupFinalizer will instruct the deletion of the link between the router and the IPv6 subnet.
+	RouterIPv6SubnetLinkCleanupFinalizer = "kubermatic.k8c.io/cleanup-openstack-router-subnet-link-ipv6"
+
+	// FloatingIPPoolIDAnnotation stores the ID of the floating IP pool (external network).
+	FloatingIPPoolIDAnnotation = "kubermatic.k8c.io/openstack-floating-ip-pool-id"
+
+	// LoadBalancerFloatingIPPoolIDAnnotation stores the ID of the floating IP pool
+	// to be used for LoadBalancer floating IP allocation.
+	LoadBalancerFloatingIPPoolIDAnnotation = "kubermatic.k8c.io/openstack-loadbalancer-floating-ip-pool-id"
 )
 
-type getClientFunc func(cluster kubermaticv1.CloudSpec, dc *kubermaticv1.DatacenterSpecOpenstack, secretKeySelector provider.SecretKeySelectorValueFunc, caBundle *x509.CertPool) (*gophercloud.ServiceClient, error)
+type getClientFunc func(ctx context.Context, cluster kubermaticv1.CloudSpec, dc *kubermaticv1.DatacenterSpecOpenstack, secretKeySelector provider.SecretKeySelectorValueFunc, caBundle *x509.CertPool) (*gophercloud.ServiceClient, error)
 
-// Provider is a struct that implements CloudProvider interface
+// Provider is a struct that implements CloudProvider interface.
 type Provider struct {
 	dc                *kubermaticv1.DatacenterSpecOpenstack
 	secretKeySelector provider.SecretKeySelectorValueFunc
@@ -88,20 +95,44 @@ func NewCloudProvider(
 	}, nil
 }
 
-// DefaultCloudSpec adds defaults to the cloud spec
-func (os *Provider) DefaultCloudSpec(spec *kubermaticv1.CloudSpec) error {
+var _ provider.ReconcilingCloudProvider = &Provider{}
+
+// DefaultCloudSpec adds defaults to the cloud spec.
+func (os *Provider) DefaultCloudSpec(ctx context.Context, spec *kubermaticv1.ClusterSpec) error {
+	if spec.Cloud.Openstack == nil {
+		return errors.New("no Openstack cloud spec found")
+	}
+
+	if spec.Cloud.Openstack.NodePortsAllowedIPRanges == nil {
+		switch spec.ClusterNetwork.IPFamily {
+		case kubermaticv1.IPFamilyIPv4:
+			spec.Cloud.Openstack.NodePortsAllowedIPRanges = &kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{resources.IPv4MatchAnyCIDR},
+			}
+		case kubermaticv1.IPFamilyDualStack:
+			spec.Cloud.Openstack.NodePortsAllowedIPRanges = &kubermaticv1.NetworkRanges{
+				CIDRBlocks: []string{resources.IPv4MatchAnyCIDR, resources.IPv6MatchAnyCIDR},
+			}
+		}
+	}
+
+	spec.Cloud.Openstack.CinderTopologyEnabled = os.dc.CSICinderTopologyEnabled
 	return nil
 }
 
-// ValidateCloudSpec validates the given CloudSpec
-func (os *Provider) ValidateCloudSpec(spec kubermaticv1.CloudSpec) error {
-	netClient, err := os.getClientFunc(spec, os.dc, os.secretKeySelector, os.caBundle)
+func (os *Provider) ClusterNeedsReconciling(cluster *kubermaticv1.Cluster) bool {
+	return false
+}
+
+// ValidateCloudSpec validates the given CloudSpec.
+func (os *Provider) ValidateCloudSpec(ctx context.Context, spec kubermaticv1.CloudSpec) error {
+	netClient, err := os.getClientFunc(ctx, spec, os.dc, os.secretKeySelector, os.caBundle)
 	if err != nil {
 		return err
 	}
 
 	if spec.Openstack.SecurityGroups != "" {
-		if err := validateSecurityGroupsExist(netClient, strings.Split(spec.Openstack.SecurityGroups, ",")); err != nil {
+		if err := validateSecurityGroupExists(netClient, spec.Openstack.SecurityGroups); err != nil {
 			return err
 		}
 	}
@@ -109,13 +140,13 @@ func (os *Provider) ValidateCloudSpec(spec kubermaticv1.CloudSpec) error {
 	if spec.Openstack.Network != "" {
 		network, err := getNetworkByName(netClient, spec.Openstack.Network, false)
 		if err != nil {
-			return fmt.Errorf("failed to get network %q: %v", spec.Openstack.Network, err)
+			return fmt.Errorf("failed to get network %q: %w", spec.Openstack.Network, err)
 		}
 
 		// If we're going to create a subnet in an existing network,
 		// let's check whether any existing subnets collide with our range.
 		if spec.Openstack.SubnetID == "" {
-			if err = validateExistingSubnetOverlap(network.ID, netClient); err != nil {
+			if err = validateExistingSubnetOverlap(network.ID, spec.Openstack.SubnetCIDR, netClient); err != nil {
 				return err
 			}
 		}
@@ -124,16 +155,36 @@ func (os *Provider) ValidateCloudSpec(spec kubermaticv1.CloudSpec) error {
 	if spec.Openstack.FloatingIPPool != "" {
 		_, err := getNetworkByName(netClient, spec.Openstack.FloatingIPPool, true)
 		if err != nil {
-			return fmt.Errorf("failed to get floating ip pool %q: %v", spec.Openstack.FloatingIPPool, err)
+			return fmt.Errorf("failed to get floating ip pool %q: %w", spec.Openstack.FloatingIPPool, err)
+		}
+	}
+
+	if spec.Openstack.LoadBalancerFloatingIPPool != "" {
+		_, err := getNetworkByName(netClient, spec.Openstack.LoadBalancerFloatingIPPool, true)
+		if err != nil {
+			return fmt.Errorf("failed to get load balancer floating ip pool %q: %w", spec.Openstack.LoadBalancerFloatingIPPool, err)
+		}
+	}
+
+	if spec.Openstack.IPv6SubnetPool != "" {
+		subnetPool, err := getSubnetPoolByName(netClient, spec.Openstack.IPv6SubnetPool)
+		if err != nil {
+			return fmt.Errorf("failed to get subnet pool %q: %w", spec.Openstack.IPv6SubnetPool, err)
+		}
+		if subnetPool.IPversion != 6 {
+			return fmt.Errorf("provided IPv6 subnet pool %q has incorrect IP version: %d", spec.Openstack.IPv6SubnetPool, subnetPool.IPversion)
 		}
 	}
 
 	return nil
 }
 
-// validateExistingSubnetOverlap checks whether any subnets in the given network overlap with the default subnet CIDR
-func validateExistingSubnetOverlap(networkID string, netClient *gophercloud.ServiceClient) error {
-	_, defaultCIDR, err := net.ParseCIDR(subnetCIDR)
+// validateExistingSubnetOverlap checks whether any subnets in the given network overlap with the default subnet CIDR.
+func validateExistingSubnetOverlap(networkID, assignedSubnetCIDR string, netClient *gophercloud.ServiceClient) error {
+	if assignedSubnetCIDR == "" {
+		assignedSubnetCIDR = subnetCIDR
+	}
+	_, defaultCIDR, err := net.ParseCIDR(assignedSubnetCIDR)
 	if err != nil {
 		return err
 	}
@@ -153,7 +204,7 @@ func validateExistingSubnetOverlap(networkID string, netClient *gophercloud.Serv
 
 			// do the CIDRs overlap?
 			if currentCIDR.Contains(defaultCIDR.IP) || defaultCIDR.Contains(currentCIDR.IP) {
-				return false, fmt.Errorf("existing subnetwork %q holds a CIDR %q which overlaps with default CIDR %q", sn.Name, sn.CIDR, subnetCIDR)
+				return false, fmt.Errorf("existing subnetwork %q holds a CIDR %q which overlaps with default CIDR %q", sn.Name, sn.CIDR, assignedSubnetCIDR)
 			}
 		}
 
@@ -162,179 +213,474 @@ func validateExistingSubnetOverlap(networkID string, netClient *gophercloud.Serv
 }
 
 // InitializeCloudProvider initializes a cluster, in particular
-// creates security group and network configuration
-func (os *Provider) InitializeCloudProvider(cluster *kubermaticv1.Cluster, update provider.ClusterUpdater) (*kubermaticv1.Cluster, error) {
+// creates security group and network configuration.
+func (os *Provider) InitializeCloudProvider(ctx context.Context, cluster *kubermaticv1.Cluster, update provider.ClusterUpdater) (*kubermaticv1.Cluster, error) {
+	return os.reconcileCluster(ctx, cluster, update, false)
+}
 
-	netClient, err := os.getClientFunc(cluster.Spec.Cloud, os.dc, os.secretKeySelector, os.caBundle)
+// ReconcileCluster reconcile the cluster resources
+// reconcile network, security group, subnets, routers and attach routers to subnet.
+func (os *Provider) ReconcileCluster(ctx context.Context, cluster *kubermaticv1.Cluster, update provider.ClusterUpdater) (*kubermaticv1.Cluster, error) {
+	return os.reconcileCluster(ctx, cluster, update, true)
+}
+
+func (os *Provider) reconcileCluster(ctx context.Context, cluster *kubermaticv1.Cluster, update provider.ClusterUpdater, force bool) (*kubermaticv1.Cluster, error) {
+	netClient, err := os.getClientFunc(ctx, cluster.Spec.Cloud, os.dc, os.secretKeySelector, os.caBundle)
 	if err != nil {
 		return nil, err
 	}
 
-	var routerID string
-	var finalizers []string
-	// if security group has to be created add the corresponding finalizer.
-	if cluster.Spec.Cloud.Openstack.SecurityGroups == "" {
-		finalizers = append(finalizers, SecurityGroupCleanupFinalizer)
-	}
-	// If network has to be created add associated finalizer.
-	if cluster.Spec.Cloud.Openstack.Network == "" {
-		finalizers = append(finalizers, NetworkCleanupFinalizer)
-	}
-	// If subnet has to be created, router and router port should be
-	// created too thus we add the finalizers.
-	if cluster.Spec.Cloud.Openstack.SubnetID == "" {
-		finalizers = append(finalizers, SubnetCleanupFinalizer, RouterCleanupFinalizer, RouterSubnetLinkCleanupFinalizer)
-	} else if cluster.Spec.Cloud.Openstack.RouterID == "" {
-		var err error
-		routerID, err = getRouterIDForSubnet(netClient, cluster.Spec.Cloud.Openstack.SubnetID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to verify that the subnet '%s' has a router attached: %v", cluster.Spec.Cloud.Openstack.SubnetID, err)
-		}
-		// Subnet exists but we need to create the router
-		if routerID == "" {
-			finalizers = append(finalizers, RouterCleanupFinalizer, RouterSubnetLinkCleanupFinalizer)
-		}
-	}
-
-	// We start by adding the finalizers, note that this is safe because the
-	// clean-up is idempotent, if the cluster is deleted when resources associated
-	// to the finalizer are not created yet, it does not fail.
-	// The reason behind is that we have several controllers adding finalizers
-	// to the Cluster resource at the moment, and to avoid race conditions we
-	// need to use optimistic locking and return immediately in case of
-	// conflicts to retry later.
-	if len(finalizers) > 0 {
-		cluster, err = update(cluster.Name, func(cluster *kubermaticv1.Cluster) {
-			kubernetes.AddFinalizer(cluster, finalizers...)
-		}, provider.UpdaterOptionOptimisticLock)
-		if err != nil {
-			return nil, fmt.Errorf("failed to add finalizers: %w", err)
-		}
-	}
-
-	if cluster.Spec.Cloud.Openstack.FloatingIPPool == "" {
-		extNetwork, err := getExternalNetwork(netClient)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get external network: %v", err)
-		}
-		cluster, err = update(cluster.Name, func(cluster *kubermaticv1.Cluster) {
-			cluster.Spec.Cloud.Openstack.FloatingIPPool = extNetwork.Name
-			// We're just searching for the floating ip pool here & don't create anything. Thus no need to create a finalizer
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to update cluster floating IP pool: %v", err)
-		}
-	}
-
-	if cluster.Spec.Cloud.Openstack.SecurityGroups == "" {
-		lowPort, highPort := resources.NewTemplateDataBuilder().
-			WithNodePortRange(cluster.Spec.ComponentsOverride.Apiserver.NodePortRange).
-			WithCluster(cluster).
-			Build().
-			NodePorts()
-
-		req := createKubermaticSecurityGroupRequest{
-			clusterName: cluster.Name,
-			lowPort:     lowPort,
-			highPort:    highPort,
-		}
-
-		secGroupName, err := createKubermaticSecurityGroup(netClient, req)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create the kubermatic security group: %v", err)
-		}
-		cluster, err = update(cluster.Name, func(cluster *kubermaticv1.Cluster) {
-			cluster.Spec.Cloud.Openstack.SecurityGroups = secGroupName
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to add security group cleanup finalizer: %v", err)
-		}
-	}
-
-	if cluster.Spec.Cloud.Openstack.Network == "" {
-		network, err := createKubermaticNetwork(netClient, cluster.Name)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create the kubermatic network: %v", err)
-		}
-		cluster, err = update(cluster.Name, func(cluster *kubermaticv1.Cluster) {
-			cluster.Spec.Cloud.Openstack.Network = network.Name
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to add network cleanup finalizer: %v", err)
-		}
-	}
-
-	network, err := getNetworkByName(netClient, cluster.Spec.Cloud.Openstack.Network, false)
+	// Reconciling the external Network
+	// By default, the same floating IP pool used for machines and LBs.
+	// Optionally, a dedicated floating IP pool can be specified for LBs, to ensure machines and LBs
+	// will use separate floating IP pools.
+	// We don't need the usual if conditional here because the reconcile function doesn't
+	// create anything.
+	cluster, err = reconcileExtNetwork(ctx, netClient, cluster, update)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get network '%s': %v", cluster.Spec.Cloud.Openstack.Network, err)
+		return nil, err
 	}
 
-	if cluster.Spec.Cloud.Openstack.SubnetID == "" {
-		subnet, err := createKubermaticSubnet(netClient, cluster.Name, network.ID, os.dc.DNSServers)
+	// Reconciling the Network
+	if force || cluster.Spec.Cloud.Openstack.Network == "" {
+		cluster, err = reconcileNetwork(ctx, netClient, cluster, update)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create the kubermatic subnet: %v", err)
+			return nil, err
 		}
+	}
 
-		cluster, err = update(cluster.Name, func(cluster *kubermaticv1.Cluster) {
-			cluster.Spec.Cloud.Openstack.SubnetID = subnet.ID
-		})
+	// Reconcile the security group(s)
+	if force || cluster.Spec.Cloud.Openstack.SecurityGroups == "" {
+		cluster, err = os.reconcileSecurityGroups(ctx, netClient, cluster, update)
 		if err != nil {
-			return nil, fmt.Errorf("failed to add subnet cleanup finalizer: %v", err)
+			return nil, err
 		}
 	}
 
-	if cluster.Spec.Cloud.Openstack.RouterID == "" {
-		if routerID == "" {
-			// No Router exists -> Create a router
-			router, err := createKubermaticRouter(netClient, cluster.Name, cluster.Spec.Cloud.Openstack.FloatingIPPool)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create the kubermatic router: %v", err)
-			}
-			cluster, err = update(cluster.Name, func(cluster *kubermaticv1.Cluster) {
-				cluster.Spec.Cloud.Openstack.RouterID = router.ID
-			})
-			if err != nil {
-				return nil, fmt.Errorf("failed to add router cleanup finalizer: %v", err)
-			}
-		} else {
-			// A router already exists -> Reuse it but don't clean it up
-			cluster, err = update(cluster.Name, func(cluster *kubermaticv1.Cluster) {
-				cluster.Spec.Cloud.Openstack.RouterID = routerID
-			})
-			if err != nil {
-				return nil, fmt.Errorf("failed to add router ID to cluster: %v", err)
-			}
+	// Reconciling the subnets. All machines will live in one dedicated subnet.
+	if force || cluster.Spec.Cloud.Openstack.SubnetID == "" || cluster.Spec.Cloud.Openstack.IPv6SubnetID == "" {
+		network, err := getNetworkByName(netClient, cluster.Spec.Cloud.Openstack.Network, false)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get network '%s': %w", cluster.Spec.Cloud.Openstack.Network, err)
+		}
+		cluster, err = reconcileIPv4Subnet(ctx, netClient, cluster, update, network.ID, os.dc.DNSServers)
+		if err != nil {
+			return nil, err
+		}
+		cluster, err = reconcileIPv6Subnet(ctx, netClient, cluster, update, network.ID, os.dc.DNSServers)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	// We only attach the router to the subnet if CloudProviderInfrastructure
-	// health status is not up, meaning that there was no successful
-	// reconciliations so far. This is to avoid hitting OpenStack API at each
-	// iteration.
-	// TODO: this is terrible, find a better way.
-	if cluster.Status.ExtendedHealth.CloudProviderInfrastructure != kubermaticv1.HealthStatusUp {
-		if _, err = attachSubnetToRouter(netClient, cluster.Spec.Cloud.Openstack.SubnetID, cluster.Spec.Cloud.Openstack.RouterID); err != nil {
-			return nil, fmt.Errorf("failed to attach subnet to router: %v", err)
+	if !kubernetes.HasAnnotationTrue(cluster, kubermaticv1.SkipRouterReconciliationAnnotation) {
+		if force || cluster.Spec.Cloud.Openstack.RouterID == "" {
+			cluster, err = reconcileRouter(ctx, netClient, cluster, update)
+			if err != nil {
+				return nil, err
+			}
 		}
+	}
+	return cluster, nil
+}
+
+func reconcileNetwork(ctx context.Context, netClient *gophercloud.ServiceClient, cluster *kubermaticv1.Cluster, update provider.ClusterUpdater) (*kubermaticv1.Cluster, error) {
+	networkName := cluster.Spec.Cloud.Openstack.Network
+
+	// If the network name is set, check if it exists
+	if networkName != "" {
+		existingNetwork, err := getNetworkByName(netClient, networkName, false)
+		if err != nil {
+			if !isNotFoundErr(err) {
+				return nil, fmt.Errorf("failed to check for existing network: %w", err)
+			}
+		}
+		if existingNetwork != nil {
+			return cluster, nil
+		}
+	} else {
+		// If NetworkName not specified, Create network with name kubernetes-clusterid.
+		networkName = resourceNamePrefix + cluster.Name
+	}
+
+	cluster, err := update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+		kubernetes.AddFinalizer(cluster, NetworkCleanupFinalizer)
+		cluster.Spec.Cloud.Openstack.Network = networkName
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to update network cluster: %w", err)
+	}
+
+	_, err = createUserClusterNetwork(netClient, networkName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create the network: %w", err)
 	}
 
 	return cluster, nil
 }
 
+func reconcileExtNetwork(ctx context.Context, netClient *gophercloud.ServiceClient, cluster *kubermaticv1.Cluster, update provider.ClusterUpdater) (*kubermaticv1.Cluster, error) {
+	var (
+		err          error
+		extNetwork   *NetworkWithExternalExt
+		lbExtNetwork *NetworkWithExternalExt
+	)
+
+	if cluster.Spec.Cloud.Openstack.FloatingIPPool == "" {
+		// Fetch the default external network if no floating IP pool was provided.
+		extNetwork, err = getDefaultExternalNetwork(netClient)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get external network for floating IP pool: %w", err)
+		}
+	} else {
+		// Fetch the configured external network by name if a floating IP pool is provided.
+		extNetwork, err = getNetworkByName(netClient, cluster.Spec.Cloud.Openstack.FloatingIPPool, true)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get external network for floating IP pool by name: %w", err)
+		}
+	}
+
+	hasLBFloatingIPPool := false
+	if cluster.Spec.Cloud.Openstack.LoadBalancerFloatingIPPool != "" {
+		lbExtNetwork, err = getNetworkByName(netClient, cluster.Spec.Cloud.Openstack.LoadBalancerFloatingIPPool, true)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get external network for load balancer floating IP pool by name: %w", err)
+		}
+
+		hasLBFloatingIPPool = true
+	}
+
+	// We're just searching for the floating ip pool here & don't create anything. Thus no need to create a finalizer.
+	cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+		cluster.Spec.Cloud.Openstack.FloatingIPPool = extNetwork.Name
+
+		if cluster.Annotations == nil {
+			cluster.Annotations = make(map[string]string)
+		}
+
+		cluster.Annotations[FloatingIPPoolIDAnnotation] = extNetwork.ID
+		// by default, the same floating IP pool is used for machines and LBs.
+		cluster.Annotations[LoadBalancerFloatingIPPoolIDAnnotation] = extNetwork.ID
+
+		if hasLBFloatingIPPool && lbExtNetwork != nil {
+			cluster.Spec.Cloud.Openstack.LoadBalancerFloatingIPPool = lbExtNetwork.Name
+			cluster.Annotations[LoadBalancerFloatingIPPoolIDAnnotation] = lbExtNetwork.ID
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to update cluster floating IP pool: %w", err)
+	}
+
+	return cluster, err
+}
+
+func (os *Provider) reconcileSecurityGroups(ctx context.Context, netClient *gophercloud.ServiceClient, cluster *kubermaticv1.Cluster, update provider.ClusterUpdater) (*kubermaticv1.Cluster, error) {
+	securityGroup := cluster.Spec.Cloud.Openstack.SecurityGroups
+
+	// automatically create and fill-in the default security group if none was specified
+	if securityGroup == "" {
+		securityGroup = resourceNamePrefix + cluster.Name
+	}
+
+	ipv4Network := cluster.IsIPv4Only() || cluster.IsDualStack()
+	ipv6Network := cluster.IsIPv6Only() || cluster.IsDualStack()
+
+	ipRanges := resources.GetNodePortsAllowedIPRanges(cluster, cluster.Spec.Cloud.Openstack.NodePortsAllowedIPRanges, cluster.Spec.Cloud.Openstack.NodePortsAllowedIPRange, os.dc.NodePortsAllowedIPRanges)
+
+	lowPort, highPort := resources.NewTemplateDataBuilder().
+		WithNodePortRange(cluster.Spec.ComponentsOverride.Apiserver.NodePortRange).
+		WithCluster(cluster).
+		Build().
+		NodePorts()
+
+	// for each security group, ensure that it exists
+	err := validateSecurityGroupExists(netClient, securityGroup)
+	if err != nil {
+		if isNotFoundErr(err) {
+			// group does not yet exist, so we create it
+			req := securityGroupSpec{
+				name:           securityGroup,
+				ipv4Rules:      ipv4Network,
+				ipv6Rules:      ipv6Network,
+				lowPort:        lowPort,
+				highPort:       highPort,
+				nodePortsCIDRs: ipRanges,
+			}
+
+			_, err = ensureSecurityGroup(netClient, req)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create security group: %w", err)
+			}
+
+			cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+				kubernetes.AddFinalizer(cluster, SecurityGroupCleanupFinalizer)
+			})
+			if err != nil {
+				return nil, fmt.Errorf("failed to add security group finalizer: %w", err)
+			}
+		} else {
+			return cluster, fmt.Errorf("failed to check security group: %w", err)
+		}
+	}
+
+	cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+		cluster.Spec.Cloud.Openstack.SecurityGroups = securityGroup
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to update security group in cluster: %w", err)
+	}
+
+	return cluster, nil
+}
+
+func reconcileIPv6Subnet(ctx context.Context, netClient *gophercloud.ServiceClient, cluster *kubermaticv1.Cluster, update provider.ClusterUpdater, network string, dnservers []string) (*kubermaticv1.Cluster, error) {
+	ipv6Network := cluster.IsIPv6Only() || cluster.IsDualStack()
+	if ipv6Network {
+		if cluster.Spec.Cloud.Openstack.IPv6SubnetID != "" {
+			// The Subnet ID is specified, try to find the subnet by ID
+			_, err := getSubnetByID(netClient, cluster.Spec.Cloud.Openstack.IPv6SubnetID)
+			if err != nil {
+				if !isNotFoundErr(err) {
+					return nil, fmt.Errorf("failed to get subnet by ID: %w", err)
+				}
+			} else {
+				return cluster, nil
+			}
+		}
+
+		// Subnet not found by ID, try finding by name
+		subnet, err := getSubnetByName(netClient, resourceNamePrefix+cluster.Name+"-ipv6")
+		if err != nil {
+			if !isNotFoundErr(err) {
+				return nil, fmt.Errorf("failed to get subnet by name: %w", err)
+			}
+		} else {
+			// Subnet found by name, update the cluster spec with the found subnet ID and return
+			// Update the cluster spec with the new subnet ID
+			cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+				cluster.Spec.Cloud.Openstack.IPv6SubnetID = subnet.ID
+			})
+			if err != nil {
+				return nil, fmt.Errorf("failed to update IPv6 subnet to the cluster: %w", err)
+			}
+			return cluster, nil
+		}
+		// At this point, either the SubnetID was empty, or the specified subnet was not found by ID or name
+		// Proceed to create a new subnet
+		subnet, err = createIPv6Subnet(netClient, cluster.Name, network, cluster.Spec.Cloud.Openstack.IPv6SubnetPool, cluster.Spec.Cloud.Openstack.IPv6SubnetCIDR, dnservers)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create the IPv6 subnet: %w", err)
+		}
+		cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+			kubernetes.AddFinalizer(cluster, IPv6SubnetCleanupFinalizer)
+			cluster.Spec.Cloud.Openstack.IPv6SubnetID = subnet.ID
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to update IPv6 subnet ID: %w", err)
+		}
+	}
+	return cluster, nil
+}
+
+func reconcileIPv4Subnet(ctx context.Context, netClient *gophercloud.ServiceClient, cluster *kubermaticv1.Cluster, update provider.ClusterUpdater, network string, dnservers []string) (*kubermaticv1.Cluster, error) {
+	ipv4Network := cluster.IsIPv4Only() || cluster.IsDualStack()
+
+	if ipv4Network {
+		if cluster.Spec.Cloud.Openstack.SubnetID != "" {
+			// The Subnet ID is specified, try to find the subnet by ID
+			_, err := getSubnetByID(netClient, cluster.Spec.Cloud.Openstack.SubnetID)
+			if err != nil {
+				if !isNotFoundErr(err) {
+					return nil, fmt.Errorf("failed to get subnet by ID: %w", err)
+				}
+			} else {
+				// Subnet found by ID, no action needed, return the cluster
+				return cluster, nil
+			}
+		}
+
+		// Subnet not found by ID, try finding by name
+		subnet, err := getSubnetByName(netClient, resourceNamePrefix+cluster.Name)
+		if err != nil {
+			if !isNotFoundErr(err) {
+				return nil, fmt.Errorf("failed to get subnet by name: %w", err)
+			}
+		} else {
+			// Subnet found by name, update the cluster spec with the found subnet ID and return
+			// Update the cluster spec with the new subnet ID
+			cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+				cluster.Spec.Cloud.Openstack.SubnetID = subnet.ID
+			})
+			if err != nil {
+				return nil, fmt.Errorf("failed to update IPv4 subnet to the cluster: %w", err)
+			}
+			return cluster, nil
+		}
+		// At this point, either the SubnetID was empty, or the specified subnet was not found by ID or name
+		// Proceed to create a new subnet
+		subnet, err = createSubnet(netClient, cluster.Name, network, cluster.Spec.Cloud.Openstack.SubnetAllocationPool, cluster.Spec.Cloud.Openstack.SubnetCIDR, dnservers)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create the IPv4 subnet: %w", err)
+		}
+
+		// Update the cluster spec with the new subnet ID
+		cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+			kubernetes.AddFinalizer(cluster, SubnetCleanupFinalizer)
+			cluster.Spec.Cloud.Openstack.SubnetID = subnet.ID
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to update IPv4 subnet to the cluster: %w", err)
+		}
+	}
+	return cluster, nil
+}
+
+func reconcileRouter(ctx context.Context, netClient *gophercloud.ServiceClient, cluster *kubermaticv1.Cluster, update provider.ClusterUpdater) (*kubermaticv1.Cluster, error) {
+	if cluster.Spec.Cloud.Openstack.RouterID != "" {
+		// Check if the router exists
+		router, err := getRouterByID(netClient, cluster.Spec.Cloud.Openstack.RouterID)
+		if err != nil {
+			if !isNotFoundErr(err) {
+				return nil, err
+			}
+		}
+		if router != nil {
+			// Router found, attach subnets if not already attached
+			err = attachSubnetsIfNeeded(ctx, netClient, cluster, update)
+			return cluster, err
+		}
+	}
+	// If RouterID is empty, try to find the router by name
+	router, err := getRouterByName(netClient, resourceNamePrefix+cluster.Name)
+	if err != nil {
+		if !isNotFoundErr(err) {
+			return nil, fmt.Errorf("failed to get router by name: %w", err)
+		}
+	} else if router != nil {
+		// Found an existing router by name, update the cluster spec with this RouterID
+		// Update the cluster spec with the new router ID
+		cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+			cluster.Spec.Cloud.Openstack.RouterID = router.ID
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to update RouterID in the cluster spec: %w", err)
+		}
+		err = attachSubnetsIfNeeded(ctx, netClient, cluster, update)
+		return cluster, err
+	}
+	var routerID string
+	// if SubnetID is provided but RouterID not, try to retrieve RouterID
+	if cluster.Spec.Cloud.Openstack.SubnetID != "" {
+		var err error
+		routerID, err = getRouterIDForSubnet(netClient, cluster.Spec.Cloud.Openstack.SubnetID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to verify that the subnet '%s' has a router attached: %w", cluster.Spec.Cloud.Openstack.SubnetID, err)
+		}
+	}
+	if cluster.Spec.Cloud.Openstack.IPv6SubnetID != "" && routerID == "" {
+		var err error
+		routerID, err = getRouterIDForSubnet(netClient, cluster.Spec.Cloud.Openstack.IPv6SubnetID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to verify that the subnet '%s' has a router attached: %w", cluster.Spec.Cloud.Openstack.IPv6SubnetID, err)
+		}
+	}
+	if routerID != "" {
+		if isManagedRouter(netClient, routerID) {
+			err := ownTheRouter(netClient, routerID, cluster.Name)
+			if err != nil {
+				return nil, fmt.Errorf("failed to add cluster %s as owner to router %s: %w", cluster.Name, routerID, err)
+			}
+			cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+				kubernetes.AddFinalizer(cluster, RouterCleanupFinalizer)
+			})
+			if err != nil {
+				return nil, fmt.Errorf("failed to add finalizer %s to the cluster %s: %w", RouterCleanupFinalizer, cluster.Name, err)
+			}
+		}
+		// Update the cluster spec with the new router ID
+		cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+			cluster.Spec.Cloud.Openstack.RouterID = routerID
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to update RouterID in the cluster spec: %w", err)
+		}
+		return cluster, nil
+	}
+	// Router not found by name, create a new router
+	router, err = createRouter(netClient, cluster.Name, cluster.Spec.Cloud.Openstack.FloatingIPPool)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create a new router: %w", err)
+	}
+
+	// Update the cluster spec with the new router ID
+	cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+		kubernetes.AddFinalizer(cluster, RouterCleanupFinalizer)
+		cluster.Spec.Cloud.Openstack.RouterID = router.ID
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to update RouterID in the cluster spec: %w", err)
+	}
+
+	// Attach the new router to subnets
+	err = attachSubnetsIfNeeded(ctx, netClient, cluster, update)
+
+	return cluster, err
+}
+
+func attachSubnetsIfNeeded(ctx context.Context, netClient *gophercloud.ServiceClient, cluster *kubermaticv1.Cluster, update provider.ClusterUpdater) error {
+	// Check if the router is already attached to the IPv4 subnet and attach to missing subnet if necessary
+	if cluster.Spec.Cloud.Openstack.SubnetID != "" {
+		err := linkSubnetToRouter(ctx, netClient, cluster, cluster.Spec.Cloud.Openstack.SubnetID, cluster.Spec.Cloud.Openstack.RouterID, RouterSubnetLinkCleanupFinalizer, update)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Check if the router is already attached to the IPv6 subnetand attach to missing subnet if necessary
+	if cluster.Spec.Cloud.Openstack.IPv6SubnetID != "" {
+		err := linkSubnetToRouter(ctx, netClient, cluster, cluster.Spec.Cloud.Openstack.IPv6SubnetID, cluster.Spec.Cloud.Openstack.RouterID, RouterIPv6SubnetLinkCleanupFinalizer, update)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func linkSubnetToRouter(ctx context.Context, netClient *gophercloud.ServiceClient, cluster *kubermaticv1.Cluster, subnetID string, routerID string, finalizer string, update provider.ClusterUpdater) error {
+	var ipAttached bool
+	router, err := getRouterIDForSubnet(netClient, subnetID)
+	ipAttached = err == nil && router != ""
+	if !ipAttached {
+		_, err := attachSubnetToRouter(netClient, subnetID, routerID)
+		if err != nil {
+			return err
+		}
+		// Add the Link finalizer
+		_, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
+			kubernetes.AddFinalizer(cluster, finalizer)
+		})
+		if err != nil {
+			return fmt.Errorf("failed to add %s in the cluster spec: %w", finalizer, err)
+		}
+	}
+
+	return nil
+}
+
 // CleanUpCloudProvider does the clean-up in particular:
-// removes security group and network configuration
-func (os *Provider) CleanUpCloudProvider(cluster *kubermaticv1.Cluster, update provider.ClusterUpdater) (*kubermaticv1.Cluster, error) {
-	netClient, err := os.getClientFunc(cluster.Spec.Cloud, os.dc, os.secretKeySelector, os.caBundle)
+// removes security group and network configuration.
+func (os *Provider) CleanUpCloudProvider(ctx context.Context, cluster *kubermaticv1.Cluster, update provider.ClusterUpdater) (*kubermaticv1.Cluster, error) {
+	netClient, err := os.getClientFunc(ctx, cluster.Spec.Cloud, os.dc, os.secretKeySelector, os.caBundle)
 	if err != nil {
 		return nil, err
 	}
 
 	if kubernetes.HasFinalizer(cluster, SecurityGroupCleanupFinalizer) {
-		for _, g := range strings.Split(cluster.Spec.Cloud.Openstack.SecurityGroups, ",") {
-			if err := deleteSecurityGroup(netClient, strings.TrimSpace(g)); err != nil {
-				if !isNotFoundErr(err) {
-					return nil, fmt.Errorf("failed to delete security group %q: %v", g, err)
-				}
+		sg := cluster.Spec.Cloud.Openstack.SecurityGroups
+		if err := deleteSecurityGroup(netClient, sg); err != nil {
+			if !isNotFoundErr(err) {
+				return nil, fmt.Errorf("failed to delete security group %q: %w", sg, err)
 			}
 		}
 	}
@@ -342,7 +688,15 @@ func (os *Provider) CleanUpCloudProvider(cluster *kubermaticv1.Cluster, update p
 	if kubernetes.HasFinalizer(cluster, RouterSubnetLinkCleanupFinalizer) || kubernetes.HasFinalizer(cluster, OldNetworkCleanupFinalizer) {
 		if _, err = detachSubnetFromRouter(netClient, cluster.Spec.Cloud.Openstack.SubnetID, cluster.Spec.Cloud.Openstack.RouterID); err != nil {
 			if !isNotFoundErr(err) {
-				return nil, fmt.Errorf("failed to detach subnet from router: %v", err)
+				return nil, fmt.Errorf("failed to detach subnet from router: %w", err)
+			}
+		}
+	}
+
+	if kubernetes.HasFinalizer(cluster, RouterIPv6SubnetLinkCleanupFinalizer) {
+		if _, err = detachSubnetFromRouter(netClient, cluster.Spec.Cloud.Openstack.IPv6SubnetID, cluster.Spec.Cloud.Openstack.RouterID); err != nil {
+			if !isNotFoundErr(err) {
+				return nil, fmt.Errorf("failed to detach subnet from router: %w", err)
 			}
 		}
 	}
@@ -350,7 +704,15 @@ func (os *Provider) CleanUpCloudProvider(cluster *kubermaticv1.Cluster, update p
 	if kubernetes.HasFinalizer(cluster, SubnetCleanupFinalizer) || kubernetes.HasFinalizer(cluster, OldNetworkCleanupFinalizer) {
 		if err := deleteSubnet(netClient, cluster.Spec.Cloud.Openstack.SubnetID); err != nil {
 			if !isNotFoundErr(err) {
-				return nil, fmt.Errorf("failed to delete subnet '%s': %v", cluster.Spec.Cloud.Openstack.SubnetID, err)
+				return nil, fmt.Errorf("failed to delete subnet '%s': %w", cluster.Spec.Cloud.Openstack.SubnetID, err)
+			}
+		}
+	}
+
+	if kubernetes.HasFinalizer(cluster, IPv6SubnetCleanupFinalizer) {
+		if err := deleteSubnet(netClient, cluster.Spec.Cloud.Openstack.IPv6SubnetID); err != nil {
+			if !isNotFoundErr(err) {
+				return nil, fmt.Errorf("failed to delete subnet '%s': %w", cluster.Spec.Cloud.Openstack.IPv6SubnetID, err)
 			}
 		}
 	}
@@ -358,32 +720,33 @@ func (os *Provider) CleanUpCloudProvider(cluster *kubermaticv1.Cluster, update p
 	if kubernetes.HasFinalizer(cluster, NetworkCleanupFinalizer) || kubernetes.HasFinalizer(cluster, OldNetworkCleanupFinalizer) {
 		if err = deleteNetworkByName(netClient, cluster.Spec.Cloud.Openstack.Network); err != nil {
 			if !isNotFoundErr(err) {
-				return nil, fmt.Errorf("failed to delete network '%s': %v", cluster.Spec.Cloud.Openstack.Network, err)
+				return nil, fmt.Errorf("failed to delete network '%s': %w", cluster.Spec.Cloud.Openstack.Network, err)
 			}
 		}
 	}
 
+	// Handle the router deletion.
 	if kubernetes.HasFinalizer(cluster, RouterCleanupFinalizer) || kubernetes.HasFinalizer(cluster, OldNetworkCleanupFinalizer) {
-		if err = deleteRouter(netClient, cluster.Spec.Cloud.Openstack.RouterID); err != nil {
-			if !isNotFoundErr(err) {
-				return nil, fmt.Errorf("failed to delete router '%s': %v", cluster.Spec.Cloud.Openstack.RouterID, err)
-			}
+		if err = handleRouterDeletion(netClient, cluster); err != nil {
+			return nil, err
 		}
 	}
 
 	// Relying on the idempotence of the clean-up steps we remove all finalizers in
 	// one shot only when the clean-up is completed.
-	cluster, err = update(cluster.Name, func(cluster *kubermaticv1.Cluster) {
+	cluster, err = update(ctx, cluster.Name, func(cluster *kubermaticv1.Cluster) {
 		kubernetes.RemoveFinalizer(
 			cluster,
 			SecurityGroupCleanupFinalizer,
 			RouterSubnetLinkCleanupFinalizer,
+			RouterIPv6SubnetLinkCleanupFinalizer,
 			SubnetCleanupFinalizer,
+			IPv6SubnetCleanupFinalizer,
 			NetworkCleanupFinalizer,
 			RouterCleanupFinalizer,
 			OldNetworkCleanupFinalizer,
 		)
-	}, provider.UpdaterOptionOptimisticLock)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -391,80 +754,26 @@ func (os *Provider) CleanUpCloudProvider(cluster *kubermaticv1.Cluster, update p
 	return cluster, nil
 }
 
-// GetFlavors lists available flavors for the given CloudSpec.DatacenterName and OpenstackSpec.Region
-func GetFlavors(authURL, region string, credentials *resources.OpenstackCredentials, caBundle *x509.CertPool) ([]osflavors.Flavor, error) {
-	authClient, err := getAuthClient(authURL, credentials, caBundle)
+// Handle the router deletion.
+func handleRouterDeletion(netClient *gophercloud.ServiceClient, cluster *kubermaticv1.Cluster) error {
+	var err error
+	routerID := cluster.Spec.Cloud.Openstack.RouterID
+	err = removerRouterOwnership(netClient, routerID, cluster.Name)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("failed to remove cluster %s ownership from router %s: %w", cluster.Name, routerID, err)
 	}
-	flavors, err := getFlavors(authClient, region)
+	owners, err := getRouterOwners(netClient, routerID)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("failed to get router owners (routerId: %s) : %w", routerID, err)
 	}
-
-	return flavors, nil
-}
-
-// GetTenants lists all available tenents for the given CloudSpec.DatacenterName
-func GetTenants(authURL, region string, credentials *resources.OpenstackCredentials, caBundle *x509.CertPool) ([]osprojects.Project, error) {
-	authClient, err := getAuthClient(authURL, credentials, caBundle)
-	if err != nil {
-		return nil, fmt.Errorf("couldn't get auth client: %v", err)
+	if len(owners) == 0 {
+		if err = deleteRouter(netClient, routerID); err != nil {
+			if !isNotFoundErr(err) {
+				return fmt.Errorf("failed to delete router '%s': %w", routerID, err)
+			}
+		}
 	}
-
-	tenants, err := getTenants(authClient, region)
-	if err != nil {
-		return nil, fmt.Errorf("couldn't get tenants for region %s: %v", region, err)
-	}
-
-	return tenants, nil
-}
-
-// GetNetworks lists all available networks for the given CloudSpec.DatacenterName
-func GetNetworks(authURL, region string, credentials *resources.OpenstackCredentials, caBundle *x509.CertPool) ([]NetworkWithExternalExt, error) {
-	authClient, err := getNetClient(authURL, region, credentials, caBundle)
-	if err != nil {
-		return nil, fmt.Errorf("couldn't get auth client: %v", err)
-	}
-
-	networks, err := getAllNetworks(authClient, osnetworks.ListOpts{})
-	if err != nil {
-		return nil, fmt.Errorf("couldn't get networks: %v", err)
-	}
-
-	return networks, nil
-}
-
-// GetSecurityGroups lists all available security groups for the given CloudSpec.DatacenterName
-func GetSecurityGroups(authURL, region string, credentials *resources.OpenstackCredentials, caBundle *x509.CertPool) ([]ossecuritygroups.SecGroup, error) {
-	netClient, err := getNetClient(authURL, region, credentials, caBundle)
-	if err != nil {
-		return nil, fmt.Errorf("couldn't get auth client: %v", err)
-	}
-
-	page, err := ossecuritygroups.List(netClient, ossecuritygroups.ListOpts{}).AllPages()
-	if err != nil {
-		return nil, fmt.Errorf("failed to list security groups: %v", err)
-	}
-	secGroups, err := ossecuritygroups.ExtractGroups(page)
-	if err != nil {
-		return nil, fmt.Errorf("failed to extract security groups: %v", err)
-	}
-	return secGroups, nil
-}
-
-// GetAvailabilityZones lists availability zones for the given CloudSpec.DatacenterName and OpenstackSpec.Region
-func GetAvailabilityZones(authURL, region string, credentials *resources.OpenstackCredentials, caBundle *x509.CertPool) ([]osavailabilityzones.AvailabilityZone, error) {
-	computeClient, err := getComputeClient(authURL, region, credentials, caBundle)
-	if err != nil {
-		return nil, err
-	}
-	availabilityZones, err := getAvailabilityZones(computeClient)
-	if err != nil {
-		return nil, err
-	}
-
-	return availabilityZones, nil
+	return nil
 }
 
 func getAuthClient(authURL string, credentials *resources.OpenstackCredentials, caBundle *x509.CertPool) (*gophercloud.ProviderClient, error) {
@@ -473,8 +782,8 @@ func getAuthClient(authURL string, credentials *resources.OpenstackCredentials, 
 		Username:                    credentials.Username,
 		Password:                    credentials.Password,
 		DomainName:                  credentials.Domain,
-		TenantName:                  credentials.Tenant,
-		TenantID:                    credentials.TenantID,
+		TenantName:                  credentials.Project,
+		TenantID:                    credentials.ProjectID,
 		ApplicationCredentialID:     credentials.ApplicationCredentialID,
 		ApplicationCredentialSecret: credentials.ApplicationCredentialSecret,
 		TokenID:                     credentials.Token,
@@ -498,7 +807,7 @@ func getAuthClient(authURL string, credentials *resources.OpenstackCredentials, 
 	return client, nil
 }
 
-func getNetClient(authURL, region string, credentials *resources.OpenstackCredentials, caBundle *x509.CertPool) (*gophercloud.ServiceClient, error) {
+func getNetClient(ctx context.Context, authURL, region string, credentials *resources.OpenstackCredentials, caBundle *x509.CertPool) (*gophercloud.ServiceClient, error) {
 	authClient, err := getAuthClient(authURL, credentials, caBundle)
 	if err != nil {
 		return nil, err
@@ -506,10 +815,8 @@ func getNetClient(authURL, region string, credentials *resources.OpenstackCreden
 
 	serviceClient, err := goopenstack.NewNetworkV2(authClient, gophercloud.EndpointOpts{Region: region})
 	if err != nil {
-		// this is special case for  services that span only one region.
-		//nolint:gosimple
-		//lint:ignore S1020 false positive, we must do the errcheck regardless of if its an ErrEndpointNotFound
-		if _, ok := err.(*gophercloud.ErrEndpointNotFound); ok {
+		// this is special case for services that span only one region.
+		if isEndpointNotFoundErr(err) {
 			serviceClient, err = goopenstack.NewNetworkV2(authClient, gophercloud.EndpointOpts{})
 			if err != nil {
 				return nil, err
@@ -518,137 +825,50 @@ func getNetClient(authURL, region string, credentials *resources.OpenstackCreden
 			return nil, err
 		}
 	}
+
+	serviceClient.Context = ctx
+
 	return serviceClient, err
 }
 
-func getComputeClient(authURL, region string, credentials *resources.OpenstackCredentials, caBundle *x509.CertPool) (*gophercloud.ServiceClient, error) {
-	authClient, err := getAuthClient(authURL, credentials, caBundle)
-	if err != nil {
-		return nil, err
+// ValidateCloudSpecUpdate verifies whether an update of cloud spec is valid and permitted.
+func (os *Provider) ValidateCloudSpecUpdate(_ context.Context, oldSpec kubermaticv1.CloudSpec, newSpec kubermaticv1.CloudSpec) error {
+	if oldSpec.Openstack == nil || newSpec.Openstack == nil {
+		return errors.New("'openstack' spec is empty")
 	}
 
-	serviceClient, err := goopenstack.NewComputeV2(authClient, gophercloud.EndpointOpts{Region: region})
-	if err != nil {
-		// this is special case for  services that span only one region.
-		//nolint:gosimple
-		//lint:ignore S1020 false positive, we must do the errcheck regardless of if its an ErrEndpointNotFound
-		if _, ok := err.(*gophercloud.ErrEndpointNotFound); ok {
-			serviceClient, err = goopenstack.NewComputeV2(authClient, gophercloud.EndpointOpts{})
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			return nil, err
+	// we validate that a couple of resources are not changed.
+	// the exception being the provider itself updating it in case the field
+	// was left empty to dynamically generate resources.
+
+	if oldSpec.Openstack.Network != "" && oldSpec.Openstack.Network != newSpec.Openstack.Network {
+		return fmt.Errorf("updating OpenStack network is not supported (was %s, updated to %s)", oldSpec.Openstack.Network, newSpec.Openstack.Network)
+	}
+
+	if oldSpec.Openstack.SubnetID != "" && oldSpec.Openstack.SubnetID != newSpec.Openstack.SubnetID {
+		return fmt.Errorf("updating OpenStack subnet ID is not supported (was %s, updated to %s)", oldSpec.Openstack.SubnetID, newSpec.Openstack.SubnetID)
+	}
+
+	if oldSpec.Openstack.SecurityGroups != "" && oldSpec.Openstack.SecurityGroups != newSpec.Openstack.SecurityGroups {
+		if isMultipleSGs(oldSpec.Openstack.SecurityGroups) && !isMultipleSGs(newSpec.Openstack.SecurityGroups) {
+			return nil
 		}
-	}
-	return serviceClient, err
-}
 
-// GetSubnets list all available subnet ids for a given CloudSpec
-func GetSubnets(authURL, region, networkID string, credentials *resources.OpenstackCredentials, caBundle *x509.CertPool) ([]ossubnets.Subnet, error) {
-	serviceClient, err := getNetClient(authURL, region, credentials, caBundle)
-	if err != nil {
-		return nil, fmt.Errorf("couldn't get auth client: %v", err)
-	}
-
-	subnets, err := getSubnetForNetwork(serviceClient, networkID)
-	if err != nil {
-		return nil, err
-	}
-
-	return subnets, nil
-}
-
-func (os *Provider) AddICMPRulesIfRequired(cluster *kubermaticv1.Cluster) error {
-	if cluster.Spec.Cloud.Openstack.SecurityGroups == "" {
-		return nil
-	}
-	sgName := cluster.Spec.Cloud.Openstack.SecurityGroups
-
-	creds, err := GetCredentialsForCluster(cluster.Spec.Cloud, os.secretKeySelector)
-	if err != nil {
-		return err
-	}
-
-	netClient, err := getNetClient(os.dc.AuthURL, os.dc.Region, creds, os.caBundle)
-	if err != nil {
-		return fmt.Errorf("failed to create a authenticated openstack client: %v", err)
-	}
-
-	// We can only get security groups by ID and can't be sure that what's on the cluster
-	securityGroups, err := getSecurityGroups(netClient, ossecuritygroups.ListOpts{Name: sgName})
-	if err != nil {
-		return fmt.Errorf("failed to list security groups: %v", err)
-	}
-
-	for _, sg := range securityGroups {
-		if err := addICMPRulesToSecurityGroupIfNecesary(cluster, sg, netClient); err != nil {
-			return fmt.Errorf("failed to add rules for ICMP to security group %q: %v", sg.ID, err)
-		}
-	}
-	return nil
-}
-
-func addICMPRulesToSecurityGroupIfNecesary(cluster *kubermaticv1.Cluster, secGroup ossecuritygroups.SecGroup, netClient *gophercloud.ServiceClient) error {
-	var hasIPV4Rule, hasIPV6Rule bool
-	for _, rule := range secGroup.Rules {
-		if rule.Direction == string(osecuritygrouprules.DirIngress) {
-			if rule.EtherType == string(osecuritygrouprules.EtherType4) && rule.Protocol == string(osecuritygrouprules.ProtocolICMP) {
-				hasIPV4Rule = true
-			}
-			if rule.EtherType == string(osecuritygrouprules.EtherType6) && rule.Protocol == string(osecuritygrouprules.ProtocolIPv6ICMP) {
-				hasIPV6Rule = true
-			}
-		}
-	}
-
-	var rulesToCreate []osecuritygrouprules.CreateOpts
-	if !hasIPV4Rule {
-		rulesToCreate = append(rulesToCreate, osecuritygrouprules.CreateOpts{
-			Direction:  osecuritygrouprules.DirIngress,
-			EtherType:  osecuritygrouprules.EtherType4,
-			SecGroupID: secGroup.ID,
-			Protocol:   osecuritygrouprules.ProtocolICMP,
-		})
-		klog.Infof("Adding ICMP allow rule to cluster %q", cluster.Name)
-	}
-	if !hasIPV6Rule {
-		rulesToCreate = append(rulesToCreate, osecuritygrouprules.CreateOpts{
-			Direction:  osecuritygrouprules.DirIngress,
-			EtherType:  osecuritygrouprules.EtherType6,
-			SecGroupID: secGroup.ID,
-			Protocol:   osecuritygrouprules.ProtocolIPv6ICMP,
-		})
-		klog.Infof("Adding ICMP6 allow rule to cluster %q", cluster.Name)
-	}
-
-	for _, rule := range rulesToCreate {
-		res := osecuritygrouprules.Create(netClient, rule)
-		if res.Err != nil {
-			return fmt.Errorf("failed to create security group rule: %v", res.Err)
-		}
-		if _, err := res.Extract(); err != nil {
-			return fmt.Errorf("failed to extract result after security group creation: %v", err)
-		}
+		return fmt.Errorf("updating OpenStack security group is not supported; only migration from multiple (comma-separated) security groups to a single security group is allowed (was %s, updated to %s)", oldSpec.Openstack.SecurityGroups, newSpec.Openstack.SecurityGroups)
 	}
 
 	return nil
 }
 
-// ValidateCloudSpecUpdate verifies whether an update of cloud spec is valid and permitted
-func (os *Provider) ValidateCloudSpecUpdate(oldSpec kubermaticv1.CloudSpec, newSpec kubermaticv1.CloudSpec) error {
-	return nil
-}
-
-func getNetClientForCluster(cluster kubermaticv1.CloudSpec, dc *kubermaticv1.DatacenterSpecOpenstack, secretKeySelector provider.SecretKeySelectorValueFunc, caBundle *x509.CertPool) (*gophercloud.ServiceClient, error) {
+func getNetClientForCluster(ctx context.Context, cluster kubermaticv1.CloudSpec, dc *kubermaticv1.DatacenterSpecOpenstack, secretKeySelector provider.SecretKeySelectorValueFunc, caBundle *x509.CertPool) (*gophercloud.ServiceClient, error) {
 	creds, err := GetCredentialsForCluster(cluster, secretKeySelector)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get credentials: %v", err)
+		return nil, fmt.Errorf("failed to get credentials: %w", err)
 	}
 
-	netClient, err := getNetClient(dc.AuthURL, dc.Region, creds, caBundle)
+	netClient, err := getNetClient(ctx, dc.AuthURL, dc.Region, creds, caBundle)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create a authenticated openstack client: %v", err)
+		return nil, fmt.Errorf("failed to create a authenticated openstack client: %w", err)
 	}
 	return netClient, nil
 }
@@ -659,14 +879,36 @@ func getNetClientForCluster(cluster kubermaticv1.CloudSpec, dc *kubermaticv1.Dat
 func GetCredentialsForCluster(cloud kubermaticv1.CloudSpec, secretKeySelector provider.SecretKeySelectorValueFunc) (*resources.OpenstackCredentials, error) {
 	username := cloud.Openstack.Username
 	password := cloud.Openstack.Password
-	tenant := cloud.Openstack.Tenant
-	tenantID := cloud.Openstack.TenantID
+	project := cloud.Openstack.Project
+	projectID := cloud.Openstack.ProjectID
 	domain := cloud.Openstack.Domain
 	applicationCredentialID := cloud.Openstack.ApplicationCredentialID
 	applicationCredentialSecret := cloud.Openstack.ApplicationCredentialSecret
 	useToken := cloud.Openstack.UseToken
 	token := cloud.Openstack.Token
 	var err error
+
+	if applicationCredentialID != "" && applicationCredentialSecret != "" {
+		return &resources.OpenstackCredentials{
+			ApplicationCredentialSecret: applicationCredentialSecret,
+			ApplicationCredentialID:     applicationCredentialID,
+		}, nil
+	}
+
+	if applicationCredentialID == "" && cloud.Openstack.CredentialsReference != nil {
+		applicationCredentialID, _ = secretKeySelector(cloud.Openstack.CredentialsReference, resources.OpenstackApplicationCredentialID)
+		if applicationCredentialID != "" {
+			applicationCredentialSecret, err = secretKeySelector(cloud.Openstack.CredentialsReference, resources.OpenstackApplicationCredentialSecret)
+			if err != nil {
+				return &resources.OpenstackCredentials{}, err
+			}
+
+			return &resources.OpenstackCredentials{
+				ApplicationCredentialSecret: applicationCredentialSecret,
+				ApplicationCredentialID:     applicationCredentialID,
+			}, nil
+		}
+	}
 
 	if domain == "" {
 		if cloud.Openstack.CredentialsReference == nil {
@@ -693,31 +935,6 @@ func GetCredentialsForCluster(cloud kubermaticv1.CloudSpec, secretKeySelector pr
 				Domain: domain,
 			}, nil
 		}
-
-	}
-
-	if applicationCredentialID != "" && applicationCredentialSecret != "" {
-		return &resources.OpenstackCredentials{
-			ApplicationCredentialSecret: applicationCredentialSecret,
-			ApplicationCredentialID:     applicationCredentialID,
-			Domain:                      domain,
-		}, nil
-	}
-
-	if applicationCredentialID == "" && cloud.Openstack.CredentialsReference != nil {
-		applicationCredentialID, _ = secretKeySelector(cloud.Openstack.CredentialsReference, resources.OpenstackApplicationCredentialID)
-		if applicationCredentialID != "" {
-			applicationCredentialSecret, err = secretKeySelector(cloud.Openstack.CredentialsReference, resources.OpenstackApplicationCredentialSecret)
-			if err != nil {
-				return &resources.OpenstackCredentials{}, err
-			}
-
-			return &resources.OpenstackCredentials{
-				ApplicationCredentialSecret: applicationCredentialSecret,
-				ApplicationCredentialID:     applicationCredentialID,
-				Domain:                      domain,
-			}, nil
-		}
 	}
 
 	if username == "" {
@@ -740,16 +957,14 @@ func GetCredentialsForCluster(cloud kubermaticv1.CloudSpec, secretKeySelector pr
 		}
 	}
 
-	if tenant == "" && cloud.Openstack.CredentialsReference != nil && cloud.Openstack.CredentialsReference.Name != "" {
-		tenant, err = secretKeySelector(cloud.Openstack.CredentialsReference, resources.OpenstackTenant)
-		if err != nil {
+	if project == "" && cloud.Openstack.CredentialsReference != nil && cloud.Openstack.CredentialsReference.Name != "" {
+		if project, err = firstKey(secretKeySelector, cloud.Openstack.CredentialsReference, resources.OpenstackProject, resources.OpenstackTenant); err != nil {
 			return &resources.OpenstackCredentials{}, err
 		}
 	}
 
-	if tenantID == "" && cloud.Openstack.CredentialsReference != nil && cloud.Openstack.CredentialsReference.Name != "" {
-		tenantID, err = secretKeySelector(cloud.Openstack.CredentialsReference, resources.OpenstackTenantID)
-		if err != nil {
+	if projectID == "" && cloud.Openstack.CredentialsReference != nil && cloud.Openstack.CredentialsReference.Name != "" {
+		if projectID, err = firstKey(secretKeySelector, cloud.Openstack.CredentialsReference, resources.OpenstackProjectID, resources.OpenstackTenantID); err != nil {
 			return &resources.OpenstackCredentials{}, err
 		}
 	}
@@ -757,24 +972,64 @@ func GetCredentialsForCluster(cloud kubermaticv1.CloudSpec, secretKeySelector pr
 	return &resources.OpenstackCredentials{
 		Username:                    username,
 		Password:                    password,
-		Tenant:                      tenant,
-		TenantID:                    tenantID,
+		Project:                     project,
+		ProjectID:                   projectID,
 		Domain:                      domain,
 		ApplicationCredentialID:     applicationCredentialID,
 		ApplicationCredentialSecret: applicationCredentialSecret,
 	}, nil
 }
 
-func ignoreRouterAlreadyHasPortInSubnetError(err error, subnetID string) error {
-	gopherCloud400Err, ok := err.(gophercloud.ErrDefault400)
-	if !ok {
-		return err
+// firstKey read the secret and return value for the firstkey. if the firstKey does not exist, tries with
+// fallbackKey. if the fallbackKey does not exist then return an error.
+func firstKey(secretKeySelector provider.SecretKeySelectorValueFunc, configVar *providerconfig.GlobalSecretKeySelector, firstKey string, fallbackKey string) (string, error) {
+	var value string
+	var err error
+	if value, err = secretKeySelector(configVar, firstKey); err != nil {
+		// fallback
+		if value, err = secretKeySelector(configVar, fallbackKey); err != nil {
+			return "", err
+		}
+	}
+	return value, nil
+}
+
+// GetFlavors lists available flavors for the given CloudSpec.DatacenterName and OpenstackSpec.Region.
+func GetFlavors(authURL, region string, credentials *resources.OpenstackCredentials, caBundle *x509.CertPool) ([]osflavors.Flavor, error) {
+	authClient, err := getAuthClient(authURL, credentials, caBundle)
+	if err != nil {
+		return nil, err
+	}
+	flavors, err := getFlavors(authClient, region)
+	if err != nil {
+		return nil, err
 	}
 
-	matchString := fmt.Sprintf("Router already has a port on subnet %s", subnetID)
-	if !strings.Contains(string(gopherCloud400Err.Body), matchString) {
-		return err
+	return flavors, nil
+}
+
+func DescribeFlavor(credentials *resources.OpenstackCredentials, authURL, region string, caBundle *x509.CertPool, flavorName string) (*provider.NodeCapacity, error) {
+	flavors, err := GetFlavors(authURL, region, credentials, caBundle)
+	if err != nil {
+		return nil, err
 	}
 
-	return nil
+	for _, flavor := range flavors {
+		if strings.EqualFold(flavor.Name, flavorName) {
+			capacity := provider.NewNodeCapacity()
+			capacity.WithCPUCount(flavor.VCPUs)
+
+			if err := capacity.WithMemory(flavor.RAM, "M"); err != nil {
+				return nil, fmt.Errorf("failed to parse memory size: %w", err)
+			}
+
+			if err := capacity.WithStorage(flavor.Disk, "G"); err != nil {
+				return nil, fmt.Errorf("failed to parse disk size: %w", err)
+			}
+
+			return capacity, nil
+		}
+	}
+
+	return nil, fmt.Errorf("cannot find flavor %q", flavorName)
 }

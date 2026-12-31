@@ -23,12 +23,7 @@ set -euo pipefail
 cd $(dirname $0)/..
 source hack/lib.sh
 
-function generate_secret {
-  cat /dev/urandom | LC_ALL=C tr -dc 'a-zA-Z0-9' | fold -w 32 | head -n 1
-  echo ''
-}
-
-# We replace the domain with a dns name relying on nip.io poining to the
+# We replace the domain with a dns name relying on nip.io pointing to the
 # nodeport-proxy service. This makes the testing of expose strategies relying
 # on nodeport-proxy very easy from within the kind cluster.
 # TODO Find another solution in case nip.io does not result to be
@@ -36,22 +31,21 @@ function generate_secret {
 function patch_kubermatic_domain {
   local ip="$(kubectl get service nodeport-proxy -n kubermatic -otemplate --template='{{ .spec.clusterIP }}')"
   [ -z "${ip}" ] && return 1
-  kubectl patch kubermaticconfigurations.operator.kubermatic.io -n kubermatic e2e \
+  kubectl patch kubermaticconfigurations.kubermatic.k8c.io -n kubermatic e2e \
     --type="json" -p='[{"op": "replace", "path": "/spec/ingress/domain", "value": "'${ip}.nip.io'"}]'
 }
 
 DOCKER_REPO="${DOCKER_REPO:-quay.io/kubermatic}"
 GOOS="${GOOS:-linux}"
 TAG="$(git rev-parse HEAD)"
+FAKE_TAG="v0.0.0-test"
 KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-kubermatic}"
-KIND_NODE_VERSION="${KIND_NODE_VERSION:-v1.21.1}"
-USER_CLUSTER_KUBERNETES_VERSION="${USER_CLUSTER_KUBERNETES_VERSION:-v1.20.2}"
 KUBECONFIG="${KUBECONFIG:-"${HOME}/.kube/config"}"
-HELM_BINARY="${HELM_BINARY:-helm}" # This works when helm 3 is in path
+KUBERMATIC_EDITION="${KUBERMATIC_EDITION:-ce}"
 
 REPOSUFFIX=""
-if [ "${KUBERMATIC_EDITION:-}" == "ee" ]; then
-  REPOSUFFIX="-${KUBERMATIC_EDITION}"
+if [ "$KUBERMATIC_EDITION" == "ee" ]; then
+  REPOSUFFIX="-$KUBERMATIC_EDITION"
 fi
 
 type kind > /dev/null || fatal \
@@ -65,7 +59,11 @@ appendTrap clean_up EXIT
 
 # Only start docker daemon in CI envorinment.
 if [[ ! -z "${JOB_NAME:-}" ]] && [[ ! -z "${PROW_JOB_ID:-}" ]]; then
-  start_docker_daemon
+  start_docker_daemon_ci
+  make download-gocache
+
+  echodate "Preloading the kindest/node image"
+  docker load --input /kindest.tar
 fi
 
 # build Docker images
@@ -78,41 +76,48 @@ make -C cmd/nodeport-proxy docker \
   GOOS="${GOOS}" \
   DOCKER_REPO="${DOCKER_REPO}" \
   TAG="${TAG}"
-make -C cmd/kubeletdnat-controller docker \
+make -C cmd/etcd-launcher docker \
   GOOS="${GOOS}" \
   DOCKER_REPO="${DOCKER_REPO}" \
   TAG="${TAG}"
-make -C cmd/user-ssh-keys-agent docker \
+make -C cmd/kubeletdnat-controller docker \
   GOOS="${GOOS}" \
   DOCKER_REPO="${DOCKER_REPO}" \
   TAG="${TAG}"
 make -C addons docker \
   DOCKER_REPO="${DOCKER_REPO}" \
   TAG="${TAG}"
+make -C cmd/network-interface-manager docker \
+  GOOS="${GOOS}" \
+  DOCKER_REPO="${DOCKER_REPO}" \
+  TAG="${TAG}"
+# image with FAKE TAG v0.0.0-test is used by envoy-agent pod in ExposeStrategyTunneling test case
+make -C cmd/network-interface-manager docker \
+  GOOS="${GOOS}" \
+  DOCKER_REPO="${DOCKER_REPO}" \
+  TAG="${FAKE_TAG}"
+
 # the installer should be built for the target platform.
 rm _build/kubermatic-installer
 make _build/kubermatic-installer
 
 # setup Kind cluster
-time retry 5 kind create cluster \
-  --name="${KIND_CLUSTER_NAME}" \
-  --image=kindest/node:"${KIND_NODE_VERSION}"
+time kind create cluster --name="${KIND_CLUSTER_NAME}"
 kind export kubeconfig --name=${KIND_CLUSTER_NAME}
 
 # load nodeport-proxy image
-time retry 5 kind load docker-image "${DOCKER_REPO}/nodeport-proxy:${TAG}" --name "${KIND_CLUSTER_NAME}"
-time retry 5 kind load docker-image "${DOCKER_REPO}/addons:${TAG}" --name "${KIND_CLUSTER_NAME}"
-time retry 5 kind load docker-image "${DOCKER_REPO}/kubermatic${REPOSUFFIX}:${TAG}" --name "${KIND_CLUSTER_NAME}"
-time retry 5 kind load docker-image "${DOCKER_REPO}/kubeletdnat-controller:${TAG}" --name "${KIND_CLUSTER_NAME}"
-time retry 5 kind load docker-image "${DOCKER_REPO}/user-ssh-keys-agent:${TAG}" --name "${KIND_CLUSTER_NAME}"
+time kind load docker-image "${DOCKER_REPO}/etcd-launcher:${TAG}" --name "${KIND_CLUSTER_NAME}"
+time kind load docker-image "${DOCKER_REPO}/nodeport-proxy:${TAG}" --name "${KIND_CLUSTER_NAME}"
+time kind load docker-image "${DOCKER_REPO}/addons:${TAG}" --name "${KIND_CLUSTER_NAME}"
+time kind load docker-image "${DOCKER_REPO}/kubermatic${REPOSUFFIX}:${TAG}" --name "${KIND_CLUSTER_NAME}"
+time kind load docker-image "${DOCKER_REPO}/kubeletdnat-controller:${TAG}" --name "${KIND_CLUSTER_NAME}"
+time kind load docker-image "${DOCKER_REPO}/network-interface-manager:${TAG}" --name "${KIND_CLUSTER_NAME}"
+# load network-interface-manager with FAKE TAG 'v0.0.0-test' which is used in ExposeStrategyTunneling test case
+time kind load docker-image "${DOCKER_REPO}/network-interface-manager:${FAKE_TAG}" --name "${KIND_CLUSTER_NAME}"
 
 # This is just used as a const
 # NB: The CE requires Seeds to be named this way
 export SEED_NAME=kubermatic
-
-# Tell the conformance tester what dummy account we configure for the e2e tests.
-export KUBERMATIC_OIDC_LOGIN="roxy@loodse.com"
-export KUBERMATIC_OIDC_PASSWORD="password"
 
 # Build binaries and load the Docker images into the kind cluster
 echodate "Building binaries for ${TAG}"
@@ -126,7 +131,7 @@ echo "Config dir: ${TMPDIR}"
 KUBERMATIC_CONFIG="${TMPDIR}/kubermatic.yaml"
 
 cat << EOF > ${KUBERMATIC_CONFIG}
-apiVersion: operator.kubermatic.io/v1alpha1
+apiVersion: kubermatic.k8c.io/v1
 kind: KubermaticConfiguration
 metadata:
   name: e2e
@@ -135,43 +140,38 @@ spec:
   ingress:
     domain: 127.0.0.1.nip.io
     disable: true
-  userCluster:
-    apiserverReplicas: 1
-  api:
-    replicas: 0
-    debugLog: true
   featureGates:
-    TunnelingExposeStrategy: {}
-  ui:
-    replicas: 0
-  # Dex integration
-  auth:
-    #tokenIssuer: "http://dex.oauth:5556/dex"
-    #issuerRedirectURL: "http://localhost:8000"
-    tokenIssuer: "https://127.0.0.1.nip.io/dex"
-    serviceAccountKey: "$(generate_secret)"
+    HeadlessInstallation: true
 EOF
 
 HELM_VALUES_FILE="${TMPDIR}/values.yaml"
 cat << EOF > ${HELM_VALUES_FILE}
-dex:
-  replicas: 0
 kubermaticOperator:
   image:
     repository: "quay.io/kubermatic/kubermatic${REPOSUFFIX}"
     tag: "${TAG}"
 EOF
 
+# prepare CRDs
+copy_crds_to_chart
+set_crds_version_annotation
+
+# gather logs
+if [ -n "${ARTIFACTS:-}" ] && [ -x "$(command -v protokol)" ]; then
+  # gather the logs of all things in the cluster control plane and in the Kubermatic namespace
+  protokol --kubeconfig "${HOME}/.kube/config" --flat --output "$ARTIFACTS/logs/cluster-control-plane" --namespace 'cluster-*' > /dev/null 2>&1 &
+  protokol --kubeconfig "${HOME}/.kube/config" --flat --output "$ARTIFACTS/logs/kubermatic" --namespace kubermatic > /dev/null 2>&1 &
+fi
+
 # install dependencies and Kubermatic Operator into cluster
 ./_build/kubermatic-installer deploy --disable-telemetry \
   --storageclass copy-default \
   --config "${KUBERMATIC_CONFIG}" \
   --kubeconfig "${KUBECONFIG}" \
-  --helm-values "${HELM_VALUES_FILE}" \
-  --helm-binary "${HELM_BINARY}"
+  --helm-values "${HELM_VALUES_FILE}"
 
 # TODO: The installer should wait for everything to finish reconciling.
-#echodate "Waiting for Kubermatic Operator to deploy Master components..."
+echodate "Waiting for Kubermatic Operator to deploy Master components..."
 # sleep a bit to prevent us from checking the Deployments too early, before
 # the operator had time to reconcile
 sleep 5
@@ -195,18 +195,15 @@ data:
 
 ---
 kind: Seed
-apiVersion: kubermatic.k8s.io/v1
+apiVersion: kubermatic.k8c.io/v1
 metadata:
   name: "${SEED_NAME}"
   namespace: kubermatic
-  labels:
-    worker-name: ""
 spec:
   country: Germany
   location: Hamburg
   kubeconfig:
     name: "${SEED_NAME}-kubeconfig"
-    namespace: kubermatic
     fieldPath: kubeconfig
   datacenters:
     byo-kubernetes:
@@ -214,47 +211,26 @@ spec:
       country: DE
       spec:
         bringyourown: {}
-  expose_strategy: Tunneling
+  exposeStrategy: Tunneling
 EOF
 
-retry 3 kubectl apply -f $SEED_MANIFEST
+retry 3 kubectl apply --filename $SEED_MANIFEST
+retry 8 check_seed_ready kubermatic "$SEED_NAME"
 echodate "Finished installing Seed"
 
 sleep 5
-echodate "Waiting for Kubermatic Operator to deploy Seed components..."
-retry 8 check_all_deployments_ready kubermatic
-echodate "Kubermatic Seed is ready."
+echodate "Waiting for Deployments to roll out..."
+retry 9 check_all_deployments_ready kubermatic
+echodate "Kubermatic is ready."
 
 echodate "Patching Kubermatic ingress domain with nodeport-proxy service cluster IP..."
 retry 5 patch_kubermatic_domain
 echodate "Kubermatic ingress domain patched."
 
-# run tests
-# use ginkgo binary by preference to have better output:
-# https://github.com/onsi/ginkgo/issues/633
-if type ginkgo > /dev/null; then
-  ginkgo --tags=e2e -v pkg/test/e2e/expose-strategy/ \
-    -r \
-    --randomizeAllSpecs \
-    --randomizeSuites \
-    --failOnPending \
-    --cover \
-    --trace \
-    --race \
-    --progress \
-    -- --kubeconfig "${HOME}/.kube/config" \
-    -- --kubeconfig "${HOME}/.kube/config" \
-    --kubernetes-version "${USER_CLUSTER_KUBERNETES_VERSION}" \
-    --datacenter byo-kubernetes \
-    --debug-log
-else
-  CGO_ENABLED=1 go test --tags=e2e -v -race ./pkg/test/e2e/expose-strategy/... \
-    --ginkgo.randomizeAllSpecs \
-    --ginkgo.failOnPending \
-    --ginkgo.trace \
-    --ginkgo.progress \
-    --kubeconfig "${HOME}/.kube/config" \
-    --kubernetes-version "${USER_CLUSTER_KUBERNETES_VERSION}" \
-    --datacenter byo-kubernetes \
-    --debug-log
-fi
+echodate "Running tests..."
+
+go_test expose_strategy_e2e -tags "$KUBERMATIC_EDITION,e2e" -v ./pkg/test/e2e/expose-strategy \
+  -cluster-version "${USER_CLUSTER_KUBERNETES_VERSION:-}" \
+  -byo-kkp-datacenter byo-kubernetes
+
+echodate "Done."

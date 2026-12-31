@@ -18,30 +18,26 @@ package usersynchronizer
 
 import (
 	"context"
-	"reflect"
 	"testing"
 	"time"
 
-	v1 "k8c.io/kubermatic/v2/pkg/api/v1"
-	"k8c.io/kubermatic/v2/pkg/crd/client/clientset/versioned/scheme"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	"k8c.io/kubermatic/v2/pkg/handler/test"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
+	"k8c.io/kubermatic/v2/pkg/test/generator"
 
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/diff"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 const userName = "user-test"
 
 func TestReconcile(t *testing.T) {
-
 	testCases := []struct {
 		name         string
 		requestName  string
@@ -53,28 +49,24 @@ func TestReconcile(t *testing.T) {
 			name:         "scenario 1: sync user from master cluster to seed cluster",
 			requestName:  userName,
 			expectedUser: generateUser(userName, false),
-			masterClient: fakectrlruntimeclient.
+			masterClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				WithObjects(generateUser(userName, false)).
 				Build(),
-			seedClient: fakectrlruntimeclient.
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				Build(),
 		},
 		{
 			name:         "scenario 2: cleanup user on the seed cluster when master user is being terminated",
 			requestName:  userName,
 			expectedUser: nil,
-			masterClient: fakectrlruntimeclient.
+			masterClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				WithObjects(generateUser(userName, true)).
 				Build(),
-			seedClient: fakectrlruntimeclient.
+			seedClient: fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				WithObjects(generateUser(userName, false)).
 				Build(),
 		},
@@ -84,10 +76,11 @@ func TestReconcile(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			r := &reconciler{
-				log:          kubermaticlog.Logger,
-				recorder:     &record.FakeRecorder{},
-				masterClient: tc.masterClient,
-				seedClients:  map[string]ctrlruntimeclient.Client{"test": tc.seedClient},
+				log:             kubermaticlog.Logger,
+				recorder:        &events.FakeRecorder{},
+				masterClient:    tc.masterClient,
+				seedClients:     map[string]ctrlruntimeclient.Client{"test": tc.seedClient},
+				masterAPIReader: tc.masterClient,
 			}
 
 			request := reconcile.Request{NamespacedName: types.NamespacedName{Name: tc.requestName}}
@@ -100,18 +93,24 @@ func TestReconcile(t *testing.T) {
 			if tc.expectedUser == nil {
 				if err == nil {
 					t.Fatal("failed clean up user on the seed cluster")
-				} else if !errors.IsNotFound(err) {
+				} else if !apierrors.IsNotFound(err) {
 					t.Fatalf("failed to get user: %v", err)
 				}
 			} else {
+				seedUser = sanitize(seedUser)
+				tc.expectedUser = sanitize(tc.expectedUser)
+
 				if err != nil {
 					t.Fatalf("failed to get user: %v", err)
 				}
-				if !reflect.DeepEqual(seedUser.Spec, tc.expectedUser.Spec) {
-					t.Fatalf("diff: %s", diff.ObjectGoPrintSideBySide(seedUser, tc.expectedUser))
-				}
-				if !reflect.DeepEqual(seedUser.Name, tc.expectedUser.Name) {
-					t.Fatalf("diff: %s", diff.ObjectGoPrintSideBySide(seedUser, tc.expectedUser))
+
+				seedUser.ResourceVersion = ""
+				seedUser.APIVersion = ""
+				seedUser.Kind = ""
+				seedUser.UID = tc.expectedUser.UID
+
+				if !diff.SemanticallyEqual(tc.expectedUser, seedUser) {
+					t.Fatalf("Objects differ:\n%v", diff.ObjectDiff(tc.expectedUser, seedUser))
 				}
 			}
 		})
@@ -119,12 +118,19 @@ func TestReconcile(t *testing.T) {
 }
 
 func generateUser(name string, deleted bool) *kubermaticv1.User {
-	user := test.GenDefaultUser()
+	user := generator.GenDefaultUser()
 	user.Name = name
 	if deleted {
 		deleteTime := metav1.NewTime(time.Now())
 		user.DeletionTimestamp = &deleteTime
-		user.Finalizers = append(user.Finalizers, v1.SeedUserCleanupFinalizer)
+		user.Finalizers = append(user.Finalizers, cleanupFinalizer)
 	}
+	return user
+}
+
+// Skip problematic fields from the comparison such as `LastSeen` Time field
+// as even DeepCopy does not result in equal internal location field value.
+func sanitize(user *kubermaticv1.User) *kubermaticv1.User {
+	user.Status.LastSeen = metav1.Time{}
 	return user
 }

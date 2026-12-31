@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"io/ioutil"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -30,21 +29,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
-	"gopkg.in/yaml.v2"
+	"gopkg.in/yaml.v3"
 
 	grafanasdk "github.com/kubermatic/grafanasdk"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	kubermaticlog "k8c.io/kubermatic/v2/pkg/log"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlruntimefakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -55,7 +54,7 @@ type request struct {
 }
 
 func newTestOrgGrafanaReconciler(t *testing.T, objects []ctrlruntimeclient.Object, handler http.Handler) (*orgGrafanaReconciler, *httptest.Server) {
-	dynamicClient := ctrlruntimefakeclient.
+	dynamicClient := fake.
 		NewClientBuilder().
 		WithObjects(objects...).
 		Build()
@@ -64,29 +63,19 @@ func newTestOrgGrafanaReconciler(t *testing.T, objects []ctrlruntimeclient.Objec
 	grafanaClient, err := grafanasdk.NewClient(ts.URL, "admin:admin", ts.Client())
 	assert.Nil(t, err)
 
-	orgGrafanaController := newOrgGrafanaController(dynamicClient, kubermaticlog.Logger, "mla", grafanaClient)
+	orgGrafanaController := newOrgGrafanaController(dynamicClient, kubermaticlog.Logger, func(ctx context.Context) (*grafanasdk.Client, error) {
+		return grafanaClient, nil
+	})
 	reconciler := orgGrafanaReconciler{
 		Client:               dynamicClient,
 		log:                  kubermaticlog.Logger,
-		recorder:             record.NewFakeRecorder(10),
+		recorder:             events.NewFakeRecorder(10),
 		orgGrafanaController: orgGrafanaController,
 	}
 	return &reconciler, ts
 }
 
 func TestOrgGrafanaReconcile(t *testing.T) {
-
-	var board struct {
-		Dashboard grafanasdk.Board `json:"dashboard"`
-		FolderID  int              `json:"folderId"`
-		Overwrite bool             `json:"overwrite"`
-	}
-
-	board.Overwrite = true
-	board.Dashboard.Title = "dashboard"
-	board.Dashboard.UID = "unique"
-	boardData, err := json.Marshal(board)
-	assert.Nil(t, err)
 	testCases := []struct {
 		name         string
 		requestName  string
@@ -113,13 +102,13 @@ func TestOrgGrafanaReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name:     "create",
-					request:  httptest.NewRequest(http.MethodPost, "/api/orgs", strings.NewReader(`{"id":0,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "org created", "OrgID": 1}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/orgs", strings.NewReader(`{"id":0,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "org created", "OrgID": 1}`)), StatusCode: http.StatusOK},
 				},
 			},
 		},
 		{
-			name:        "create org for project with dashboards",
+			name:        "create org for project does not write dashboards",
 			requestName: "create",
 			objects: []ctrlruntimeclient.Object{
 				&kubermaticv1.Project{
@@ -150,13 +139,8 @@ func TestOrgGrafanaReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name:     "create",
-					request:  httptest.NewRequest(http.MethodPost, "/api/orgs", strings.NewReader(`{"id":0,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "org created", "OrgID": 1}`)), StatusCode: http.StatusOK},
-				},
-				{
-					name:     "set dashboard",
-					request:  httptest.NewRequest(http.MethodPost, "/api/dashboards/db", strings.NewReader(string(boardData))),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "dashboard set"}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/orgs", strings.NewReader(`{"id":0,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "org created", "OrgID": 1}`)), StatusCode: http.StatusOK},
 				},
 			},
 		},
@@ -186,23 +170,23 @@ func TestOrgGrafanaReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name:     "create",
-					request:  httptest.NewRequest(http.MethodPost, "/api/orgs", strings.NewReader(`{"id":0,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "org created", "OrgID": 1}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/orgs", strings.NewReader(`{"id":0,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "org created", "OrgID": 1}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name:     "lookup user",
-					request:  httptest.NewRequest(http.MethodGet, "/api/users/lookup?loginOrEmail=user@email.com", nil),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"id":1,"email":"user@email.com","login":"admin"}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/users/lookup?loginOrEmail=user@email.com", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"id":1,"email":"user@email.com","login":"admin"}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name:     "get org users",
-					request:  httptest.NewRequest(http.MethodGet, "/api/orgs/1/users", nil),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`[]`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orgs/1/users", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`[]`)), StatusCode: http.StatusOK},
 				},
 				{
 					name:     "add org user",
-					request:  httptest.NewRequest(http.MethodPost, "/api/orgs/1/users", strings.NewReader(`{"loginOrEmail":"user@email.com","role":"Editor"}`)),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "User added to organization"}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/orgs/1/users", strings.NewReader(`{"loginOrEmail":"user@email.com","role":"Editor"}`)),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "User added to organization"}`)), StatusCode: http.StatusOK},
 				},
 			},
 		},
@@ -212,7 +196,7 @@ func TestOrgGrafanaReconcile(t *testing.T) {
 			objects: []ctrlruntimeclient.Object{&kubermaticv1.Project{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:        "create",
-					Annotations: map[string]string{grafanaOrgAnnotationKey: "1"},
+					Annotations: map[string]string{GrafanaOrgAnnotationKey: "1"},
 				},
 				Spec: kubermaticv1.ProjectSpec{
 					Name: "projectName",
@@ -221,30 +205,29 @@ func TestOrgGrafanaReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name:     "get org by id",
-					request:  httptest.NewRequest(http.MethodGet, "/api/orgs/1", nil),
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orgs/1", nil),
 					response: &http.Response{StatusCode: http.StatusNotFound},
 				},
 				{
 					name:     "create",
-					request:  httptest.NewRequest(http.MethodPost, "/api/orgs", strings.NewReader(`{"id":0,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "name already taken"}`)), StatusCode: http.StatusConflict},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/orgs", strings.NewReader(`{"id":0,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "name already taken"}`)), StatusCode: http.StatusConflict},
 				},
 				{
 					name:     "get org by name",
-					request:  httptest.NewRequest(http.MethodGet, "/api/orgs/name/projectName-create", nil),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orgs/name/projectName-create", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
 				},
 			},
 			hasFinalizer: true,
-			err:          false,
 		},
 		{
-			name:        "update org for project",
+			name:        "update org name for project",
 			requestName: "create",
 			objects: []ctrlruntimeclient.Object{&kubermaticv1.Project{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:        "create",
-					Annotations: map[string]string{grafanaOrgAnnotationKey: "1"},
+					Annotations: map[string]string{GrafanaOrgAnnotationKey: "2"},
 				},
 				Spec: kubermaticv1.ProjectSpec{
 					Name: "projectName",
@@ -253,13 +236,13 @@ func TestOrgGrafanaReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name:     "get org by id",
-					request:  httptest.NewRequest(http.MethodGet, "/api/orgs/1", nil),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"id":1,"name":"projectName-oldname","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orgs/2", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"id":2,"name":"oldName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)), StatusCode: http.StatusOK},
 				},
 				{
 					name:     "update",
-					request:  httptest.NewRequest(http.MethodPut, "/api/orgs/1", strings.NewReader(`{"id":1,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{"message": "name already taken"}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/orgs/2", strings.NewReader(`{"id":2,"name":"projectName-create","address":{"address1":"","address2":"","city":"","zipCode":"","state":"","country":""}}`)),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "name already taken"}`)), StatusCode: http.StatusOK},
 				},
 			},
 			hasFinalizer: true,
@@ -272,7 +255,7 @@ func TestOrgGrafanaReconcile(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              "delete",
 					DeletionTimestamp: &metav1.Time{Time: time.Now()},
-					Annotations:       map[string]string{grafanaOrgAnnotationKey: "1"},
+					Annotations:       map[string]string{GrafanaOrgAnnotationKey: "1"},
 					Finalizers:        []string{"just-a-test-do-not-delete-thanks"},
 				},
 				Spec: kubermaticv1.ProjectSpec{
@@ -283,8 +266,13 @@ func TestOrgGrafanaReconcile(t *testing.T) {
 			requests: []request{
 				{
 					name:     "delete org by id",
-					request:  httptest.NewRequest(http.MethodDelete, "/api/orgs/1", nil),
-					response: &http.Response{Body: ioutil.NopCloser(strings.NewReader(`{}`)), StatusCode: http.StatusOK},
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/api/orgs/1", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{}`)), StatusCode: http.StatusOK},
+				},
+				{
+					name:     "verify org is gone",
+					request:  httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orgs/1", nil),
+					response: &http.Response{Body: io.NopCloser(strings.NewReader(`{"message": "organization not found"}`)), StatusCode: http.StatusNotFound},
 				},
 			},
 		},
@@ -329,13 +317,12 @@ func TestOrgGrafanaReconcile(t *testing.T) {
 			server.Close()
 		})
 	}
-
 }
 
 func buildTestServer(t *testing.T, requests ...request) (http.Handler, func() bool) {
 	var counter int64 = -1
 	assertExpectation := func() bool {
-		return assert.Equal(t, len(requests), int(counter+1))
+		return assert.Equal(t, len(requests), int(counter+1), "number of requests does not match expected number of requests")
 	}
 	r := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c := atomic.AddInt64(&counter, 1)
@@ -366,9 +353,9 @@ func buildTestServer(t *testing.T, requests ...request) (http.Handler, func() bo
 func bodyEqual(t *testing.T, expectedRequest, request *http.Request) bool {
 	defer expectedRequest.Body.Close()
 	defer request.Body.Close()
-	expectedBody, err := ioutil.ReadAll(expectedRequest.Body)
+	expectedBody, err := io.ReadAll(expectedRequest.Body)
 	assert.Nil(t, err)
-	body, err := ioutil.ReadAll(request.Body)
+	body, err := io.ReadAll(request.Body)
 	assert.Nil(t, err)
 	if bytes.Equal(expectedBody, body) {
 		return true
@@ -376,7 +363,7 @@ func bodyEqual(t *testing.T, expectedRequest, request *http.Request) bool {
 	if jsonEqual(expectedBody, body) || yamlEqual(expectedBody, body) {
 		return true
 	}
-	assert.Fail(t, "body not equal", cmp.Diff(string(expectedBody), string(body)))
+	assert.Fail(t, "body not equal", diff.StringDiff(string(expectedBody), string(body)))
 	return false
 }
 
@@ -395,11 +382,16 @@ func jsonEqual(expectedBody, body []byte) bool {
 func yamlEqual(expectedBody, body []byte) bool {
 	expectedBodyMap := map[string]interface{}{}
 	bodyMap := map[string]interface{}{}
-	if err := yaml.Unmarshal(expectedBody, &expectedBodyMap); err != nil {
+
+	decoder := yaml.NewDecoder(bytes.NewReader(expectedBody))
+	if err := decoder.Decode(&expectedBodyMap); err != nil {
 		return false
 	}
-	if err := yaml.Unmarshal(body, &bodyMap); err != nil {
+
+	decoder = yaml.NewDecoder(bytes.NewReader(body))
+	if err := decoder.Decode(&bodyMap); err != nil {
 		return false
 	}
+
 	return reflect.DeepEqual(expectedBodyMap, bodyMap)
 }

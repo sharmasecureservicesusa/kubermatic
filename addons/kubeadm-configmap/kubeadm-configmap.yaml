@@ -19,16 +19,16 @@ metadata:
   namespace: kube-system
 data:
   ClusterConfiguration: |
+    apiVersion: kubeadm.k8s.io/v1beta3
+    kind: ClusterConfiguration
     apiServer:
       extraArgs:
         authorization-mode: Webhook
-      timeoutForControlPlane: 4m0s
-    apiVersion: kubeadm.k8s.io/v1beta1
+      timeoutForControlPlane: 4m
     certificatesDir: /etc/kubernetes/pki
-    imageRepository: k8s.gcr.io
-    kind: ClusterConfiguration
+    imageRepository: registry.k8s.io
     kubernetesVersion: {{ .Cluster.Version }}
   ClusterStatus: |
-    apiVersion: kubeadm.k8s.io/v1beta1
+    apiVersion: kubeadm.k8s.io/v1beta3
     kind: ClusterStatus
     apiEndpoints:

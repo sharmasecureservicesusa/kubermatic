@@ -23,24 +23,24 @@ import (
 
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates/triple"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	certutil "k8s.io/client-go/util/cert"
+	"k8s.io/client-go/util/keyutil"
 )
 
-// CAGetter is a func to retrieve a CACert and Key
+// CAGetter is a func to retrieve a CACert and Key.
 type CAGetter = func() (*triple.KeyPair, error)
 
-// GetServingCertSecretCreator returns a NamedSecretCreatorGetter for a tls serving cert
-// using the config options passed in
-func ServingCertSecretCreator(caGetter CAGetter, secretName, commonName string, altNamesDNS []string, altNamesIP []net.IP) reconciling.NamedSecretCreatorGetter {
-	return func() (string, reconciling.SecretCreator) {
+// ServingCertSecretReconciler returns a NamedSecretReconcilerFactory for a tls serving cert
+// using the config options passed in.
+func ServingCertSecretReconciler(caGetter CAGetter, secretName, commonName string, altNamesDNS []string, altNamesIP []net.IP, getKeyConfig triple.KeyConfigGetter) reconciling.NamedSecretReconcilerFactory {
+	return func() (string, reconciling.SecretReconciler) {
 		return secretName, func(s *corev1.Secret) (*corev1.Secret, error) {
-
 			ca, err := caGetter()
 			if err != nil {
-				return nil, fmt.Errorf("failed to get CA: %v", err)
+				return nil, fmt.Errorf("failed to get CA: %w", err)
 			}
 			altNames := certutil.AltNames{
 				DNSNames: altNamesDNS,
@@ -49,7 +49,7 @@ func ServingCertSecretCreator(caGetter CAGetter, secretName, commonName string, 
 			if b, exists := s.Data[resources.ServingCertSecretKey]; exists {
 				certs, err := certutil.ParseCertsPEM(b)
 				if err != nil {
-					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %v", resources.ApiserverTLSCertSecretKey, err)
+					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %w", resources.ApiserverTLSCertSecretKey, err)
 				}
 
 				if resources.IsServerCertificateValidForAllOf(certs[0], commonName, altNames, ca.Cert) {
@@ -57,9 +57,14 @@ func ServingCertSecretCreator(caGetter CAGetter, secretName, commonName string, 
 				}
 			}
 
-			key, err := triple.NewPrivateKey()
+			keyConfig, err := getKeyConfig()
 			if err != nil {
-				return nil, fmt.Errorf("unable to create a serving cert key: %v", err)
+				return nil, err
+			}
+
+			key, err := keyConfig.GenerateKey()
+			if err != nil {
+				return nil, fmt.Errorf("unable to create a serving cert key: %w", err)
 			}
 
 			config := certutil.Config{
@@ -70,16 +75,21 @@ func ServingCertSecretCreator(caGetter CAGetter, secretName, commonName string, 
 
 			cert, err := triple.NewSignedCert(config, key, ca.Cert, ca.Key)
 			if err != nil {
-				return nil, fmt.Errorf("unable to sign serving certificate: %v", err)
+				return nil, fmt.Errorf("unable to sign serving certificate: %w", err)
+			}
+
+			keyPEM, err := keyutil.MarshalPrivateKeyToPEM(key)
+			if err != nil {
+				return nil, fmt.Errorf("unable to encode the serving cert key: %w", err)
 			}
 
 			if s.Data == nil {
 				s.Data = map[string][]byte{}
 			}
 			s.Data[resources.ServingCertSecretKey] = triple.EncodeCertPEM(cert)
-			s.Data[resources.ServingCertKeySecretKey] = triple.EncodePrivateKeyPEM(key)
+			s.Data[resources.ServingCertKeySecretKey] = keyPEM
 			s.Data["tls.crt"] = triple.EncodeCertPEM(cert)
-			s.Data["tls.key"] = triple.EncodePrivateKeyPEM(key)
+			s.Data["tls.key"] = keyPEM
 
 			return s, nil
 		}

@@ -20,32 +20,35 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	controllerutil "k8c.io/kubermatic/v2/pkg/controller/util"
 	predicateutil "k8c.io/kubermatic/v2/pkg/controller/util/predicate"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/provider"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlruntimeconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
-	ControllerName = "seedcontroller_lifecycle_manager"
+	ControllerName = "kkp-seed-lifecycle-controller"
 
-	// We must only enqueue this one key
+	// We must only enqueue this one key.
 	queueKey = ControllerName
 )
 
@@ -74,7 +77,7 @@ type Reconciler struct {
 	activeManager        *managerInstance
 }
 
-// managerInstance represents an instance of controllerManager
+// managerInstance represents an instance of controllerManager.
 type managerInstance struct {
 	config    map[string]rest.Config
 	mgr       manager.Manager
@@ -82,7 +85,7 @@ type managerInstance struct {
 	cancelCtx context.CancelFunc
 }
 
-// ControllerFactory is a function to create a new controller instance
+// ControllerFactory is a function to create a new controller instance.
 type ControllerFactory func(context.Context, manager.Manager, map[string]manager.Manager) (controllerName string, err error)
 
 func Add(
@@ -97,11 +100,9 @@ func Add(
 	// prepare a shared cache across all future master managers; this cache
 	// will be wrapped so that ctrlruntime cannot start and stop it, which
 	// would cause it to close the same channels multiple times and panic
-	resync := 2 * time.Second
 	cache, err := cache.New(mgr.GetConfig(), cache.Options{
 		Scheme: mgr.GetScheme(),
 		Mapper: mgr.GetRESTMapper(),
-		Resync: &resync,
 	})
 	if err != nil {
 		return err
@@ -126,55 +127,61 @@ func Add(
 		seedKubeconfigGetter: seedKubeconfigGetter,
 		controllerFactories:  controllerFactories,
 	}
-	c, err := controller.New(ControllerName, mgr,
-		controller.Options{Reconciler: reconciler, MaxConcurrentReconciles: 1})
-	if err != nil {
-		return fmt.Errorf("failed to construct controller: %v", err)
-	}
-
-	for _, t := range []ctrlruntimeclient.Object{&kubermaticv1.Seed{}, &corev1.Secret{}} {
-		if err := c.Watch(
-			&source.Kind{Type: t},
-			controllerutil.EnqueueConst(queueKey),
-			predicateutil.ByNamespace(namespace),
-		); err != nil {
-			return fmt.Errorf("failed to create watch for type %T: %v", t, err)
-		}
-	}
 
 	sourceChannel := make(chan event.GenericEvent)
 	reconciler.enqueue = func() {
 		sourceChannel <- event.GenericEvent{
-			// TODO: Is it needed to fill this?
 			Object: &kubermaticv1.Seed{},
 		}
 	}
-	if err := c.Watch(&source.Channel{Source: sourceChannel}, controllerutil.EnqueueConst(queueKey)); err != nil {
-		return fmt.Errorf("failed to create watch for channelSource: %v", err)
+
+	bldr := builder.ControllerManagedBy(mgr).
+		Named(ControllerName).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: 1,
+		}).
+		WatchesRawSource(source.Channel(sourceChannel, controllerutil.EnqueueConst(queueKey)))
+
+	for _, t := range []ctrlruntimeclient.Object{
+		&kubermaticv1.Seed{},
+		&corev1.Secret{},
+	} {
+		bldr.Watches(t, controllerutil.EnqueueConst(queueKey), builder.WithPredicates(predicateutil.ByNamespace(namespace)))
 	}
 
-	return nil
+	_, err = bldr.Build(reconciler)
+
+	return err
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
 	err := r.reconcile(ctx)
-	if err != nil {
-		r.log.Errorw("reconiliation failed", zap.Error(err))
-	}
+
 	return reconcile.Result{}, err
 }
 
 func (r *Reconciler) reconcile(ctx context.Context) error {
 	seeds, err := r.seedsGetter()
 	if err != nil {
-		return fmt.Errorf("failed to get seeds: %v", err)
+		return fmt.Errorf("failed to get seeds: %w", err)
+	}
+
+	for name, seed := range seeds {
+		// Before the seed-init controller in the operator has initialized the seed with our
+		// CRDs, there is no point in trying to do anything useful with it, so to prevent
+		// controllers from running into errors, we skip uninitialized seeds.
+		if !seed.Status.IsInitialized() {
+			r.log.Debugw("Seed has not yet been initialized, skipping.", "seed", seed.Name)
+			delete(seeds, name)
+		}
 	}
 
 	seedKubeconfigMap := map[string]rest.Config{}
 	for _, seed := range seeds {
 		cfg, err := r.seedKubeconfigGetter(seed)
 		if err != nil {
-			// Don't let a single broken kubeconfig break everything.
+			// Don't let a single broken kubeconfig break everything, just update the Seed
+			// status and continue with the other seeds.
 			r.log.Errorw("failed to get kubeconfig", "seed", seed.Name, zap.Error(err))
 			seedKubeconfigRetrievalSuccessMetric.WithLabelValues(seed.Name).Set(0)
 			continue
@@ -199,24 +206,31 @@ func (r *Reconciler) reconcile(ctx context.Context) error {
 
 	// We let a master controller manager run the controllers for us.
 	mgr, err := manager.New(r.masterKubeCfg, manager.Options{
-		LeaderElection:     false,
-		MetricsBindAddress: "0",
+		LeaderElection: false,
+		Metrics:        metricsserver.Options{BindAddress: "0"},
 		// Avoid duplicating caches or client for master cluster, as it's static.
 		NewCache: func(_ *rest.Config, _ cache.Options) (cache.Cache, error) {
 			return r.masterCache, nil
 		},
-		NewClient: func(_ cache.Cache, _ *rest.Config, _ ctrlruntimeclient.Options, _ ...ctrlruntimeclient.Object) (ctrlruntimeclient.Client, error) {
+		NewClient: func(_ *rest.Config, _ ctrlruntimeclient.Options) (ctrlruntimeclient.Client, error) {
 			return r.masterClient, nil
+		},
+		Controller: ctrlruntimeconfig.Controller{
+			// As part of its operation, this controller-manager starts and stops individual controllers
+			// during runtime (cf. seedlifecycle controller). Since controller-runtime's unique-name
+			// check uses a global singleton with no regard for stopped controllers, we disable the
+			// name validation.
+			SkipNameValidation: ptr.To(true),
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("failed to create master controller manager: %v", err)
+		return fmt.Errorf("failed to create master controller manager: %w", err)
 	}
 
 	// create one manager per seed, so that all controllers share the same caches
 	seedManagers, err := r.createSeedManagers(mgr, seeds, seedKubeconfigMap)
 	if err != nil {
-		return fmt.Errorf("failed to create managers for all seeds: %v", err)
+		return fmt.Errorf("failed to create managers for all seeds: %w", err)
 	}
 
 	// create a new, independent context, as the one given to reconcile() can possibly
@@ -228,7 +242,7 @@ func (r *Reconciler) reconcile(ctx context.Context) error {
 		controllerName, err := factory(ctrlCtx, mgr, seedManagers)
 		if err != nil {
 			cancelCtrlCtx()
-			return fmt.Errorf("failed to construct controller %s: %v", controllerName, err)
+			return fmt.Errorf("failed to construct controller %s: %w", controllerName, err)
 		}
 	}
 
@@ -271,7 +285,12 @@ func (r *Reconciler) createSeedManagers(masterMgr manager.Manager, seeds map[str
 
 		log := r.log.With("seed", seed.Name)
 
-		seedMgr, err := manager.New(&kubeconfig, manager.Options{MetricsBindAddress: "0"})
+		seedMgr, err := manager.New(&kubeconfig, manager.Options{
+			Metrics: metricsserver.Options{BindAddress: "0"},
+			Controller: ctrlruntimeconfig.Controller{
+				SkipNameValidation: ptr.To(true),
+			},
+		})
 		if err != nil {
 			log.Errorw("Failed to construct manager for seed", zap.Error(err))
 			continue
@@ -279,7 +298,7 @@ func (r *Reconciler) createSeedManagers(masterMgr manager.Manager, seeds map[str
 
 		seedManagers[seedName] = seedMgr
 		if err := masterMgr.Add(seedMgr); err != nil {
-			return nil, fmt.Errorf("failed to add controller manager for seed %q to master manager: %v", seedName, err)
+			return nil, fmt.Errorf("failed to add controller manager for seed %q to master manager: %w", seedName, err)
 		}
 	}
 

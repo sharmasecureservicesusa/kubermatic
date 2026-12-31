@@ -21,17 +21,19 @@ import (
 	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/zap"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	kubermaticv1helper "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1/helper"
 
-	k8scorev1 "k8s.io/api/core/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
-// Metrics contains metrics that this controller will collect and expose
+// Metrics contains metrics that this controller will collect and expose.
 type Metrics struct {
 	Workers prometheus.Gauge
 }
@@ -53,7 +55,7 @@ func NewMetrics() *Metrics {
 	return cm
 }
 
-// ControllerAggregator type holds controllers for managing RBAC for projects and theirs resources
+// ControllerAggregator type holds controllers for managing RBAC for projects and theirs resources.
 type ControllerAggregator struct {
 	workerCount             int
 	rbacResourceControllers []*resourcesController
@@ -70,8 +72,8 @@ type projectResource struct {
 	predicate func(o ctrlruntimeclient.Object) bool
 }
 
-// New creates a new controller aggregator for managing RBAC for resources
-func New(ctx context.Context, metrics *Metrics, mgr manager.Manager, seedManagerMap map[string]manager.Manager, labelSelectorFunc func(*metav1.ListOptions), workerPredicate predicate.Predicate, workerCount int) (*ControllerAggregator, error) {
+// New creates a new controller aggregator for managing RBAC for resources.
+func New(ctx context.Context, metrics *Metrics, mgr manager.Manager, seedManagerMap map[string]manager.Manager, log *zap.SugaredLogger, labelSelectorFunc func(*metav1.ListOptions), workerPredicate predicate.Predicate, workerCount int) (*ControllerAggregator, error) {
 	projectResources := []projectResource{
 		{
 			object: &kubermaticv1.Cluster{
@@ -102,7 +104,7 @@ func New(ctx context.Context, metrics *Metrics, mgr manager.Manager, seedManager
 		},
 
 		{
-			object: &k8scorev1.Secret{
+			object: &corev1.Secret{
 				TypeMeta: metav1.TypeMeta{
 					APIVersion: "v1",
 					Kind:       "Secret",
@@ -110,7 +112,7 @@ func New(ctx context.Context, metrics *Metrics, mgr manager.Manager, seedManager
 			},
 			namespace: "kubermatic",
 			predicate: func(o ctrlruntimeclient.Object) bool {
-				// do not reconcile secrets without "sa-token", "credential" and "kubeconfig-external-cluster" prefix
+				// do not reconcile secrets without "sa-token", "credential" and "kubeconfig-external-cluster", "manifest-kubeone", "ssh-kubeone" prefix
 				return shouldEnqueueSecret(o.GetName())
 			},
 		},
@@ -122,8 +124,7 @@ func New(ctx context.Context, metrics *Metrics, mgr manager.Manager, seedManager
 				},
 			},
 			predicate: func(o ctrlruntimeclient.Object) bool {
-				// do not reconcile resources without "serviceaccount" prefix
-				return strings.HasPrefix(o.GetName(), "serviceaccount")
+				return kubermaticv1helper.IsProjectServiceAccount(o.GetName())
 			},
 		},
 
@@ -145,13 +146,50 @@ func New(ctx context.Context, metrics *Metrics, mgr manager.Manager, seedManager
 			},
 			destination: destinationSeed,
 		},
+
+		{
+			object: &kubermaticv1.ResourceQuota{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+					Kind:       kubermaticv1.ResourceQuotaKindName,
+				},
+			},
+		},
+
+		{
+			object: &kubermaticv1.GroupProjectBinding{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+					Kind:       kubermaticv1.GroupProjectBindingKind,
+				},
+			},
+		},
+		{
+			object: &kubermaticv1.ClusterBackupStorageLocation{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+					Kind:       kubermaticv1.ClusterBackupStorageLocationKind,
+				},
+			},
+			namespace: "kubermatic",
+		},
+
+		{
+			object: &kubermaticv1.PolicyTemplate{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: kubermaticv1.SchemeGroupVersion.String(),
+					Kind:       kubermaticv1.PolicyTemplateKind,
+				},
+			},
+			predicate: isProjectPolicyTemplate,
+		},
 	}
 
-	if err := newProjectRBACController(ctx, metrics, mgr, seedManagerMap, projectResources, workerPredicate); err != nil {
+	if err := newProjectRBACController(ctx, metrics, mgr, seedManagerMap, log, projectResources, workerPredicate); err != nil {
 		return nil, err
 	}
 
-	resourcesRBACCtrl, err := newResourcesControllers(ctx, metrics, mgr, seedManagerMap, projectResources)
+	resourcesRBACCtrl, err := newResourcesControllers(ctx, metrics, mgr, log, seedManagerMap, projectResources)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +202,7 @@ func New(ctx context.Context, metrics *Metrics, mgr manager.Manager, seedManager
 }
 
 func shouldEnqueueSecret(name string) bool {
-	supportedPrefixes := []string{"sa-token", "credential", "kubeconfig-external-cluster"}
+	supportedPrefixes := []string{"sa-token", "credential", "kubeconfig-external-cluster", "manifest-kubeone", "ssh-kubeone"}
 	for _, prefix := range supportedPrefixes {
 		if strings.HasPrefix(name, prefix) {
 			return true

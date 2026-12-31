@@ -25,18 +25,16 @@ This can easily be done with the `--signoff` option to `git commit`.
 Note that we're requiring all commits in a PR to be signed-off. If you already created a PR, you can sign-off all existing commits by rebasing with the `--signoff` flag.
 
 ```
-git rebase --signoff origin/master
+git rebase --signoff origin/main
 ```
 
-By doing this you state that you can certify the following (from https://developercertificate.org/):
+By doing this you state that you can certify the following (from <https://developercertificate.org/>):
+
 ```
 Developer Certificate of Origin
 Version 1.1
 
 Copyright (C) 2004, 2006 The Linux Foundation and its contributors.
-1 Letterman Drive
-Suite D4700
-San Francisco, CA, 94129
 
 Everyone is permitted to copy and distribute verbatim copies of this
 license document, but changing it is not allowed.
@@ -72,8 +70,9 @@ By making a contribution to this project, I certify that:
 ## Email and Chat
 
 Kubermatic Kubernetes Platform currently uses the general Kubermatic email list and Slack channel:
+
 - Email: [kubermatic-dev](https://groups.google.com/forum/#!forum/kubermatic-dev)
-- Slack: #[Slack](http://slack.kubermatic.io/) on Slack
+- Slack: #[Slack](https://join.slack.com/t/kubermatic-community/shared_invite/zt-vqjjqnza-dDw8BuUm3HvD4VGrVQ_ptw%20) on Slack
 
 Please avoid emailing maintainers found in the MAINTAINERS file directly. They
 are very busy and read the mailing lists.
@@ -81,6 +80,26 @@ are very busy and read the mailing lists.
 ## Reporting a security vulnerability
 
 Due to their public nature, GitHub and mailing lists are not appropriate places for reporting vulnerabilities. If you suspect you have found a security vulnerability, please do not file a GitHub issue, but instead email security@kubermatic.com with the full details, including steps to reproduce the issue.
+
+## Issues Before Pull Requests
+
+Pull requests that arrive without any prior discussion cost the maintainers
+more time than the change is worth, and are usually closed. Follow this
+process for every non-trivial change:
+
+- Open an issue first. Describe the problem, how you plan to solve it, and why.
+- Wait for a maintainer to confirm the issue before you start working on a
+  pull request. An open issue alone is not enough, a maintainer must have
+  responded that the change is wanted.
+- Link the confirmed issue in your pull request.
+
+Trivial fixes (typos, broken links, small factual corrections in the
+documentation) do not need an issue. If you are not sure whether your change
+is trivial, open an issue and ask.
+
+This applies to all contributions, including AI-assisted ones. AI assistance
+is welcome, but the human submitting the pull request is responsible for the
+change and must be able to explain and defend every part of it.
 
 ## Getting Started
 
@@ -92,7 +111,10 @@ Due to their public nature, GitHub and mailing lists are not appropriate places 
 
 This is a rough outline of what a contributor's workflow looks like:
 
-- Create a topic branch from where you want to base your work (usually master).
+- Open an issue describing the problem and your proposed change, and get a
+  maintainer's confirmation before starting work (unless the change is
+  trivial, see above).
+- Create a topic branch from where you want to base your work (usually main).
 - Make commits of logical units.
 - Make sure your commit messages are in the proper format (see below).
 - Push your changes to a topic branch in your fork of the repository.

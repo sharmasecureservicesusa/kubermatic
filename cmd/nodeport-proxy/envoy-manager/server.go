@@ -18,9 +18,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net"
 
-	"github.com/pkg/errors"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -69,16 +69,20 @@ func (s *Server) Start(ctx context.Context) error {
 	grpcOptions = append(grpcOptions, grpc.MaxConcurrentStreams(grpcMaxConcurrentStreams))
 	grpcServer := grpc.NewServer(grpcOptions...)
 
-	lis, err := net.Listen("tcp", s.ListenAddress)
+	var lc net.ListenConfig
+	lis, err := lc.Listen(ctx, "tcp", s.ListenAddress)
 	if err != nil {
-		return errors.Wrap(err, "envoy control plane server failed while start listening")
+		return fmt.Errorf("envoy control plane server failed while start listening: %w", err)
 	}
 
 	registerServer(grpcServer, srv3)
 
+	// grpc does not watch ctx
+	defer context.AfterFunc(ctx, grpcServer.Stop)()
+
 	s.Log.Infow("starting management service", "listen-address", s.ListenAddress)
 	if err = grpcServer.Serve(lis); err != nil {
-		return errors.Wrap(err, "envoy control plane server failed while start serving incoming connections")
+		return fmt.Errorf("envoy control plane server failed while start serving incoming connections: %w", err)
 	}
 	<-ctx.Done()
 	return nil

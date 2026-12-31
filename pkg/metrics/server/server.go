@@ -27,24 +27,21 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	ctrlruntimemetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
-// We have to unregister the ProcessCollector and GoCollector
-// from the ctrltuntimemetrics Registry, otherwise Collecting errors
-// out because they are both there and in the default prometheus registry.
-// This is not extremely nice but as pretty as "collect metrics from the
-// two registries" will ever got, unless the ctrltuntimemetrics.Registry
-// becomes configurable
+// This is required to avoid duplicate metrics, as both the default prometheus registry and the
+// controller-runtime metrics registry register these collectors.
 func init() {
-	ctrlruntimemetrics.Registry.Unregister(
-		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-	ctrlruntimemetrics.Registry.Unregister(collectors.NewGoCollector())
+	// Reference for go collector: https://github.com/kubernetes-sigs/controller-runtime/pull/3070
+	ctrlruntimemetrics.Registry.Unregister(collectors.NewGoCollector(collectors.WithGoCollectorRuntimeMetrics(collectors.MetricsAll)))
+	ctrlruntimemetrics.Registry.Unregister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 }
 
 // New returns a brand new *MetricsServer that gathers the metrics
-// from both the prometheus default registry and the ctrlruntimemetrics registry
+// from both the prometheus default registry and the ctrlruntimemetrics registry.
 func New(listenAddress string) *MetricsServer {
 	return &MetricsServer{
 		gatherers:     []prometheus.Gatherer{prometheus.DefaultGatherer, ctrlruntimemetrics.Registry},
@@ -56,13 +53,13 @@ func New(listenAddress string) *MetricsServer {
 // both the default prometheus registry and the ctrltuntimemetrics registry.
 // The background is that the latter is not configurable at all and we don't
 // want to force developers into using it, because that is counterintuitive
-// and prone to be forgotten
+// and prone to be forgotten.
 type MetricsServer struct {
 	gatherers     prometheus.Gatherers
 	listenAddress string
 }
 
-// Start implements sigs.k8s.io/controller-runtime/pkg/manager.Runnable
+// Start implements sigs.k8s.io/controller-runtime/pkg/manager.Runnable.
 func (m *MetricsServer) Start(ctx context.Context) error {
 	if len(m.gatherers) < 1 {
 		return errors.New("no gatherers defined")
@@ -73,18 +70,29 @@ func (m *MetricsServer) Start(ctx context.Context) error {
 		prometheus.DefaultRegisterer,
 		promhttp.HandlerFor(m.gatherers, promhttp.HandlerOpts{}),
 	))
-	s := http.Server{
-		Addr:         m.listenAddress,
-		Handler:      mux,
-		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 10 * time.Second,
+
+	// a bare ListenAndServe ignores ctx and stalls the manager's shutdown
+	s := &manager.Server{
+		Name: "metrics",
+		Server: &http.Server{
+			Addr:         m.listenAddress,
+			Handler:      mux,
+			ReadTimeout:  5 * time.Second,
+			WriteTimeout: 2 * time.Minute,
+		},
+		// the manager gives all runnables 30s in total, a slow scrape must not use them up
+		ShutdownTimeout: ptr.To(5 * time.Second),
 	}
 
-	return fmt.Errorf("metrics server stopped: %v", s.ListenAndServe())
+	if err := s.Start(ctx); err != nil {
+		return fmt.Errorf("metrics server stopped: %w", err)
+	}
+
+	return nil
 }
 
 // MetricsServer implements LeaderElectionRunnable to indicate that it does not require to run
-// within an elected leader
+// within an elected leader.
 var _ manager.LeaderElectionRunnable = &MetricsServer{}
 
 func (m *MetricsServer) NeedLeaderElection() bool {

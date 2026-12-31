@@ -18,21 +18,20 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 
-	"github.com/go-test/deep"
 	"go.uber.org/zap"
 
 	"k8c.io/kubermatic/v2/pkg/controller/nodeport-proxy/envoymanager"
 	"k8c.io/kubermatic/v2/pkg/resources/nodeportproxy"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -77,10 +76,6 @@ func TestReconciliation(t *testing.T) {
 			expectedServices: corev1.ServiceList{
 				Items: []corev1.Service{
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						Spec: corev1.ServiceSpec{
 							ClusterIP: "1.2.3.4",
 							Ports: []corev1.ServicePort{{
@@ -90,10 +85,6 @@ func TestReconciliation(t *testing.T) {
 						},
 					},
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:       "lb-ns",
 							Name:            "lb",
@@ -147,10 +138,6 @@ func TestReconciliation(t *testing.T) {
 			expectedServices: corev1.ServiceList{
 				Items: []corev1.Service{
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Annotations: map[string]string{"nodeport-proxy.k8s.io/expose": "true"},
 						},
@@ -162,10 +149,6 @@ func TestReconciliation(t *testing.T) {
 						},
 					},
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:       "lb-ns",
 							Name:            "lb",
@@ -216,10 +199,6 @@ func TestReconciliation(t *testing.T) {
 			expectedServices: corev1.ServiceList{
 				Items: []corev1.Service{
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Annotations: map[string]string{"nodeport-proxy.k8s.io/expose": "true"},
 						},
@@ -231,10 +210,6 @@ func TestReconciliation(t *testing.T) {
 						},
 					},
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:       "lb-ns",
 							Name:            "lb",
@@ -295,10 +270,6 @@ func TestReconciliation(t *testing.T) {
 			expectedServices: corev1.ServiceList{
 				Items: []corev1.Service{
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:   "cluster",
 							Name:        "apiserver",
@@ -313,10 +284,6 @@ func TestReconciliation(t *testing.T) {
 						},
 					},
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:       "lb-ns",
 							Name:            "lb",
@@ -386,10 +353,6 @@ func TestReconciliation(t *testing.T) {
 			expectedServices: corev1.ServiceList{
 				Items: []corev1.Service{
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:   "cluster",
 							Name:        "apiserver",
@@ -404,10 +367,6 @@ func TestReconciliation(t *testing.T) {
 						},
 					},
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:       "lb-ns",
 							Name:            "lb",
@@ -469,10 +428,6 @@ func TestReconciliation(t *testing.T) {
 			expectedServices: corev1.ServiceList{
 				Items: []corev1.Service{
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:   "cluster",
 							Name:        "apiserver",
@@ -487,10 +442,6 @@ func TestReconciliation(t *testing.T) {
 						},
 					},
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:       "lb-ns",
 							Name:            "lb",
@@ -552,10 +503,6 @@ func TestReconciliation(t *testing.T) {
 			expectedServices: corev1.ServiceList{
 				Items: []corev1.Service{
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:   "cluster",
 							Name:        "apiserver",
@@ -570,10 +517,6 @@ func TestReconciliation(t *testing.T) {
 						},
 					},
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:       "lb-ns",
 							Name:            "lb",
@@ -641,10 +584,6 @@ func TestReconciliation(t *testing.T) {
 			expectedServices: corev1.ServiceList{
 				Items: []corev1.Service{
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:   "cluster",
 							Name:        "apiserver",
@@ -659,10 +598,6 @@ func TestReconciliation(t *testing.T) {
 						},
 					},
 					{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "v1",
-							Kind:       "Service",
-						},
 						ObjectMeta: metav1.ObjectMeta{
 							Namespace:       "lb-ns",
 							Name:            "lb",
@@ -729,10 +664,8 @@ func TestReconciliation(t *testing.T) {
 				tc.expectedServices.Items[i].ResourceVersion = ""
 			}
 
-			if diff := deep.Equal(resultingServices.Items, tc.expectedServices.Items); diff != nil {
-				expected, _ := json.Marshal(tc.expectedServices.Items)
-				actual, _ := json.Marshal(resultingServices.Items)
-				t.Fatalf("resulting services differ from expected services, diff:\n%v, expected:\n%s\nactual:\n%s", diff, expected, actual)
+			if !diff.SemanticallyEqual(resultingServices.Items, tc.expectedServices.Items) {
+				t.Fatalf("resulting services differ from expected services:\n%s", diff.ObjectDiff(tc.expectedServices.Items, resultingServices.Items))
 			}
 		})
 	}
@@ -745,7 +678,7 @@ func TestReconciliation(t *testing.T) {
 // * Treat the name of the Port on the LoadBalancer service as canonical source of truth
 // * Copy over the NodePort from the LoadBalancer service
 // * If there is no corresponding port on the LoadBalancer service use the new name schema
-// * If there is no corresponding port on the LoadBalancer service reset the NodePort
+// * If there is no corresponding port on the LoadBalancer service reset the NodePort.
 func TestFillNodePortsAndNames(t *testing.T) {
 	testCases := []struct {
 		name      string

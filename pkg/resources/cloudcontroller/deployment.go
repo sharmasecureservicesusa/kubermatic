@@ -20,12 +20,16 @@ import (
 	"errors"
 	"fmt"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/apiserver"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/vpnsidecar"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
@@ -34,29 +38,55 @@ const (
 	openvpnClientContainerName = "openvpn-client"
 )
 
-// DeploymentCreator returns the function to create and update the external cloud provider deployment.
-func DeploymentCreator(data *resources.TemplateData) reconciling.NamedDeploymentCreatorGetter {
-	var creatorGetter reconciling.NamedDeploymentCreatorGetter
+type ccmDeploymentReconcilerFunc func(*resources.TemplateData) reconciling.NamedDeploymentReconcilerFactory
 
-	switch {
-	case data.Cluster().Spec.Cloud.Openstack != nil:
-		creatorGetter = openStackDeploymentCreator(data)
+func getCCMDeploymentReconciler(spec *kubermaticv1.ClusterSpec) ccmDeploymentReconcilerFunc {
+	if spec != nil {
+		switch {
+		case spec.Cloud.AWS != nil:
+			return awsDeploymentReconciler
 
-	case data.Cluster().Spec.Cloud.Hetzner != nil:
-		creatorGetter = hetznerDeploymentCreator(data)
+		case spec.Cloud.Azure != nil:
+			return azureDeploymentReconciler
 
-	case data.Cluster().Spec.Cloud.Anexia != nil:
-		creatorGetter = anexiaDeploymentCreator(data)
+		case spec.Cloud.Openstack != nil:
+			return openStackDeploymentReconciler
 
-	case data.Cluster().Spec.Cloud.VSphere != nil:
-		creatorGetter = vsphereDeploymentCreator(data)
+		case spec.Cloud.Hetzner != nil:
+			return hetznerDeploymentReconciler
 
-	case data.Cluster().Spec.Cloud.Kubevirt != nil:
-		creatorGetter = kubevirtDeploymentCreator(data)
+		case spec.Cloud.GCP != nil:
+			return gcpDeploymentReconciler
+
+		case spec.Cloud.Anexia != nil:
+			return anexiaDeploymentReconciler
+
+		case spec.Cloud.VSphere != nil:
+			return vsphereDeploymentReconciler
+
+		case spec.Cloud.Kubevirt != nil:
+			return kubevirtDeploymentReconciler
+
+		case spec.Cloud.Digitalocean != nil:
+			return digitalOceanDeploymentReconciler
+		}
 	}
 
-	if creatorGetter != nil {
-		return func() (name string, create reconciling.DeploymentCreator) {
+	return nil
+}
+
+func HasCCM(spec *kubermaticv1.ClusterSpec) bool {
+	return getCCMDeploymentReconciler(spec) != nil
+}
+
+// DeploymentReconciler returns the function to create and update the external cloud provider deployment.
+func DeploymentReconciler(data *resources.TemplateData) reconciling.NamedDeploymentReconcilerFactory {
+	deployer := getCCMDeploymentReconciler(&data.Cluster().Spec)
+
+	if deployer != nil {
+		creatorGetter := deployer(data)
+
+		return func() (name string, create reconciling.DeploymentReconciler) {
 			name, creator := creatorGetter()
 
 			return name, func(dep *appsv1.Deployment) (*appsv1.Deployment, error) {
@@ -67,20 +97,40 @@ func DeploymentCreator(data *resources.TemplateData) reconciling.NamedDeployment
 					return nil, err
 				}
 
-				containerNames := sets.NewString(ccmContainerName, openvpnClientContainerName)
+				baseLabels := resources.BaseAppLabels(name, nil)
+				kubernetes.EnsureLabels(modified, baseLabels)
+				kubernetes.EnsureAnnotations(&modified.Spec.Template, map[string]string{
+					resources.ClusterLastRestartAnnotation: data.Cluster().Annotations[resources.ClusterLastRestartAnnotation],
+				})
 
-				wrappedPodSpec, err := apiserver.IsRunningWrapper(data, modified.Spec.Template.Spec, containerNames)
-				if err != nil {
-					return nil, fmt.Errorf("failed to add apiserver.IsRunningWrapper: %v", err)
+				modified.Spec.Selector = &metav1.LabelSelector{
+					MatchLabels: baseLabels,
 				}
-				modified.Spec.Template.Spec = *wrappedPodSpec
+
+				containerNames := sets.New(ccmContainerName)
+
+				if !data.IsKonnectivityEnabled() {
+					// inject the openVPN sidecar container
+					openvpnSidecar, err := vpnsidecar.OpenVPNSidecarContainer(data, openvpnClientContainerName)
+					if err != nil {
+						return nil, fmt.Errorf("failed to get openvpn sidecar: %w", err)
+					}
+					modified.Spec.Template.Spec.Containers = append(modified.Spec.Template.Spec.Containers, *openvpnSidecar)
+
+					containerNames.Insert(openvpnSidecar.Name)
+				}
+
+				modified.Spec.Template, err = apiserver.IsRunningWrapper(data, modified.Spec.Template, containerNames)
+				if err != nil {
+					return nil, fmt.Errorf("failed to add apiserver.IsRunningWrapper: %w", err)
+				}
 
 				return modified, nil
 			}
 		}
 	}
 
-	return func() (name string, create reconciling.DeploymentCreator) {
+	return func() (name string, create reconciling.DeploymentReconciler) {
 		return "unsupported", func(dep *appsv1.Deployment) (*appsv1.Deployment, error) {
 			return nil, errors.New("unsupported external cloud controller")
 		}

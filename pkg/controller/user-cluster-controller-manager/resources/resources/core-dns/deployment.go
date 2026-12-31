@@ -17,21 +17,25 @@ limitations under the License.
 package coredns
 
 import (
+	"errors"
 	"fmt"
 
-	"github.com/Masterminds/semver/v3"
+	semverlib "github.com/Masterminds/semver/v3"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/dns"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	policyv1beta1 "k8s.io/api/policy/v1beta1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 var (
@@ -49,22 +53,48 @@ var (
 	}
 )
 
-// DeploymentCreator returns the function to create and update the CoreDNS deployment
-func DeploymentCreator(kubernetesVersion *semver.Version) reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
+func getReplicas(cluster *kubermaticv1.Cluster) (*int32, error) {
+	if coredns := cluster.Spec.ComponentsOverride.CoreDNS; coredns != nil && coredns.Replicas != nil {
+		if network := cluster.Spec.ClusterNetwork; network.CoreDNSReplicas != nil && *network.CoreDNSReplicas != *coredns.Replicas {
+			return nil, errors.New("both the new spec.componentsOverride.coreDNS.replicas and deprecated spec.clusterNetwork.coreDNSReplicas fields are set")
+		}
+
+		return coredns.Replicas, nil
+	}
+
+	if network := cluster.Spec.ClusterNetwork; network.CoreDNSReplicas != nil {
+		return network.CoreDNSReplicas, nil
+	}
+
+	return ptr.To[int32](2), nil
+}
+
+// DeploymentReconciler returns the function to create and update the CoreDNS deployment.
+func DeploymentReconciler(kubernetesVersion *semverlib.Version, cluster *kubermaticv1.Cluster, imageRewriter registry.ImageRewriter) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (string, reconciling.DeploymentReconciler) {
 		return resources.CoreDNSDeploymentName, func(dep *appsv1.Deployment) (*appsv1.Deployment, error) {
-			dep.Name = resources.CoreDNSDeploymentName
-			dep.Namespace = metav1.NamespaceSystem
 			dep.Labels = resources.BaseAppLabels(resources.CoreDNSDeploymentName, nil)
 
-			dep.Spec.Replicas = resources.Int32(2)
+			replicas, err := getReplicas(cluster)
+			if err != nil {
+				return nil, fmt.Errorf("failed to determine CoreDNS replicas: %w", err)
+			}
+
+			dep.Spec.Replicas = replicas
+
 			// The Selector is immutable, so we don't change it if it's set. This happens in upgrade cases
 			// where coredns is switched from a manifest based addon to a user-cluster-controller-manager resource
 			if dep.Spec.Selector == nil {
 				dep.Spec.Selector = &metav1.LabelSelector{
-					MatchLabels: resources.BaseAppLabels(resources.CoreDNSDeploymentName,
-						map[string]string{"app.kubernetes.io/name": "kube-dns"}),
+					MatchLabels: resources.BaseAppLabels(resources.CoreDNSDeploymentName, map[string]string{
+						"app.kubernetes.io/name": "kube-dns",
+					}),
 				}
+			}
+
+			if dep.Spec.Template.Labels == nil {
+				// has to be the same as the selector
+				dep.Spec.Template.Labels = dep.Spec.Selector.MatchLabels
 			}
 
 			iptr := intstr.FromInt(1)
@@ -76,36 +106,60 @@ func DeploymentCreator(kubernetesVersion *semver.Version) reconciling.NamedDeplo
 					MaxSurge:       &sptr,
 				},
 			}
-			// has to be the same as the selector
-			if dep.Spec.Template.ObjectMeta.Labels == nil {
-				dep.Spec.Template.ObjectMeta = metav1.ObjectMeta{
-					Labels: resources.BaseAppLabels(resources.CoreDNSDeploymentName,
-						map[string]string{"app.kubernetes.io/name": "kube-dns"}),
-				}
-			}
+
+			kubernetes.EnsureAnnotations(&dep.Spec.Template, map[string]string{
+				resources.ClusterAutoscalerSafeToEvictVolumesAnnotation: "tmp",
+			})
 
 			dep.Spec.Template.Spec.PriorityClassName = "system-cluster-critical"
 			dep.Spec.Template.Spec.DNSPolicy = corev1.DNSDefault
+			dep.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
+				SeccompProfile: &corev1.SeccompProfile{
+					Type: corev1.SeccompProfileTypeRuntimeDefault,
+				},
+			}
 
 			volumes := getVolumes()
 			dep.Spec.Template.Spec.Volumes = volumes
 
-			dep.Spec.Template.Spec.Containers = getContainers(kubernetesVersion)
-			err := resources.SetResourceRequirements(dep.Spec.Template.Spec.Containers, defaultResourceRequirements, nil, dep.Annotations)
+			overrides := resources.GetOverrides(cluster.Spec.ComponentsOverride)
+
+			dep.Spec.Template.Spec.Containers = getContainers(kubernetesVersion, imageRewriter)
+			err = resources.SetResourceRequirements(dep.Spec.Template.Spec.Containers, defaultResourceRequirements, overrides, dep.Annotations)
 			if err != nil {
-				return nil, fmt.Errorf("failed to set resource requirements: %v", err)
+				return nil, fmt.Errorf("failed to set resource requirements: %w", err)
+			}
+
+			if coredns := cluster.Spec.ComponentsOverride.CoreDNS; coredns != nil {
+				dep.Spec.Template.Spec.Tolerations = coredns.Tolerations
 			}
 
 			dep.Spec.Template.Spec.ServiceAccountName = resources.CoreDNSServiceAccountName
+
+			dep.Spec.Template.Spec.Affinity = &corev1.Affinity{
+				PodAntiAffinity: &corev1.PodAntiAffinity{
+					PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{
+						{
+							Weight: 10,
+							PodAffinityTerm: corev1.PodAffinityTerm{
+								LabelSelector: &metav1.LabelSelector{
+									MatchLabels: resources.BaseAppLabels(resources.CoreDNSDeploymentName, nil),
+								},
+								TopologyKey: resources.TopologyKeyHostname,
+							},
+						},
+					},
+				},
+			}
 
 			return dep, nil
 		}
 	}
 }
 
-func PodDisruptionBudgetCreator() reconciling.NamedPodDisruptionBudgetCreatorGetter {
-	return func() (string, reconciling.PodDisruptionBudgetCreator) {
-		return resources.CoreDNSPodDisruptionBudgetName, func(pdb *policyv1beta1.PodDisruptionBudget) (*policyv1beta1.PodDisruptionBudget, error) {
+func PodDisruptionBudgetReconciler() reconciling.NamedPodDisruptionBudgetReconcilerFactory {
+	return func() (string, reconciling.PodDisruptionBudgetReconciler) {
+		return resources.CoreDNSPodDisruptionBudgetName, func(pdb *policyv1.PodDisruptionBudget) (*policyv1.PodDisruptionBudget, error) {
 			iptr := intstr.FromInt(1)
 			pdb.Spec.MinAvailable = &iptr
 			pdb.Spec.Selector = &metav1.LabelSelector{
@@ -117,11 +171,11 @@ func PodDisruptionBudgetCreator() reconciling.NamedPodDisruptionBudgetCreatorGet
 	}
 }
 
-func getContainers(clusterVersion *semver.Version) []corev1.Container {
+func getContainers(clusterVersion *semverlib.Version, imageRewriter registry.ImageRewriter) []corev1.Container {
 	return []corev1.Container{
 		{
 			Name:            resources.CoreDNSDeploymentName,
-			Image:           fmt.Sprintf("%s/%s", resources.RegistryK8SGCR, dns.GetCoreDNSImage(clusterVersion)),
+			Image:           registry.Must(imageRewriter(fmt.Sprintf("%s/%s", resources.RegistryK8S, dns.CoreDNSImage(clusterVersion)))),
 			ImagePullPolicy: corev1.PullIfNotPresent,
 
 			Args: []string{"-conf", "/etc/coredns/Corefile"},
@@ -155,7 +209,7 @@ func getContainers(clusterVersion *semver.Version) []corev1.Container {
 			},
 
 			LivenessProbe: &corev1.Probe{
-				Handler: corev1.Handler{
+				ProbeHandler: corev1.ProbeHandler{
 					HTTPGet: &corev1.HTTPGetAction{
 						Path:   "/health",
 						Port:   intstr.FromInt(8080),
@@ -170,7 +224,7 @@ func getContainers(clusterVersion *semver.Version) []corev1.Container {
 			},
 
 			ReadinessProbe: &corev1.Probe{
-				Handler: corev1.Handler{
+				ProbeHandler: corev1.ProbeHandler{
 					HTTPGet: &corev1.HTTPGetAction{
 						Path:   "/health",
 						Port:   intstr.FromInt(8080),
@@ -183,8 +237,8 @@ func getContainers(clusterVersion *semver.Version) []corev1.Container {
 				FailureThreshold: 3,
 			},
 			SecurityContext: &corev1.SecurityContext{
-				ReadOnlyRootFilesystem:   pointer.BoolPtr(true),
-				AllowPrivilegeEscalation: pointer.BoolPtr(false),
+				ReadOnlyRootFilesystem:   ptr.To(true),
+				AllowPrivilegeEscalation: ptr.To(false),
 				Capabilities: &corev1.Capabilities{
 					Add: []corev1.Capability{
 						"NET_BIND_SERVICE",

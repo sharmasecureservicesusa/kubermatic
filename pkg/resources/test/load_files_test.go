@@ -21,148 +21,76 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/Masterminds/semver/v3"
-	"github.com/ghodss/yaml"
-	"github.com/pmezard/go-difflib/difflib"
+	semverlib "github.com/Masterminds/semver/v3"
+	velerov1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
+	"go.uber.org/zap"
 
-	providerconfig "github.com/kubermatic/machine-controller/pkg/providerconfig/types"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	ksemver "k8c.io/kubermatic/sdk/v2/semver"
+	"k8c.io/kubermatic/v2/pkg/cni"
 	kubernetescontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/kubernetes"
 	monitoringcontroller "k8c.io/kubermatic/v2/pkg/controller/seed-controller-manager/monitoring"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/defaulting"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates"
-	"k8c.io/kubermatic/v2/pkg/resources/cloudcontroller"
 	metricsserver "k8c.io/kubermatic/v2/pkg/resources/metrics-server"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
-	ksemver "k8c.io/kubermatic/v2/pkg/semver"
+	"k8c.io/kubermatic/v2/pkg/resources/reconciling/modifier"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
+	"k8c.io/kubermatic/v2/pkg/test/generator"
 	"k8c.io/kubermatic/v2/pkg/version"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
+	"k8c.io/machine-controller/sdk/providerconfig"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
-	batchv1beta1 "k8s.io/api/batch/v1beta1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	policyv1beta1 "k8s.io/api/policy/v1beta1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/utils/pointer"
-	ctrlruntimefakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"k8s.io/utils/ptr"
+	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 )
 
-var update = flag.Bool("update", false, "Update test fixtures")
+var (
+	update     = flag.Bool("update", false, "Update test fixtures")
+	fixtureDir = "fixtures"
 
-func checkTestResult(t *testing.T, resFile string, testObj interface{}) {
-	path := filepath.Join("./fixtures", resFile+".yaml")
-	jsonRes, err := json.Marshal(testObj)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := yaml.JSONToYAML(jsonRes)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	res = append([]byte("# This file has been generated, DO NOT EDIT.\n\n"), res...)
-
-	if *update {
-		if err := ioutil.WriteFile(path, res, 0644); err != nil {
-			t.Fatalf("failed to update fixtures: %v", err)
-		}
-	}
-
-	exp, err := ioutil.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	resStr := strings.TrimSpace(string(res))
-	expStr := strings.TrimSpace(string(exp))
-
-	diff := difflib.UnifiedDiff{
-		A:        difflib.SplitLines(expStr),
-		B:        difflib.SplitLines(resStr),
-		FromFile: "Fixture",
-		ToFile:   "Current",
-		Context:  3,
-	}
-	diffStr, err := difflib.GetUnifiedDiffString(diff)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if resStr != expStr {
-		t.Errorf("\nDeployment file changed and does not match fixture(%q) anymore: \n %s\n\nMake sure you update all fixtures after changing templates. If the diff seems valid, run the tests again with '-update'", path, diffStr)
-	}
-}
-
-type testCase struct {
-	provider string
-	version  semver.Version
-	features map[string]bool
-}
-
-// name returns the name for the current test case.
-func (tc testCase) name() string {
-	b := strings.Builder{}
-	b.WriteString("resources-")
-	b.WriteString(tc.provider)
-	b.WriteRune('-')
-	b.WriteString(tc.version.String())
-	for f, active := range tc.features {
-		if active {
-			b.WriteRune('-')
-			b.WriteString(f)
-		}
-	}
-	return b.String()
-}
-
-// fixturePath returns the path to the fixture for the targeted resource.
-func (tc testCase) fixturePath(resType, resName string) string {
-	b := strings.Builder{}
-	b.WriteString(resType)
-	b.WriteRune('-')
-	b.WriteString(tc.provider)
-	b.WriteRune('-')
-	b.WriteString(tc.version.String())
-	b.WriteRune('-')
-	b.WriteString(resName)
-	for f, active := range tc.features {
-		if active {
-			b.WriteRune('-')
-			b.WriteString(f)
-		}
-	}
-	return b.String()
-}
-
-func TestLoadFiles(t *testing.T) {
-	versions := []*version.Version{
+	kubernetesVersions = []*version.Version{
 		{
-			Version: semver.MustParse("1.19.0"),
+			Version: semverlib.MustParse("1.34.0"),
 		},
 		{
-			Version: semver.MustParse("1.20.0"),
+			Version: semverlib.MustParse("1.35.0"),
 		},
 		{
-			Version: semver.MustParse("1.21.0"),
+			Version: semverlib.MustParse("1.36.0"),
 		},
 		{
-			Version: semver.MustParse("1.22.1"),
+			Version: semverlib.MustParse("1.37.0"),
 		},
 	}
 
-	clouds := map[string]kubermaticv1.CloudSpec{
+	featureSets = []map[string]bool{
+		{},
+		{kubermaticv1.ClusterFeatureExternalCloudProvider: true},
+	}
+
+	cloudProviders = map[string]kubermaticv1.CloudSpec{
 		"azure": {
+			ProviderName: string(kubermaticv1.AzureCloudProvider),
 			Azure: &kubermaticv1.AzureCloudSpec{
 				TenantID:        "az-tenant-id",
 				SubscriptionID:  "az-subscription-id",
@@ -178,52 +106,113 @@ func TestLoadFiles(t *testing.T) {
 			},
 		},
 		"vsphere": {
+			ProviderName: string(kubermaticv1.VSphereCloudProvider),
 			VSphere: &kubermaticv1.VSphereCloudSpec{
 				Username: "vs-username",
 				Password: "vs-password",
 			},
 		},
 		"digitalocean": {
+			ProviderName: string(kubermaticv1.DigitaloceanCloudProvider),
 			Digitalocean: &kubermaticv1.DigitaloceanCloudSpec{
 				Token: "do-token",
 			},
 		},
 		"aws": {
+			ProviderName: string(kubermaticv1.AWSCloudProvider),
 			AWS: &kubermaticv1.AWSCloudSpec{
-				AccessKeyID:         "aws-access-key-id",
-				SecretAccessKey:     "aws-secret-access-key",
-				InstanceProfileName: "aws-instance-profile-name",
-				RoleName:            "aws-role-name",
-				RouteTableID:        "aws-route-table-id",
-				SecurityGroupID:     "aws-security-group",
-				VPCID:               "aws-vpn-id",
-				ControlPlaneRoleARN: "aws-role-arn",
+				AccessKeyID:          "aws-access-key-id",
+				SecretAccessKey:      "aws-secret-access-key",
+				AssumeRoleARN:        "aws-assume-role-arn",
+				AssumeRoleExternalID: "aws-assume-role-external-id",
+				InstanceProfileName:  "aws-instance-profile-name",
+				RouteTableID:         "aws-route-table-id",
+				SecurityGroupID:      "aws-security-group",
+				VPCID:                "aws-vpn-id",
+				ControlPlaneRoleARN:  "aws-role-arn",
+			},
+		},
+		"gcp": {
+			ProviderName: string(kubermaticv1.GCPCloudProvider),
+			GCP: &kubermaticv1.GCPCloudSpec{
+				ServiceAccount: "eyJ0aGlzaXMiOiJqc29uIn0=",
 			},
 		},
 		"openstack": {
+			ProviderName: string(kubermaticv1.OpenstackCloudProvider),
 			Openstack: &kubermaticv1.OpenstackCloudSpec{
 				SubnetID:       "openstack-subnet-id",
 				Username:       "openstack-username",
-				Tenant:         "openstack-tenant",
+				Project:        "openstack-project",
 				Domain:         "openstack-domain",
 				FloatingIPPool: "openstack-floating-ip-pool",
 				Network:        "openstack-network",
 				Password:       "openstack-password",
 				RouterID:       "openstack-router-id",
-				SecurityGroups: "openstack-security-group1,openstack-security-group2",
+				SecurityGroups: "openstack-security-group1",
 			},
 		},
 		"bringyourown": {
+			ProviderName: string(kubermaticv1.BringYourOwnCloudProvider),
 			BringYourOwn: &kubermaticv1.BringYourOwnCloudSpec{},
+		},
+		"baremetal": {
+			ProviderName: string(kubermaticv1.BaremetalCloudProvider),
+			Baremetal:    &kubermaticv1.BaremetalCloudSpec{},
+		},
+		"edge": {
+			ProviderName: string(kubermaticv1.EdgeCloudProvider),
+			Edge:         &kubermaticv1.EdgeCloudSpec{},
+		},
+		"vcd": {
+			ProviderName: string(kubermaticv1.VMwareCloudDirectorCloudProvider),
+			VMwareCloudDirector: &kubermaticv1.VMwareCloudDirectorCloudSpec{
+				Username:     "vcd-username",
+				Password:     "vcd-password",
+				APIToken:     "vcd-api-token",
+				Organization: "vcd-organization",
+				VDC:          "vcd-vdc",
+				OVDCNetwork:  "vcd-ovdc-network",
+				OVDCNetworks: []string{"vcd-ovdc-network1", "vcd-ovdc-network2"},
+				VApp:         "vcd-vapp",
+			},
 		},
 	}
 
-	featureSets := []map[string]bool{
-		{},
-		{kubermaticv1.ClusterFeatureExternalCloudProvider: true},
+	config = &kubermaticv1.KubermaticConfiguration{
+		Spec: kubermaticv1.KubermaticConfigurationSpec{
+			UserCluster: kubermaticv1.KubermaticUserClusterConfiguration{
+				Monitoring: kubermaticv1.KubermaticUserClusterMonitoringConfiguration{
+					ScrapeAnnotationPrefix: defaulting.DefaultUserClusterScrapeAnnotationPrefix,
+					CustomScrapingConfigs: `
+- job_name: custom-test-config
+  scheme: https
+  metrics_path: '/metrics'
+  static_configs:
+  - targets:
+    - 'foo.bar:12345'
+`,
+				},
+			},
+		},
 	}
 
-	dc := &kubermaticv1.Datacenter{
+	seed = &kubermaticv1.Seed{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-seed",
+			Namespace: "kubermatic",
+		},
+		Spec: kubermaticv1.SeedSpec{
+			ProxySettings: &kubermaticv1.ProxySettings{
+				HTTPProxy: kubermaticv1.NewProxyValue("http://my-corp"),
+			},
+			MLA: &kubermaticv1.SeedMLASettings{
+				UserClusterMLAEnabled: true,
+			},
+		},
+	}
+
+	datacenter = &kubermaticv1.Datacenter{
 		Spec: kubermaticv1.DatacenterSpec{
 			Azure: &kubermaticv1.DatacenterSpecAzure{
 				Location: "az-location",
@@ -239,8 +228,6 @@ func TestLoadFiles(t *testing.T) {
 			AWS: &kubermaticv1.DatacenterSpecAWS{
 				Images: kubermaticv1.ImageList{
 					providerconfig.OperatingSystemUbuntu:  "ubuntu-ami",
-					providerconfig.OperatingSystemCentOS:  "centos-ami",
-					providerconfig.OperatingSystemSLES:    "sles-ami",
 					providerconfig.OperatingSystemRHEL:    "rhel-ami",
 					providerconfig.OperatingSystemFlatcar: "flatcar-ami",
 				},
@@ -256,14 +243,195 @@ func TestLoadFiles(t *testing.T) {
 				IgnoreVolumeAZ:   true,
 				Region:           "cbk",
 			},
+			VMwareCloudDirector: &kubermaticv1.DatacenterSpecVMwareCloudDirector{
+				URL:                   "https://example.com/",
+				DefaultCatalog:        "default-catalog",
+				DefaultStorageProfile: "default-storage-profile",
+				Templates: kubermaticv1.ImageList{
+					providerconfig.OperatingSystemUbuntu: "ubuntu",
+				},
+			},
 		},
 	}
+)
 
-	kubermaticVersions := kubermatic.NewFakeVersions()
+func checkTestResult(t *testing.T, resFile string, testObj interface{}) {
+	path := filepath.Join(fixtureDir, resFile+".yaml")
+	jsonRes, err := json.Marshal(testObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := yaml.JSONToYAML(jsonRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res = append([]byte("# This file has been generated, DO NOT EDIT.\n\n"), res...)
+
+	if *update {
+		if err := os.WriteFile(path, res, 0o644); err != nil {
+			t.Fatalf("failed to update fixtures: %v", err)
+		}
+	}
+
+	exp, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resStr := strings.TrimSpace(string(res))
+	expStr := strings.TrimSpace(string(exp))
+
+	if resStr != expStr {
+		t.Errorf("Deployment file changed and does not match fixture(%q) anymore. Make sure you update all fixtures after changing templates. If the diff seems valid, run the tests again with '-update':\n%v", path, diff.StringDiff(expStr, resStr))
+	}
+}
+
+type testCase struct {
+	provider string
+	version  semverlib.Version
+	features map[string]bool
+}
+
+// name returns the name for the current test case.
+func (tc testCase) enabledFeatures() string {
+	features := sets.New[string]()
+	for f, active := range tc.features {
+		if active {
+			features.Insert(f)
+		}
+	}
+
+	return strings.Join(sets.List(features), "-")
+}
+
+// name returns the name for the current test case.
+func (tc testCase) name() string {
+	name := fmt.Sprintf("resources-%s-%s", tc.provider, tc.version)
+	if features := tc.enabledFeatures(); len(features) > 0 {
+		name += "-" + features
+	}
+	return name
+}
+
+// fixturePath returns the path to the fixture for the targeted resource.
+func (tc testCase) fixturePath(resType, resName string) string {
+	path := fmt.Sprintf("%s-%s-%s-%s", resType, tc.provider, tc.version, resName)
+	if features := tc.enabledFeatures(); len(features) > 0 {
+		path += "-" + features
+	}
+	return path
+}
+
+func createClusterObject(version semverlib.Version, cloudSpec kubermaticv1.CloudSpec, features map[string]bool) *kubermaticv1.Cluster {
+	sversion := *ksemver.NewSemverOrDie(version.String())
+
+	return &kubermaticv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "de-test-01",
+			UID:  types.UID("1234567890"),
+			Labels: map[string]string{
+				"my-label":                     "my-value",
+				kubermaticv1.ProjectIDLabelKey: "my-project",
+			},
+		},
+		Spec: kubermaticv1.ClusterSpec{
+			Features:       features,
+			ExposeStrategy: kubermaticv1.ExposeStrategyLoadBalancer,
+			Cloud:          cloudSpec,
+			Version:        sversion,
+			ClusterNetwork: kubermaticv1.ClusterNetworkingConfig{
+				Services: kubermaticv1.NetworkRanges{
+					CIDRBlocks: []string{"10.240.16.0/20"},
+				},
+				Pods: kubermaticv1.NetworkRanges{
+					CIDRBlocks: []string{"172.25.0.0/16"},
+				},
+				DNSDomain:                "cluster.local",
+				ProxyMode:                resources.IPVSProxyMode,
+				NodeLocalDNSCacheEnabled: ptr.To(true),
+			},
+			CNIPlugin: &kubermaticv1.CNIPluginSettings{
+				Type:    kubermaticv1.CNIPluginTypeCanal,
+				Version: cni.GetDefaultCNIPluginVersion(kubermaticv1.CNIPluginTypeCanal),
+			},
+			MachineNetworks: []kubermaticv1.MachineNetworkingConfig{
+				{
+					CIDR: "192.168.1.1/24",
+					DNSServers: []string{
+						"8.8.8.8",
+					},
+					Gateway: "192.168.1.1",
+				},
+			},
+			ServiceAccount: &kubermaticv1.ServiceAccountSettings{
+				TokenVolumeProjectionEnabled: true,
+			},
+			MLA: &kubermaticv1.MLASettings{
+				MonitoringEnabled: true,
+				LoggingEnabled:    false,
+			},
+		},
+		Status: kubermaticv1.ClusterStatus{
+			NamespaceName: "cluster-de-test-01",
+			Versions: kubermaticv1.ClusterVersionsStatus{
+				ControlPlane:      sversion,
+				Apiserver:         sversion,
+				ControllerManager: sversion,
+				Scheduler:         sversion,
+			},
+			Address: kubermaticv1.ClusterAddress{
+				ExternalName: "jh8j81chn.europe-west3-c.dev.kubermatic.io",
+				IP:           "35.198.93.90",
+				AdminToken:   "6hzr76.u8txpkk4vhgmtgdp",
+				InternalName: "apiserver-external.cluster-de-test-01.svc.cluster.local.",
+				URL:          "https://jh8j81chn.europe-west3-c.dev.kubermatic.io:30000",
+				Port:         30000,
+			},
+		},
+	}
+}
+
+func TestLoadFiles(t *testing.T) {
+	kubermaticVersions := kubermatic.GetFakeVersions()
 	caBundle := certificates.NewFakeCABundle()
 
-	for _, ver := range versions {
-		for prov, cloudspec := range clouds {
+	if *update {
+		if err := os.RemoveAll(fixtureDir); err != nil {
+			t.Fatalf("Failed to remove all old fixtures: %v", err)
+		}
+		if err := os.MkdirAll(fixtureDir, 0o755); err != nil {
+			t.Fatalf("Failed to create fixture directory: %v", err)
+		}
+	}
+
+	entries, err := os.ReadDir(fixtureDir)
+	if err != nil {
+		t.Fatalf("Failed to list existing fixtures: %v", err)
+	}
+
+	allFiles := sets.New[string]()
+	for _, e := range entries {
+		allFiles.Insert(e.Name())
+	}
+
+	markFixtureUsed := func(fixtureName string) {
+		filename := fixtureName + ".yaml"
+		allFiles.Delete(filename)
+	}
+
+	defaultedConfig, err := defaulting.DefaultConfiguration(config, zap.NewNop().Sugar())
+	if err != nil {
+		t.Fatalf("Failed to apply defaults to KubermaticConfiguration: %v", err)
+	}
+
+	defaultedSeed, err := defaulting.DefaultSeed(seed, defaultedConfig, zap.NewNop().Sugar())
+	if err != nil {
+		t.Fatalf("Failed to apply defaults to Seed: %v", err)
+	}
+
+	for _, ver := range kubernetesVersions {
+		for prov, cloudspec := range cloudProviders {
 			for _, features := range featureSets {
 				tc := testCase{
 					provider: prov,
@@ -271,59 +439,7 @@ func TestLoadFiles(t *testing.T) {
 					features: features,
 				}
 				t.Run(tc.name(), func(t *testing.T) {
-					cluster := &kubermaticv1.Cluster{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "de-test-01",
-							UID:  types.UID("1234567890"),
-							Labels: map[string]string{
-								"my-label": "my-value",
-							},
-						},
-						Spec: kubermaticv1.ClusterSpec{
-							Features:       features,
-							ExposeStrategy: kubermaticv1.ExposeStrategyLoadBalancer,
-							Cloud:          cloudspec,
-							Version:        *ksemver.NewSemverOrDie(ver.Version.String()),
-							ClusterNetwork: kubermaticv1.ClusterNetworkingConfig{
-								Services: kubermaticv1.NetworkRanges{
-									CIDRBlocks: []string{"10.240.16.0/20"},
-								},
-								Pods: kubermaticv1.NetworkRanges{
-									CIDRBlocks: []string{"172.25.0.0/16"},
-								},
-								DNSDomain:                "cluster.local",
-								ProxyMode:                resources.IPVSProxyMode,
-								NodeLocalDNSCacheEnabled: pointer.BoolPtr(true),
-							},
-							MachineNetworks: []kubermaticv1.MachineNetworkingConfig{
-								{
-									CIDR: "192.168.1.1/24",
-									DNSServers: []string{
-										"8.8.8.8",
-									},
-									Gateway: "192.168.1.1",
-								},
-							},
-							ServiceAccount: &kubermaticv1.ServiceAccountSettings{
-								TokenVolumeProjectionEnabled: true,
-							},
-							MLA: &kubermaticv1.MLASettings{
-								MonitoringEnabled: true,
-								LoggingEnabled:    false,
-							},
-						},
-						Address: kubermaticv1.ClusterAddress{
-							ExternalName: "jh8j81chn.europe-west3-c.dev.kubermatic.io",
-							IP:           "35.198.93.90",
-							AdminToken:   "6hzr76.u8txpkk4vhgmtgdp",
-							InternalName: "apiserver-external.cluster-de-test-01.svc.cluster.local.",
-							URL:          "https://jh8j81chn.europe-west3-c.dev.kubermatic.io:30000",
-							Port:         30000,
-						},
-						Status: kubermaticv1.ClusterStatus{
-							NamespaceName: "cluster-de-test-01",
-						},
-					}
+					cluster := createClusterObject(*ver.Version, cloudspec, features)
 
 					caBundleConfigMap := &corev1.ConfigMap{
 						ObjectMeta: metav1.ObjectMeta{
@@ -333,14 +449,13 @@ func TestLoadFiles(t *testing.T) {
 						},
 					}
 
-					if features[kubermaticv1.ClusterFeatureExternalCloudProvider] && !cloudcontroller.ExternalCloudControllerFeatureSupported(dc, cluster) {
+					if features[kubermaticv1.ClusterFeatureExternalCloudProvider] && !resources.ExternalCloudControllerFeatureSupported(datacenter, &cluster.Spec.Cloud, cluster.Spec.Version) {
 						t.Log("Unsupported configuration")
 						return
 					}
 
-					dynamicClient := ctrlruntimefakeclient.
+					dynamicClient := fake.
 						NewClientBuilder().
-						WithScheme(scheme.Scheme).
 						WithObjects(
 							&corev1.Secret{
 								ObjectMeta: metav1.ObjectMeta{
@@ -367,6 +482,13 @@ func TestLoadFiles(t *testing.T) {
 								ObjectMeta: metav1.ObjectMeta{
 									ResourceVersion: "123456",
 									Name:            resources.ApiserverTLSSecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.ApiserverAuthenticationConfigurationSecretName,
 									Namespace:       cluster.Status.NamespaceName,
 								},
 							},
@@ -416,6 +538,20 @@ func TestLoadFiles(t *testing.T) {
 								ObjectMeta: metav1.ObjectMeta{
 									ResourceVersion: "123456",
 									Name:            resources.MachineControllerKubeconfigSecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.OperatingSystemManagerKubeconfigSecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.OperatingSystemManagerWebhookKubeconfigSecretName,
 									Namespace:       cluster.Status.NamespaceName,
 								},
 							},
@@ -492,7 +628,21 @@ func TestLoadFiles(t *testing.T) {
 							&corev1.Secret{
 								ObjectMeta: metav1.ObjectMeta{
 									ResourceVersion: "123456",
+									Name:            resources.OperatingSystemManagerWebhookServingCertSecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
 									Name:            resources.InternalUserClusterAdminKubeconfigSecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.UserClusterWebhookServingCertSecretName,
 									Namespace:       cluster.Status.NamespaceName,
 								},
 							},
@@ -524,17 +674,66 @@ func TestLoadFiles(t *testing.T) {
 									Namespace:       cluster.Status.NamespaceName,
 								},
 							},
-							&corev1.ConfigMap{
+							&corev1.Secret{
 								ObjectMeta: metav1.ObjectMeta{
 									ResourceVersion: "123456",
-									Name:            resources.OpenVPNClientConfigsConfigMapName,
+									Name:            resources.ClusterCloudCredentialsSecretName,
 									Namespace:       cluster.Status.NamespaceName,
 								},
 							},
-							&corev1.ConfigMap{
+							&corev1.Secret{
 								ObjectMeta: metav1.ObjectMeta{
 									ResourceVersion: "123456",
-									Name:            resources.CloudConfigConfigMapName,
+									Name:            resources.CloudControllerManagerKubeconfigSecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.CloudConfigSeedSecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.GoogleServiceAccountSecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.CSICloudConfigSecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.VMwareCloudDirectorCSISecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.VMwareCloudDirectorCSIKubeconfigSecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.KonnectivityKubeconfigSecretName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.Secret{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.KonnectivityProxyTLSSecretName,
 									Namespace:       cluster.Status.NamespaceName,
 								},
 							},
@@ -564,6 +763,13 @@ func TestLoadFiles(t *testing.T) {
 								ObjectMeta: metav1.ObjectMeta{
 									ResourceVersion: "123456",
 									Name:            resources.AdmissionControlConfigMapName,
+									Namespace:       cluster.Status.NamespaceName,
+								},
+							},
+							&corev1.ConfigMap{
+								ObjectMeta: metav1.ObjectMeta{
+									ResourceVersion: "123456",
+									Name:            resources.KonnectivityKubeApiserverEgress,
 									Namespace:       cluster.Status.NamespaceName,
 								},
 							},
@@ -623,6 +829,21 @@ func TestLoadFiles(t *testing.T) {
 									ClusterIP: "192.0.2.15",
 								},
 							},
+							&corev1.Service{
+								ObjectMeta: metav1.ObjectMeta{
+									Name:      resources.KonnectivityProxyServiceName,
+									Namespace: cluster.Status.NamespaceName,
+								},
+								Spec: corev1.ServiceSpec{
+									Ports: []corev1.ServicePort{
+										{
+											Port:       443,
+											Protocol:   corev1.ProtocolTCP,
+											TargetPort: intstr.FromInt32(8132),
+										},
+									},
+								},
+							},
 						).
 						Build()
 
@@ -633,178 +854,203 @@ func TestLoadFiles(t *testing.T) {
 						close(stopCh)
 					}()
 
-					promTmpFile, err := ioutil.TempFile("", "kubermatic")
-					if err != nil {
-						t.Fatalf("couldn't create temp file, see: %v", err)
+					cbsl := &kubermaticv1.ClusterBackupStorageLocation{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      "my-backup-location",
+							Namespace: resources.KubermaticNamespace,
+						},
+						Spec: velerov1.BackupStorageLocationSpec{
+							Credential: &corev1.SecretKeySelector{
+								LocalObjectReference: corev1.LocalObjectReference{
+									Name: "my-backup-location-secret", // does not exist in this testcase, doesn't matter
+								},
+							},
+						},
 					}
-
-					promTmpFilePath := promTmpFile.Name()
-					_, err = promTmpFile.WriteString(`- job_name: custom-test-config
-  scheme: https
-  metrics_path: '/metrics'
-  static_configs:
-  - targets:
-    - 'foo.bar:12345'
-`)
-					if err != nil {
-						t.Fatalf("couldn't write to temp file, see: %v", err)
-					}
-					defer (func() {
-						err = os.Remove(promTmpFilePath)
-						if err != nil {
-							t.Fatalf("couldn't delete temp file, see: %v", err)
-						}
-					})()
 
 					ctx := context.Background()
 					data := resources.NewTemplateDataBuilder().
 						WithContext(ctx).
 						WithClient(dynamicClient).
 						WithCluster(cluster).
-						WithDatacenter(dc).
-						WithSeed(&kubermaticv1.Seed{
-							ObjectMeta: metav1.ObjectMeta{Name: "testdc"},
-							Spec: kubermaticv1.SeedSpec{
-								ProxySettings: &kubermaticv1.ProxySettings{
-									HTTPProxy: kubermaticv1.NewProxyValue("http://my-corp"),
-								},
-								MLA: &kubermaticv1.SeedMLASettings{
-									UserClusterMLAEnabled: true,
-								},
-							},
-						}).
+						WithDatacenter(datacenter).
+						WithKubermaticConfiguration(defaultedConfig).
+						WithSeed(defaultedSeed).
 						WithNodeAccessNetwork("192.0.2.0/24").
 						WithEtcdDiskSize(resource.MustParse("5Gi")).
 						WithBackupPeriod(20 * time.Minute).
-						WithMonitoringScrapeAnnotationPrefix("kubermatic_io_monitoring").
-						WithInClusterPrometheusScrapingConfigsFile(promTmpFilePath).
 						WithUserClusterMLAEnabled(true).
 						WithCABundle(caBundle).
 						WithOIDCIssuerURL("https://dev.kubermatic.io/dex").
 						WithOIDCIssuerClientID("kubermaticIssuer").
+						WithOIDCAuthenticationFeatureEnabled(true).
 						WithKubermaticImage("quay.io/kubermatic/kubermatic").
 						WithEtcdLauncherImage("quay.io/kubermatic/etcd-launcher").
 						WithDnatControllerImage("quay.io/kubermatic/kubeletdnat-controller").
+						WithNetworkIntfMgrImage("quay.io/kubermatic/network-interface-manager").
 						WithVersions(kubermaticVersions).
+						WithFailureDomainZoneAntiaffinity(true).
+						WithKonnectivityEnabled(true).
+						WithClusterBackupStorageLocation(cbsl).
 						Build()
 
-					var deploymentCreators []reconciling.NamedDeploymentCreatorGetter
-					deploymentCreators = append(deploymentCreators, kubernetescontroller.GetDeploymentCreators(data, true)...)
-					deploymentCreators = append(deploymentCreators, monitoringcontroller.GetDeploymentCreators(data)...)
-					for _, create := range deploymentCreators {
-						_, creator := create()
-						res, err := creator(&appsv1.Deployment{})
-						if err != nil {
-							t.Fatalf("failed to create Deployment: %v", err)
-						}
-						fixturePath := tc.fixturePath("deployment", res.Name)
-
-						verifyContainerResources(fmt.Sprintf("Deployment/%s", res.Name), res.Spec.Template, t)
-
-						checkTestResult(t, fixturePath, res)
-					}
-
-					var namedConfigMapCreatorGetters []reconciling.NamedConfigMapCreatorGetter
-					namedConfigMapCreatorGetters = append(namedConfigMapCreatorGetters, kubernetescontroller.GetConfigMapCreators(data)...)
-					namedConfigMapCreatorGetters = append(namedConfigMapCreatorGetters, monitoringcontroller.GetConfigMapCreators(data)...)
-					for _, namedGetter := range namedConfigMapCreatorGetters {
-						name, create := namedGetter()
-						res, err := create(&corev1.ConfigMap{})
-						if err != nil {
-							t.Fatalf("failed to create ConfigMap: %v", err)
-						}
-
-						checkTestResult(t, tc.fixturePath("configmap", name), res)
-					}
-
-					serviceCreators := kubernetescontroller.GetServiceCreators(data)
-					for _, creatorGetter := range serviceCreators {
-						name, create := creatorGetter()
-						res, err := create(&corev1.Service{})
-						if err != nil {
-							t.Fatalf("failed to create Service: %v", err)
-						}
-
-						checkTestResult(t, tc.fixturePath("service", name), res)
-					}
-
-					var statefulSetCreators []reconciling.NamedStatefulSetCreatorGetter
-					statefulSetCreators = append(statefulSetCreators, kubernetescontroller.GetStatefulSetCreators(data, false)...)
-					statefulSetCreators = append(statefulSetCreators, monitoringcontroller.GetStatefulSetCreators(data)...)
-					for _, creatorGetter := range statefulSetCreators {
-						_, create := creatorGetter()
-						res, err := create(&appsv1.StatefulSet{})
-						if err != nil {
-							t.Fatalf("failed to create StatefulSet: %v", err)
-						}
-
-						fixturePath := tc.fixturePath("statefulset", res.Name)
-						if err != nil {
-							t.Fatalf("failed to create StatefulSet for %s: %v", fixturePath, err)
-						}
-
-						// Verify that every StatefulSet has the ImagePullSecret set
-						if len(res.Spec.Template.Spec.ImagePullSecrets) == 0 {
-							t.Errorf("StatefulSet %s is missing the ImagePullSecret on the PodTemplate", res.Name)
-						}
-
-						verifyContainerResources(fmt.Sprintf("StatefulSet/%s", res.Name), res.Spec.Template, t)
-
-						checkTestResult(t, fixturePath, res)
-					}
-
-					for _, creatorGetter := range kubernetescontroller.GetPodDisruptionBudgetCreators(data) {
-						name, create := creatorGetter()
-						res, err := create(&policyv1beta1.PodDisruptionBudget{})
-						if err != nil {
-							t.Fatalf("failed to create PodDisruptionBudget: %v", err)
-						}
-
-						fixturePath := tc.fixturePath("poddisruptionbudget", name)
-						if err != nil {
-							t.Fatalf("failed to create PodDisruptionBudget for %s: %v", fixturePath, err)
-						}
-
-						checkTestResult(t, fixturePath, res)
-					}
-
-					for _, creatorGetter := range kubernetescontroller.GetCronJobCreators(data) {
-						_, create := creatorGetter()
-						res, err := create(&batchv1beta1.CronJob{})
-						if err != nil {
-							t.Fatalf("failed to create CronJob: %v", err)
-						}
-
-						fixturePath := tc.fixturePath("cronjob", res.Name)
-						if err != nil {
-							t.Fatalf("failed to create CronJob for %s: %v", fixturePath, err)
-						}
-
-						// Verify that every CronJob has the ImagePullSecret set
-						if len(res.Spec.JobTemplate.Spec.Template.Spec.ImagePullSecrets) == 0 {
-							t.Errorf("CronJob %s is missing the ImagePullSecret on the PodTemplate", res.Name)
-						}
-
-						checkTestResult(t, fixturePath, res)
-					}
-
-					for _, creatorGetter := range kubernetescontroller.GetEtcdBackupConfigCreators(data) {
-						_, create := creatorGetter()
-						res, err := create(&kubermaticv1.EtcdBackupConfig{})
-						if err != nil {
-							t.Fatalf("failed to create EtcdBackupConfig: %v", err)
-						}
-
-						fixturePath := tc.fixturePath("etcdbackupconfig", res.Name)
-						if err != nil {
-							t.Fatalf("failed to create EtcdBackupConfig for %s: %v", fixturePath, err)
-						}
-
-						checkTestResult(t, fixturePath, res)
-					}
+					generateAndVerifyResources(t, ctx, dynamicClient, data, tc, markFixtureUsed, kubermaticVersions)
 				})
 			}
 		}
+	}
+
+	if leftover := sets.List(allFiles); len(leftover) > 0 {
+		t.Fatalf("Leftover fixtures found that do not belong to any of the configured testcases: %v", leftover)
+	}
+}
+
+func generateAndVerifyResources(t *testing.T, ctx context.Context, client ctrlruntimeclient.Client, data *resources.TemplateData, tc testCase, fixtureDone func(string), versions kubermatic.Versions) {
+	cluster := data.Cluster()
+
+	revisionLabelModifier := modifier.RelatedRevisionsLabels(ctx, client)
+	controlPlaneModifier := modifier.ControlplaneComponent(cluster)
+
+	var deploymentReconcilers []reconciling.NamedDeploymentReconcilerFactory
+	deploymentReconcilers = append(deploymentReconcilers,
+		kubernetescontroller.GetDeploymentReconcilers(data, versions)...,
+	)
+	deploymentReconcilers = append(deploymentReconcilers, monitoringcontroller.GetDeploymentReconcilers(data)...)
+	for _, factory := range deploymentReconcilers {
+		name, reconciler := factory()
+		reconciler = wrapReconciler(reconciler, revisionLabelModifier)
+		reconciler = wrapReconciler(reconciler, controlPlaneModifier)
+
+		emptyObject := &appsv1.Deployment{}
+
+		// replicate what the reconciling framework would normally do
+		emptyObject.SetName(name)
+		emptyObject.SetNamespace(cluster.Status.NamespaceName)
+
+		res, err := reconciler(emptyObject)
+		if err != nil {
+			t.Fatalf("failed to create Deployment %s: %v", name, err)
+		}
+		res.Name = name
+		res.Namespace = cluster.Status.NamespaceName
+
+		fixturePath := tc.fixturePath("deployment", res.Name)
+
+		verifyContainerResources(fmt.Sprintf("Deployment/%s", res.Name), res.Spec.Template, t)
+		fixtureDone(fixturePath)
+		checkTestResult(t, fixturePath, res)
+	}
+
+	var namedConfigMapReconcilerFactories []reconciling.NamedConfigMapReconcilerFactory
+	namedConfigMapReconcilerFactories = append(namedConfigMapReconcilerFactories, kubernetescontroller.GetConfigMapReconcilers(data)...)
+	namedConfigMapReconcilerFactories = append(namedConfigMapReconcilerFactories, monitoringcontroller.GetConfigMapReconcilers(data)...)
+	for _, factory := range namedConfigMapReconcilerFactories {
+		name, reconciler := factory()
+		res, err := reconciler(&corev1.ConfigMap{})
+		if err != nil {
+			t.Fatalf("failed to create ConfigMap: %v", err)
+		}
+		res.Name = name
+		res.Namespace = cluster.Status.NamespaceName
+
+		fixturePath := tc.fixturePath("configmap", res.Name)
+		fixtureDone(fixturePath)
+		checkTestResult(t, fixturePath, res)
+	}
+
+	serviceReconcilers := kubernetescontroller.GetServiceReconcilers(data)
+	for _, factory := range serviceReconcilers {
+		name, reconciler := factory()
+		res, err := reconciler(&corev1.Service{})
+		if err != nil {
+			t.Fatalf("failed to create Service: %v", err)
+		}
+		res.Name = name
+		res.Namespace = cluster.Status.NamespaceName
+
+		fixturePath := tc.fixturePath("service", res.Name)
+		fixtureDone(fixturePath)
+		checkTestResult(t, fixturePath, res)
+	}
+
+	var statefulSetReconcilers []reconciling.NamedStatefulSetReconcilerFactory
+	statefulSetReconcilers = append(statefulSetReconcilers, kubernetescontroller.GetStatefulSetReconcilers(data, false, false, 0)...)
+	statefulSetReconcilers = append(statefulSetReconcilers, monitoringcontroller.GetStatefulSetReconcilers(data)...)
+	for _, factory := range statefulSetReconcilers {
+		name, reconciler := factory()
+		reconciler = wrapReconciler(reconciler, revisionLabelModifier)
+		reconciler = wrapReconciler(reconciler, controlPlaneModifier)
+
+		emptyObject := &appsv1.StatefulSet{}
+
+		// replicate what the reconciling framework would normally do
+		emptyObject.SetName(name)
+		emptyObject.SetNamespace(cluster.Status.NamespaceName)
+
+		res, err := reconciler(emptyObject)
+		if err != nil {
+			t.Fatalf("failed to create StatefulSet: %v", err)
+		}
+		res.Name = name
+		res.Namespace = cluster.Status.NamespaceName
+
+		// Verify that every StatefulSet has the ImagePullSecret set
+		if len(res.Spec.Template.Spec.ImagePullSecrets) == 0 {
+			t.Errorf("StatefulSet %s is missing the ImagePullSecret on the PodTemplate", res.Name)
+		}
+
+		verifyContainerResources(fmt.Sprintf("StatefulSet/%s", res.Name), res.Spec.Template, t)
+
+		fixturePath := tc.fixturePath("statefulset", res.Name)
+		fixtureDone(fixturePath)
+		checkTestResult(t, fixturePath, res)
+	}
+
+	for _, factory := range kubernetescontroller.GetPodDisruptionBudgetReconcilers(data) {
+		name, reconciler := factory()
+		res, err := reconciler(&policyv1.PodDisruptionBudget{})
+		if err != nil {
+			t.Fatalf("failed to create PodDisruptionBudget: %v", err)
+		}
+		res.Name = name
+		res.Namespace = cluster.Status.NamespaceName
+
+		fixturePath := tc.fixturePath("poddisruptionbudget", name)
+		fixtureDone(fixturePath)
+		checkTestResult(t, fixturePath, res)
+	}
+
+	for _, factory := range kubernetescontroller.GetCronJobReconcilers(data) {
+		name, reconciler := factory()
+		res, err := reconciler(&batchv1.CronJob{})
+		if err != nil {
+			t.Fatalf("failed to create CronJob: %v", err)
+		}
+		res.Name = name
+		res.Namespace = cluster.Status.NamespaceName
+
+		// Verify that every CronJob has the ImagePullSecret set
+		if len(res.Spec.JobTemplate.Spec.Template.Spec.ImagePullSecrets) == 0 {
+			t.Errorf("CronJob %s is missing the ImagePullSecret on the PodTemplate", res.Name)
+		}
+
+		fixturePath := tc.fixturePath("cronjob", res.Name)
+		fixtureDone(fixturePath)
+		checkTestResult(t, fixturePath, res)
+	}
+
+	for _, factory := range kubernetescontroller.GetEtcdBackupConfigReconcilers(data, generator.GenTestSeed()) {
+		name, reconciler := factory()
+		res, err := reconciler(&kubermaticv1.EtcdBackupConfig{})
+		if err != nil {
+			t.Fatalf("failed to create EtcdBackupConfig: %v", err)
+		}
+		res.Name = name
+		res.Namespace = cluster.Status.NamespaceName
+
+		fixturePath := tc.fixturePath("etcdbackupconfig", res.Name)
+		fixtureDone(fixturePath)
+		checkTestResult(t, fixturePath, res)
 	}
 }
 
@@ -822,5 +1068,26 @@ func verifyContainerResources(owner string, podTemplateSpec corev1.PodTemplateSp
 				}
 			}
 		}
+	}
+}
+
+// wrapReconciler takes a typed reconciler (like a StatefulSetReconciler) and wraps it in a
+// "generic" modifier (which is based on ctrlruntimeclient.Object).
+func wrapReconciler[T ctrlruntimeclient.Object](reconciler func(existing T) (T, error), modifier reconciling.ObjectModifier) func(existing T) (T, error) {
+	// wrap the typed reconciler in a blunt, generic reconciler and then modify it
+	modifiedReconciler := modifier(func(existing ctrlruntimeclient.Object) (ctrlruntimeclient.Object, error) {
+		return reconciler(existing.(T))
+	})
+
+	return func(existing T) (T, error) {
+		reconciled, err := modifiedReconciler(existing)
+		if err != nil {
+			// cannot return nil for T, so we just return the existing object, assuming
+			// callers will ignore it anyway
+			return existing, err
+		}
+
+		// assert the ctrlruntimeclient.Object back to the typed resource (e.g. a StatefulSet)
+		return reconciled.(T), nil
 	}
 }

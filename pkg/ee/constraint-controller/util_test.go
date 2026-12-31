@@ -1,9 +1,9 @@
-// +build ee
+//go:build ee
 
 /*
                   Kubermatic Enterprise Read-Only License
                          Version 1.0 ("KERO-1.0”)
-                     Copyright © 2021 Loodse GmbH
+                     Copyright © 2021 Kubermatic GmbH
 
    1.	You may only view, read and display for studying purposes the source
       code of the software licensed under this license, and, to the extent
@@ -28,18 +28,16 @@ import (
 	"context"
 	"testing"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	v1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	eeconstraintcontroller "k8c.io/kubermatic/v2/pkg/ee/constraint-controller"
-	"k8c.io/kubermatic/v2/pkg/handler/test"
+	"k8c.io/kubermatic/v2/pkg/test/diff"
+	"k8c.io/kubermatic/v2/pkg/test/fake"
+	"k8c.io/kubermatic/v2/pkg/test/generator"
 	"k8c.io/kubermatic/v2/pkg/util/workerlabel"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/client-go/kubernetes/scheme"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	fakectrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 const (
@@ -53,14 +51,14 @@ func TestGetClustersForConstraint(t *testing.T) {
 
 	testCases := []struct {
 		name                     string
-		constraint               *v1.Constraint
+		constraint               *kubermaticv1.Constraint
 		clusters                 []ctrlruntimeclient.Object
-		expectedUnwantedClusters sets.String
-		expectedDesiredClusters  sets.String
+		expectedUnwantedClusters sets.Set[string]
+		expectedDesiredClusters  sets.Set[string]
 	}{
 		{
 			name: "scenario 1: get clusters without filters",
-			constraint: genConstraintWithSelector(v1.ConstraintSelector{
+			constraint: genConstraintWithSelector(kubermaticv1.ConstraintSelector{
 				Providers:     nil,
 				LabelSelector: metav1.LabelSelector{},
 			}, seedNamespace),
@@ -68,11 +66,11 @@ func TestGetClustersForConstraint(t *testing.T) {
 				genCluster("cluster1", nil, false),
 				genCluster("cluster2", nil, false),
 			},
-			expectedDesiredClusters: sets.NewString("cluster1", "cluster2"),
+			expectedDesiredClusters: sets.New("cluster1", "cluster2"),
 		},
 		{
 			name: "scenario 2: filter clusters with labels",
-			constraint: genConstraintWithSelector(v1.ConstraintSelector{
+			constraint: genConstraintWithSelector(kubermaticv1.ConstraintSelector{
 				Providers: nil,
 				LabelSelector: metav1.LabelSelector{
 					MatchLabels: map[string]string{"test": "value"},
@@ -82,12 +80,12 @@ func TestGetClustersForConstraint(t *testing.T) {
 				genCluster("cluster1", nil, false),
 				genCluster("cluster2", map[string]string{"test": "value"}, false),
 			},
-			expectedUnwantedClusters: sets.NewString("cluster1"),
-			expectedDesiredClusters:  sets.NewString("cluster2"),
+			expectedUnwantedClusters: sets.New("cluster1"),
+			expectedDesiredClusters:  sets.New("cluster2"),
 		},
 		{
 			name: "scenario 3: filter clusters with providers",
-			constraint: genConstraintWithSelector(v1.ConstraintSelector{
+			constraint: genConstraintWithSelector(kubermaticv1.ConstraintSelector{
 				Providers:     []string{"fake"},
 				LabelSelector: metav1.LabelSelector{},
 			}, seedNamespace),
@@ -95,12 +93,12 @@ func TestGetClustersForConstraint(t *testing.T) {
 				genCluster("cluster1", nil, true),
 				genCluster("cluster2", nil, false),
 			},
-			expectedUnwantedClusters: sets.NewString("cluster1"),
-			expectedDesiredClusters:  sets.NewString("cluster2"),
+			expectedUnwantedClusters: sets.New("cluster1"),
+			expectedDesiredClusters:  sets.New("cluster2"),
 		},
 		{
 			name: "scenario 4: filter clusters with providers and labels",
-			constraint: genConstraintWithSelector(v1.ConstraintSelector{
+			constraint: genConstraintWithSelector(kubermaticv1.ConstraintSelector{
 				Providers: []string{"fake"},
 				LabelSelector: metav1.LabelSelector{
 					MatchLabels: map[string]string{"test": "value"},
@@ -111,17 +109,16 @@ func TestGetClustersForConstraint(t *testing.T) {
 				genCluster("cluster2", map[string]string{"test": "value"}, true),
 				genCluster("cluster3", map[string]string{"test": "value"}, false),
 			},
-			expectedUnwantedClusters: sets.NewString("cluster1", "cluster2"),
-			expectedDesiredClusters:  sets.NewString("cluster3"),
+			expectedUnwantedClusters: sets.New("cluster1", "cluster2"),
+			expectedDesiredClusters:  sets.New("cluster3"),
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			cli := fakectrlruntimeclient.
+			cli := fake.
 				NewClientBuilder().
-				WithScheme(scheme.Scheme).
 				WithObjects(tc.clusters...).
 				Build()
 
@@ -135,45 +132,43 @@ func TestGetClustersForConstraint(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			resultSetDesired := sets.NewString()
+			resultSetDesired := sets.New[string]()
 			for _, cluster := range desiredList {
 				resultSetDesired.Insert(cluster.Name)
 			}
 
-			resultSetUnwanted := sets.NewString()
+			resultSetUnwanted := sets.New[string]()
 			for _, cluster := range unwantedList {
 				resultSetUnwanted.Insert(cluster.Name)
 			}
 
 			if !resultSetDesired.Equal(tc.expectedDesiredClusters) {
-				t.Fatalf("received clusters differ from expected: diff: %s", diff.ObjectGoPrintSideBySide(resultSetDesired, tc.expectedDesiredClusters))
+				t.Fatalf("received clusters differ from expected:\n%v", diff.SetDiff(tc.expectedDesiredClusters, resultSetDesired))
 			}
 
 			if !resultSetUnwanted.Equal(tc.expectedUnwantedClusters) {
-				t.Fatalf("received clusters differ from expected: diff: %s", diff.ObjectGoPrintSideBySide(resultSetUnwanted, tc.expectedUnwantedClusters))
+				t.Fatalf("received clusters differ from expected:\n%v", diff.SetDiff(tc.expectedUnwantedClusters, resultSetUnwanted))
 			}
-
 		})
 	}
-
 }
 
-func genCluster(name string, labels map[string]string, bringYourOwnProvider bool) *v1.Cluster {
-	cluster := test.GenDefaultCluster()
+func genCluster(name string, labels map[string]string, bringYourOwnProvider bool) *kubermaticv1.Cluster {
+	cluster := generator.GenDefaultCluster()
 
 	cluster.Name = name
 	cluster.Labels = labels
 
 	if bringYourOwnProvider {
 		cluster.Spec.Cloud.Fake = nil
-		cluster.Spec.Cloud.BringYourOwn = &v1.BringYourOwnCloudSpec{}
+		cluster.Spec.Cloud.BringYourOwn = &kubermaticv1.BringYourOwnCloudSpec{}
 	}
 
 	return cluster
 }
 
-func genConstraintWithSelector(selector v1.ConstraintSelector, namespace string) *v1.Constraint {
-	ct := test.GenConstraint(constraintName, namespace, kind)
+func genConstraintWithSelector(selector kubermaticv1.ConstraintSelector, namespace string) *kubermaticv1.Constraint {
+	ct := generator.GenConstraint(constraintName, namespace, kind)
 	ct.Spec.Selector = selector
 	return ct
 }

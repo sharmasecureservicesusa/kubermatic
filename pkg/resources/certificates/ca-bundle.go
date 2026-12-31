@@ -21,26 +21,27 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"os"
 
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// CABundleConfigMapCreator returns a ConfigMapCreatorGetter that
+// CABundleConfigMapReconciler returns a ConfigMapReconcilerFactory that
 // creates a ca-bundle ConfigMap for use in seeds and userclusters.
 //
 // TODO: Do not use fmt.Stringer, but a better type for the CA bundle
-//       parameter. "*CABundle" is not viable because most of the codebase
-//       deals with "resources.CABundle", which in turn exists to
-//       prevent an import loop between this and the "resources" package.
-func CABundleConfigMapCreator(name string, caBundle fmt.Stringer) reconciling.NamedConfigMapCreatorGetter { //nolint:interfacer
-	return func() (string, reconciling.ConfigMapCreator) {
+//
+//	parameter. "*CABundle" is not viable because most of the codebase
+//	deals with "resources.CABundle", which in turn exists to
+//	prevent an import loop between this and the "resources" package.
+func CABundleConfigMapReconciler(name string, caBundle fmt.Stringer) reconciling.NamedConfigMapReconcilerFactory { //nolint:interfacer
+	return func() (string, reconciling.ConfigMapReconciler) {
 		return name, func(c *corev1.ConfigMap) (*corev1.ConfigMap, error) {
 			c.Data = map[string]string{
 				resources.CABundleConfigMapKey: caBundle.String(),
@@ -61,9 +62,9 @@ type CABundle struct {
 }
 
 func NewCABundleFromFile(filename string) (*CABundle, error) {
-	bytes, err := ioutil.ReadFile(filename)
+	bytes, err := os.ReadFile(filename)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read file: %v", err)
+		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
 
 	bundle, err := NewCABundleFromBytes(bytes)
@@ -77,7 +78,7 @@ func NewCABundleFromFile(filename string) (*CABundle, error) {
 
 func NewCABundleFromBytes(bytes []byte) (*CABundle, error) {
 	if err := ValidateCABundle(string(bytes)); err != nil {
-		return nil, fmt.Errorf("CA bundle is invalid: %v", err)
+		return nil, fmt.Errorf("CA bundle is invalid: %w", err)
 	}
 
 	pool := x509.NewCertPool()
@@ -124,16 +125,16 @@ func (b *CABundle) String() string {
 	return string(b.bytes)
 }
 
-func GlobalCABundle(ctx context.Context, client ctrlruntimeclient.Client, config *operatorv1alpha1.KubermaticConfiguration) (*corev1.ConfigMap, error) {
+func GlobalCABundle(ctx context.Context, client ctrlruntimeclient.Client, config *kubermaticv1.KubermaticConfiguration) (*corev1.ConfigMap, error) {
 	caBundle := &corev1.ConfigMap{}
 	key := types.NamespacedName{Name: config.Spec.CABundle.Name, Namespace: config.Namespace}
 
 	if err := client.Get(ctx, key, caBundle); err != nil {
-		return nil, fmt.Errorf("failed to fetch CA bundle: %v", err)
+		return nil, fmt.Errorf("failed to fetch CA bundle: %w", err)
 	}
 
 	if err := ValidateCABundleConfigMap(caBundle); err != nil {
-		return nil, fmt.Errorf("CA bundle is invalid: %v", err)
+		return nil, fmt.Errorf("CA bundle is invalid: %w", err)
 	}
 
 	return caBundle, nil

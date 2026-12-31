@@ -22,22 +22,25 @@ import (
 
 	"go.uber.org/zap"
 
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/controller/operator/common"
 	predicateutil "k8c.io/kubermatic/v2/pkg/controller/util/predicate"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
 	"k8c.io/kubermatic/v2/pkg/provider"
+	"k8c.io/kubermatic/v2/pkg/util/workerlabel"
 	"k8c.io/kubermatic/v2/pkg/version/kubermatic"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	policyv1beta1 "k8s.io/api/policy/v1beta1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -48,47 +51,51 @@ import (
 )
 
 const (
-	// ControllerName is the name of this very controller.
-	ControllerName = "kubermatic-seed-operator"
+	// This controller is responsible for creating/updating/deleting all the required resources on the seed clusters.
+	ControllerName = "kkp-seed-operator"
 )
 
 func Add(
-	ctx context.Context,
 	log *zap.SugaredLogger,
 	namespace string,
 	masterManager manager.Manager,
 	seedManagers map[string]manager.Manager,
+	configGetter provider.KubermaticConfigurationGetter,
 	seedsGetter provider.SeedsGetter,
 	numWorkers int,
 	workerName string,
 ) error {
 	namespacePredicate := predicateutil.ByNamespace(namespace)
+	workerNamePredicate := workerlabel.Predicate(workerName)
 	versionChangedPredicate := predicate.ResourceVersionChangedPredicate{}
 
+	// As the seedlifecyclecontroller skips uninitialized seeds, we do
+	// the same so that we do not reconcile clusters for which we technically
+	// should not do anything yet.
+	seedsGetter = initializedSeedsGetter(seedsGetter)
+
 	reconciler := &Reconciler{
-		log:            log.Named(ControllerName),
-		scheme:         masterManager.GetScheme(),
-		namespace:      namespace,
-		masterClient:   masterManager.GetClient(),
-		masterRecorder: masterManager.GetEventRecorderFor(ControllerName),
-		seedClients:    map[string]ctrlruntimeclient.Client{},
-		seedRecorders:  map[string]record.EventRecorder{},
-		seedsGetter:    seedsGetter,
-		workerName:     workerName,
-		versions:       kubermatic.NewDefaultVersions(),
+		log:                    log.Named(ControllerName),
+		scheme:                 masterManager.GetScheme(),
+		namespace:              namespace,
+		masterClient:           masterManager.GetClient(),
+		masterRecorder:         masterManager.GetEventRecorder(ControllerName),
+		seedClients:            map[string]ctrlruntimeclient.Client{},
+		seedRecorders:          map[string]events.EventRecorder{},
+		initializedSeedsGetter: seedsGetter,
+		configGetter:           configGetter,
+		workerName:             workerName,
+		versions:               kubermatic.GetVersions(),
 	}
 
-	ctrlOpts := controller.Options{
-		Reconciler:              reconciler,
-		MaxConcurrentReconciles: numWorkers,
-	}
-	c, err := controller.New(ControllerName, masterManager, ctrlOpts)
-	if err != nil {
-		return fmt.Errorf("failed to construct controller: %v", err)
-	}
+	bldr := builder.ControllerManagedBy(masterManager).
+		Named(ControllerName).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: numWorkers,
+		})
 
 	// watch for changes to KubermaticConfigurations in the master cluster and reconcile all seeds
-	configEventHandler := handler.EnqueueRequestsFromMapFunc(func(a ctrlruntimeclient.Object) []reconcile.Request {
+	configEventHandler := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, a ctrlruntimeclient.Object) []reconcile.Request {
 		seeds, err := seedsGetter()
 		if err != nil {
 			log.Errorw("Failed to handle request", zap.Error(err))
@@ -109,15 +116,12 @@ func Add(
 		return requests
 	})
 
-	config := &operatorv1alpha1.KubermaticConfiguration{}
-	if err := c.Watch(&source.Kind{Type: config}, configEventHandler, namespacePredicate, predicate.ResourceVersionChangedPredicate{}); err != nil {
-		return fmt.Errorf("failed to create watcher for %T: %v", config, err)
-	}
+	bldr.Watches(&kubermaticv1.KubermaticConfiguration{}, configEventHandler, builder.WithPredicates(namespacePredicate, workerNamePredicate, predicate.ResourceVersionChangedPredicate{}))
 
 	// watch for changes to the global CA bundle ConfigMap and replicate it into each Seed
-	configMapEventHandler := handler.EnqueueRequestsFromMapFunc(func(a ctrlruntimeclient.Object) []reconcile.Request {
+	configMapEventHandler := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, a ctrlruntimeclient.Object) []reconcile.Request {
 		// find the owning KubermaticConfiguration
-		config, err := getKubermaticConfigurationForNamespace(ctx, reconciler.masterClient, namespace, reconciler.log)
+		config, err := configGetter(ctx)
 		if err != nil {
 			log.Errorw("Failed to retrieve config", zap.Error(err))
 			utilruntime.HandleError(err)
@@ -127,16 +131,14 @@ func Add(
 			return nil
 		}
 
-		defaulted, err := common.DefaultConfiguration(config, zap.NewNop().Sugar())
-		if err != nil {
-			log.Errorw("Failed to default config", zap.Error(err))
-			utilruntime.HandleError(err)
+		if config.Labels[kubermaticv1.WorkerNameLabelKey] != workerName {
+			log.Debugf("KubermaticConfiguration does not have matching %s label", kubermaticv1.WorkerNameLabelKey)
 			return nil
 		}
 
 		// we only care for one specific ConfigMap, but its name is dynamic so we cannot have
 		// a static watch setup for it
-		if a.GetName() != defaulted.Spec.CABundle.Name {
+		if a.GetName() != config.Spec.CABundle.Name {
 			return nil
 		}
 
@@ -160,33 +162,31 @@ func Add(
 		return requests
 	})
 
-	configMap := &corev1.ConfigMap{}
-	if err := c.Watch(&source.Kind{Type: configMap}, configMapEventHandler, namespacePredicate, versionChangedPredicate); err != nil {
-		return fmt.Errorf("failed to create watcher for %T: %v", configMap, err)
-	}
+	bldr.Watches(&corev1.ConfigMap{}, configMapEventHandler, builder.WithPredicates(namespacePredicate, workerNamePredicate))
 
 	// watch for changes to Seed CRs inside the master cluster and reconcile the seed itself only
-	seed := &kubermaticv1.Seed{}
-	if err := c.Watch(&source.Kind{Type: seed}, &handler.EnqueueRequestForObject{}, namespacePredicate, versionChangedPredicate); err != nil {
-		return fmt.Errorf("failed to create watcher for %T: %v", seed, err)
-	}
+	bldr.For(&kubermaticv1.Seed{}, builder.WithPredicates(namespacePredicate, workerNamePredicate, versionChangedPredicate))
 
-	// watch all resources we manage inside all configured seeds
+	// watch all resources we manage inside all configured seeds (note that the seedManagers
+	// map does not necessarily contain a manager for every seed, as uninitialized seeds
+	// are automatically skipped by the seedlifecyclecontroller).
 	for key, manager := range seedManagers {
 		reconciler.seedClients[key] = manager.GetClient()
-		reconciler.seedRecorders[key] = manager.GetEventRecorderFor(ControllerName)
+		reconciler.seedRecorders[key] = manager.GetEventRecorder(ControllerName)
 
-		if err := createSeedWatches(c, key, manager, namespace); err != nil {
-			return fmt.Errorf("failed to setup watches for seed %s: %v", key, err)
+		if err := createSeedWatches(bldr, key, manager, namespace, workerName); err != nil {
+			return fmt.Errorf("failed to setup watches for seed %s: %w", key, err)
 		}
 	}
 
-	return nil
+	_, err := bldr.Build(reconciler)
+
+	return err
 }
 
-func createSeedWatches(controller controller.Controller, seedName string, seedManager manager.Manager, namespace string) error {
+func createSeedWatches(bldr *builder.Builder, seedName string, seedManager manager.Manager, namespace string, workerName string) error {
 	cache := seedManager.GetCache()
-	eventHandler := handler.EnqueueRequestsFromMapFunc(func(o ctrlruntimeclient.Object) []reconcile.Request {
+	eventHandler := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o ctrlruntimeclient.Object) []reconcile.Request {
 		return []reconcile.Request{{
 			NamespacedName: types.NamespacedName{
 				Name:      seedName,
@@ -195,33 +195,22 @@ func createSeedWatches(controller controller.Controller, seedName string, seedMa
 		}}
 	})
 
-	watch := func(t ctrlruntimeclient.Object, preds ...predicate.Predicate) error {
-		seedTypeWatch := &source.Kind{Type: t}
-
-		if err := seedTypeWatch.InjectCache(cache); err != nil {
-			return fmt.Errorf("failed to inject cache into watch for %T: %v", t, err)
-		}
-
-		if err := controller.Watch(seedTypeWatch, eventHandler, preds...); err != nil {
-			return fmt.Errorf("failed to watch %T: %v", t, err)
-		}
-
-		return nil
+	watch := func(t ctrlruntimeclient.Object, preds ...predicate.Predicate) {
+		bldr.WatchesRawSource(source.Kind(cache, t, eventHandler, preds...))
 	}
 
 	namespacedTypesToWatch := []ctrlruntimeclient.Object{
 		&appsv1.Deployment{},
+		&batchv1.CronJob{},
 		&corev1.ConfigMap{},
 		&corev1.Secret{},
 		&corev1.Service{},
 		&corev1.ServiceAccount{},
-		&policyv1beta1.PodDisruptionBudget{},
+		&policyv1.PodDisruptionBudget{},
 	}
 
 	for _, t := range namespacedTypesToWatch {
-		if err := watch(t, predicateutil.ByNamespace(namespace), common.ManagedByOperatorPredicate); err != nil {
-			return err
-		}
+		watch(t, predicateutil.ByNamespace(namespace), common.ManagedByOperatorPredicate)
 	}
 
 	globalTypesToWatch := []ctrlruntimeclient.Object{
@@ -230,22 +219,19 @@ func createSeedWatches(controller controller.Controller, seedName string, seedMa
 	}
 
 	for _, t := range globalTypesToWatch {
-		if err := watch(t, common.ManagedByOperatorPredicate); err != nil {
-			return err
-		}
+		watch(t, common.ManagedByOperatorPredicate)
 	}
 
 	// Seeds are not managed by the operator, but we still need to be notified when
 	// they are marked for deletion inside seed clusters
-	if err := watch(&kubermaticv1.Seed{}, predicateutil.ByNamespace(namespace)); err != nil {
-		return err
-	}
+	watch(&kubermaticv1.Seed{}, predicateutil.ByNamespace(namespace), workerlabel.Predicate(workerName))
 
 	// namespaces are not managed by the operator and so can use neither namespacePredicate
 	// nor ManagedByPredicate, but still need to get their labels reconciled
-	if err := watch(&corev1.Namespace{}, predicateutil.ByName(namespace)); err != nil {
-		return err
-	}
+	watch(&corev1.Namespace{}, predicateutil.ByName(namespace))
+
+	// CRDs are not owned by KKP, but still need to be updated accordingly
+	watch(&apiextensionsv1.CustomResourceDefinition{})
 
 	// The VPA gets resources deployed into the kube-system namespace.
 	namespacedVPATypes := []ctrlruntimeclient.Object{
@@ -256,9 +242,7 @@ func createSeedWatches(controller controller.Controller, seedName string, seedMa
 	}
 
 	for _, t := range namespacedVPATypes {
-		if err := watch(t, predicateutil.ByNamespace(metav1.NamespaceSystem), common.ManagedByOperatorPredicate); err != nil {
-			return err
-		}
+		watch(t, predicateutil.ByNamespace(metav1.NamespaceSystem), common.ManagedByOperatorPredicate)
 	}
 
 	globalVPATypes := []ctrlruntimeclient.Object{
@@ -267,34 +251,27 @@ func createSeedWatches(controller controller.Controller, seedName string, seedMa
 	}
 
 	for _, t := range globalVPATypes {
-		if err := watch(t, common.ManagedByOperatorPredicate); err != nil {
-			return err
-		}
+		watch(t, common.ManagedByOperatorPredicate)
 	}
 
 	return nil
 }
 
-func getKubermaticConfigurationForNamespace(ctx context.Context, client ctrlruntimeclient.Client, namespace string, log *zap.SugaredLogger) (*operatorv1alpha1.KubermaticConfiguration, error) {
-	// find the owning KubermaticConfiguration
-	configList := &operatorv1alpha1.KubermaticConfigurationList{}
-	listOpts := &ctrlruntimeclient.ListOptions{
-		Namespace: namespace,
-	}
+// initializedSeedsGetter returns a seedsgetter that only returns
+// initialized seeds.
+func initializedSeedsGetter(seedsGetter provider.SeedsGetter) provider.SeedsGetter {
+	return func() (map[string]*kubermaticv1.Seed, error) {
+		seeds, err := seedsGetter()
+		if err != nil {
+			return nil, err
+		}
 
-	if err := client.List(ctx, configList, listOpts); err != nil {
-		return nil, fmt.Errorf("failed to find KubermaticConfigurations: %v", err)
-	}
+		for name, seed := range seeds {
+			if !seed.Status.IsInitialized() {
+				delete(seeds, name)
+			}
+		}
 
-	if len(configList.Items) == 0 {
-		log.Debug("ignoring request for namespace without KubermaticConfiguration")
-		return nil, nil
+		return seeds, nil
 	}
-
-	if len(configList.Items) > 1 {
-		log.Infow("there are multiple KubermaticConfiguration objects, cannot reconcile", "namespace", namespace)
-		return nil, nil
-	}
-
-	return &configList.Items[0], nil
 }

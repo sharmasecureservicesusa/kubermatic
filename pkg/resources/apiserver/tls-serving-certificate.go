@@ -21,24 +21,29 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/kubermatic/v2/pkg/resources/certificates"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates/triple"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	certutil "k8s.io/client-go/util/cert"
+	"k8s.io/client-go/util/keyutil"
 )
 
-type tlsServingCertCreatorData interface {
+type tlsServingCertReconcilerData interface {
 	Cluster() *kubermaticv1.Cluster
 	GetRootCA() (*triple.KeyPair, error)
+	GetTunnelingAgentIP() string
+	GetAPIServerAlternateNames() *certutil.AltNames
 }
 
-// TLSServingCertificateCreator returns a function to create/update the secret with the apiserver tls certificate used to serve https
-func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.NamedSecretCreatorGetter {
-	return func() (string, reconciling.SecretCreator) {
+// TLSServingCertificateReconciler returns a function to create/update the secret with the apiserver tls certificate used to serve https.
+func TLSServingCertificateReconciler(data tlsServingCertReconcilerData) reconciling.NamedSecretReconcilerFactory {
+	return func() (string, reconciling.SecretReconciler) {
 		return resources.ApiserverTLSSecretName, func(se *corev1.Secret) (*corev1.Secret, error) {
 			if se.Data == nil {
 				se.Data = map[string][]byte{}
@@ -46,18 +51,19 @@ func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.Na
 
 			ca, err := data.GetRootCA()
 			if err != nil {
-				return nil, fmt.Errorf("failed to get cluster ca: %v", err)
+				return nil, fmt.Errorf("failed to get cluster ca: %w", err)
 			}
 
 			inClusterIP, err := resources.InClusterApiserverIP(data.Cluster())
 			if err != nil {
-				return nil, fmt.Errorf("failed to get the in-cluster ClusterIP for the apiserver: %v", err)
+				return nil, fmt.Errorf("failed to get the in-cluster ClusterIP for the apiserver: %w", err)
 			}
 
+			address := data.Cluster().Status.Address
 			altNames := certutil.AltNames{
 				DNSNames: []string{
 					// ExternalName
-					data.Cluster().Address.ExternalName,
+					address.ExternalName,
 					// User facing
 					"kubernetes",
 					"kubernetes.default",
@@ -76,7 +82,7 @@ func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.Na
 			}
 
 			if data.Cluster().Spec.ExposeStrategy != kubermaticv1.ExposeStrategyTunneling {
-				externalIP := data.Cluster().Address.IP
+				externalIP := address.IP
 				if externalIP == "" {
 					return nil, errors.New("externalIP is unset")
 				}
@@ -86,12 +92,29 @@ func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.Na
 					return nil, errors.New("no external IP")
 				}
 				altNames.IPs = append(altNames.IPs, externalIPParsed)
+			} else {
+				altNames.IPs = append(altNames.IPs, net.ParseIP(data.GetTunnelingAgentIP()))
+			}
+
+			additionalAltNames := data.GetAPIServerAlternateNames()
+
+			// Add the alternate names to the list of DNS names and IPs while ensuring no duplicates.
+			for _, dnsName := range additionalAltNames.DNSNames {
+				if !slices.Contains(altNames.DNSNames, dnsName) {
+					altNames.DNSNames = append(altNames.DNSNames, dnsName)
+				}
+			}
+
+			for _, ip := range additionalAltNames.IPs {
+				if !slices.ContainsFunc(altNames.IPs, ip.Equal) {
+					altNames.IPs = append(altNames.IPs, ip)
+				}
 			}
 
 			if b, exists := se.Data[resources.ApiserverTLSCertSecretKey]; exists {
 				certs, err := certutil.ParseCertsPEM(b)
 				if err != nil {
-					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %v", resources.ApiserverTLSCertSecretKey, err)
+					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %w", resources.ApiserverTLSCertSecretKey, err)
 				}
 
 				if resources.IsServerCertificateValidForAllOf(certs[0], "kube-apiserver", altNames, ca.Cert) {
@@ -99,9 +122,14 @@ func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.Na
 				}
 			}
 
-			key, err := triple.NewPrivateKey()
+			keyConfig, err := certificates.CertificateKeyConfig(data.Cluster())
 			if err != nil {
-				return nil, fmt.Errorf("unable to create a server private key: %v", err)
+				return nil, err
+			}
+
+			key, err := keyConfig.GenerateKey()
+			if err != nil {
+				return nil, fmt.Errorf("unable to create a server private key: %w", err)
 			}
 
 			config := certutil.Config{
@@ -112,10 +140,15 @@ func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.Na
 
 			cert, err := triple.NewSignedCert(config, key, ca.Cert, ca.Key)
 			if err != nil {
-				return nil, fmt.Errorf("unable to sign the server certificate: %v", err)
+				return nil, fmt.Errorf("unable to sign the server certificate: %w", err)
 			}
 
-			se.Data[resources.ApiserverTLSKeySecretKey] = triple.EncodePrivateKeyPEM(key)
+			keyPEM, err := keyutil.MarshalPrivateKeyToPEM(key)
+			if err != nil {
+				return nil, fmt.Errorf("unable to encode the server private key: %w", err)
+			}
+
+			se.Data[resources.ApiserverTLSKeySecretKey] = keyPEM
 			se.Data[resources.ApiserverTLSCertSecretKey] = triple.EncodeCertPEM(cert)
 
 			return se, nil

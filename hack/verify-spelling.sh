@@ -1,4 +1,4 @@
-#!/usr/bin/env sh
+#!/usr/bin/env bash
 
 # Copyright 2020 The Kubermatic Kubernetes Platform contributors.
 #
@@ -14,17 +14,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set -e
+set -euo pipefail
 
 cd $(dirname $0)/..
-. hack/lib.sh
+source hack/lib.sh
 
-CONTAINERIZE_IMAGE=quay.io/kubermatic/build:go-1.16-node-14-0 containerize ./hack/verify-spelling.sh
+CONTAINERIZE_IMAGE=quay.io/kubermatic/build:go-1.27-node-24-6 containerize ./hack/verify-spelling.sh
 
 echodate "Running codespell..."
 
-codespell \
-  --skip .git,_build,_dist,vendor,go.mod,go.sum,swagger.json,*.jpg,*.jpeg,*.png,*.woff,*.woff2,*.pem,./charts/cert-manager/crd,./charts/backup/velero/crd \
+skip=(
+  .git
+  _build
+  _dist
+  vendor
+  go.mod
+  go.sum
+  .typos.toml
+  *.jpg
+  *.jpeg
+  *.png
+  *.woff
+  *.woff2
+  *.pem
+  *.yaml.out
+  ./addons/canal
+  ./addons/metallb
+  ./addons/multus/crds.yaml
+  ./charts/backup/velero/crd
+  ./charts/cert-manager/crd
+  ./charts/dex/test
+  ./charts/local-kubevirt/crds
+  ./pkg/applicationdefinitions/system-applications
+  ./pkg/controller/seed-controller-manager/addon/testdata/istio
+  ./pkg/controller/user-cluster-controller-manager/resources/resources/gatekeeper/static
+  ./pkg/crd
+  ./pkg/ee/cluster-backup/user-cluster/velero-controller/resources/static
+  ./pkg/ee/default-application-catalog/applicationdefinitions
+  ./pkg/ee/kyverno/resources/user-cluster/static
+  ./pkg/resources/test/fixtures
+  ./pkg/test/addon/data
+  ./sdk/apis/kubermatic/v1/zz_generated.deepcopy.go
+)
+
+function join {
+  local IFS=","
+  echo "$*"
+}
+
+time codespell \
+  --skip "$(join ${skip[@]})" \
   --ignore-words .codespell.exclude \
   --check-filenames \
   --check-hidden

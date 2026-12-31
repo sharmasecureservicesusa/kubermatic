@@ -21,13 +21,18 @@ import (
 	"path/filepath"
 	"strings"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	semverlib "github.com/Masterminds/semver/v3"
+
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/controller/master-controller-manager/rbac"
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/etcd"
 	"k8c.io/kubermatic/v2/pkg/resources/etcd/etcdrunning"
 	"k8c.io/kubermatic/v2/pkg/resources/konnectivity"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
 	"k8c.io/kubermatic/v2/pkg/resources/vpnsidecar"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -35,6 +40,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/ptr"
 )
 
 var (
@@ -48,69 +54,73 @@ var (
 			corev1.ResourceCPU:    resource.MustParse("2"),
 		},
 	}
+
+	gte131, _ = semverlib.NewConstraint(">= 1.31")
+	lt135, _  = semverlib.NewConstraint("<= 1.34")
+	lt137, _  = semverlib.NewConstraint("< 1.37")
 )
 
 const (
-	name = "apiserver"
+	name                 = "apiserver"
+	auditLogsSidecarName = "audit-logs"
 )
 
-func AuditConfigMapCreator() reconciling.NamedConfigMapCreatorGetter {
-	return func() (string, reconciling.ConfigMapCreator) {
-		return resources.AuditConfigMapName, func(cm *corev1.ConfigMap) (*corev1.ConfigMap, error) {
-			if cm.Data == nil {
-				cm.Data = map[string]string{
-					"policy.yaml": `apiVersion: audit.k8s.io/v1
-kind: Policy
-rules:
-- level: Metadata
-`}
-			}
-			return cm, nil
-		}
-	}
-}
+// DeploymentReconciler returns the function to create and update the API server deployment.
+func DeploymentReconciler(data *resources.TemplateData) reconciling.NamedDeploymentReconcilerFactory {
+	enableEncryptionConfiguration := data.Cluster().IsEncryptionEnabled() || data.Cluster().IsEncryptionActive()
 
-// DeploymentCreator returns the function to create and update the API server deployment
-func DeploymentCreator(data *resources.TemplateData, enableOIDCAuthentication bool) reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
+	return func() (string, reconciling.DeploymentReconciler) {
 		return resources.ApiserverDeploymentName, func(dep *appsv1.Deployment) (*appsv1.Deployment, error) {
-			dep.Name = resources.ApiserverDeploymentName
-			dep.Labels = resources.BaseAppLabels(name, nil)
+			var err error
+
+			baseLabels := resources.BaseAppLabels(resources.ApiserverDeploymentName, nil)
+			kubernetes.EnsureLabels(dep, baseLabels)
 
 			dep.Spec.Replicas = resources.Int32(1)
-			if data.Cluster().Spec.ComponentsOverride.Apiserver.Replicas != nil {
-				dep.Spec.Replicas = data.Cluster().Spec.ComponentsOverride.Apiserver.Replicas
+			override := data.Cluster().Spec.ComponentsOverride.Apiserver
+			if override.Replicas != nil {
+				dep.Spec.Replicas = override.Replicas
 			}
+			dep.Spec.Template.Spec.Tolerations = override.Tolerations
 
 			dep.Spec.Selector = &metav1.LabelSelector{
-				MatchLabels: resources.BaseAppLabels(name, nil),
+				MatchLabels: baseLabels,
 			}
 			dep.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: resources.ImagePullSecretName}}
+			dep.Spec.Template.Spec.ServiceAccountName = rbac.EtcdLauncherServiceAccountName
+			dep.Spec.Template.Spec.AutomountServiceAccountToken = ptr.To(true)
 
-			volumes := getVolumes(data.IsKonnectivityEnabled())
-			volumeMounts := getVolumeMounts(data.IsKonnectivityEnabled())
+			auditLogEnabled := data.Cluster().Spec.AuditLogging != nil && data.Cluster().Spec.AuditLogging.Enabled
+			auditWebhookBackendEnabled := data.Cluster().Spec.AuditLogging != nil && data.Cluster().Spec.AuditLogging.WebhookBackend != nil
 
-			podLabels, err := data.GetPodTemplateLabels(name, volumes, nil)
-			if err != nil {
-				return nil, err
-			}
+			volumes := getVolumes(data, enableEncryptionConfiguration, auditLogEnabled, auditWebhookBackendEnabled)
+			volumeMounts := getVolumeMounts(data, enableEncryptionConfiguration, auditWebhookBackendEnabled)
 
-			dep.Spec.Template.ObjectMeta = metav1.ObjectMeta{
-				Labels: podLabels,
-				Annotations: map[string]string{
-					"prometheus.io/scrape_with_kube_cert": "true",
-					"prometheus.io/path":                  "/metrics",
-					"prometheus.io/port":                  fmt.Sprint(data.Cluster().Address.Port),
-				},
-			}
+			version := data.Cluster().Status.Versions.Apiserver.Semver()
+			address := data.Cluster().Status.Address
+
+			// these volumes should not block the autoscaler from evicting the pod
+			safeToEvictVolumes := []string{resources.AuditLogVolumeName, resources.KonnectivityUDS}
+
+			kubernetes.EnsureLabels(&dep.Spec.Template, map[string]string{
+				resources.VersionLabel: version.String(),
+			})
+
+			kubernetes.EnsureAnnotations(&dep.Spec.Template, map[string]string{
+				"prometheus.io/scrape_with_kube_cert":                   "true",
+				"prometheus.io/path":                                    "/metrics",
+				"prometheus.io/port":                                    fmt.Sprint(address.Port),
+				resources.ClusterLastRestartAnnotation:                  data.Cluster().Annotations[resources.ClusterLastRestartAnnotation],
+				resources.ClusterAutoscalerSafeToEvictVolumesAnnotation: strings.Join(safeToEvictVolumes, ","),
+			})
 
 			etcdEndpoints := etcd.GetClientEndpoints(data.Cluster().Status.NamespaceName)
 
-			// Configure user cluster DNS resolver for this pod.
 			dep.Spec.Template.Spec.DNSPolicy, dep.Spec.Template.Spec.DNSConfig, err = resources.UserClusterDNSPolicyAndConfig(data)
 			if err != nil {
 				return nil, err
 			}
+
 			dep.Spec.Template.Spec.Volumes = volumes
 			dep.Spec.Template.Spec.InitContainers = []corev1.Container{
 				etcdrunning.Container(etcdEndpoints, data),
@@ -123,28 +133,34 @@ func DeploymentCreator(data *resources.TemplateData, enableOIDCAuthentication bo
 			if data.IsKonnectivityEnabled() {
 				konnectivityProxySidecar, err = konnectivity.ProxySidecar(data, *dep.Spec.Replicas)
 				if err != nil {
-					return nil, fmt.Errorf("failed to get konnectivity-proxy sidecar: %v", err)
+					return nil, fmt.Errorf("failed to get konnectivity-proxy sidecar: %w", err)
 				}
 			} else {
 				openvpnSidecar, err = vpnsidecar.OpenVPNSidecarContainer(data, "openvpn-client")
 				if err != nil {
-					return nil, fmt.Errorf("failed to get openvpn-client sidecar: %v", err)
+					return nil, fmt.Errorf("failed to get openvpn-client sidecar: %w", err)
 				}
 
 				dnatControllerSidecar, err = vpnsidecar.DnatControllerContainer(
 					data,
 					"dnat-controller",
-					fmt.Sprintf("https://127.0.0.1:%d", data.Cluster().Address.Port),
+					fmt.Sprintf("https://127.0.0.1:%d", address.Port),
 				)
 				if err != nil {
-					return nil, fmt.Errorf("failed to get dnat-controller sidecar: %v", err)
+					return nil, fmt.Errorf("failed to get dnat-controller sidecar: %w", err)
 				}
 			}
 
-			auditLogEnabled := data.Cluster().Spec.AuditLogging != nil && data.Cluster().Spec.AuditLogging.Enabled
-			flags, err := getApiserverFlags(data, etcdEndpoints, enableOIDCAuthentication, auditLogEnabled)
+			flags, err := getApiserverFlags(
+				data, etcdEndpoints, auditLogEnabled,
+				enableEncryptionConfiguration, auditWebhookBackendEnabled,
+			)
 			if err != nil {
 				return nil, err
+			}
+
+			if auditWebhookBackendEnabled && data.Cluster().Spec.AuditLogging.WebhookBackend.AuditWebhookInitialBackoff != "" {
+				flags = append(flags, "--audit-webhook-initial-backoff", data.Cluster().Spec.AuditLogging.WebhookBackend.AuditWebhookInitialBackoff)
 			}
 
 			envVars, err := GetEnvVars(data)
@@ -154,21 +170,21 @@ func DeploymentCreator(data *resources.TemplateData, enableOIDCAuthentication bo
 
 			apiserverContainer := &corev1.Container{
 				Name:    resources.ApiserverDeploymentName,
-				Image:   data.ImageRegistry(resources.RegistryK8SGCR) + "/kube-apiserver:v" + data.Cluster().Spec.Version.String(),
+				Image:   registry.Must(data.RewriteImage(resources.RegistryK8S + "/kube-apiserver:v" + version.String())),
 				Command: []string{"/usr/local/bin/kube-apiserver"},
 				Env:     envVars,
 				Args:    flags,
 				Ports: []corev1.ContainerPort{
 					{
-						ContainerPort: data.Cluster().Address.Port,
+						ContainerPort: address.Port,
 						Protocol:      corev1.ProtocolTCP,
 					},
 				},
 				ReadinessProbe: &corev1.Probe{
-					Handler: corev1.Handler{
+					ProbeHandler: corev1.ProbeHandler{
 						HTTPGet: &corev1.HTTPGetAction{
 							Path:   "/healthz",
-							Port:   intstr.FromInt(int(data.Cluster().Address.Port)),
+							Port:   intstr.FromInt(int(address.Port)),
 							Scheme: "HTTPS",
 						},
 					},
@@ -178,10 +194,10 @@ func DeploymentCreator(data *resources.TemplateData, enableOIDCAuthentication bo
 					TimeoutSeconds:   15,
 				},
 				LivenessProbe: &corev1.Probe{
-					Handler: corev1.Handler{
+					ProbeHandler: corev1.ProbeHandler{
 						HTTPGet: &corev1.HTTPGetAction{
 							Path:   "/healthz",
-							Port:   intstr.FromInt(int(data.Cluster().Address.Port)),
+							Port:   intstr.FromInt(int(address.Port)),
 							Scheme: "HTTPS",
 						},
 					},
@@ -218,56 +234,80 @@ func DeploymentCreator(data *resources.TemplateData, enableOIDCAuthentication bo
 				}
 			}
 
-			err = resources.SetResourceRequirements(dep.Spec.Template.Spec.Containers, defResourceRequirements, resources.GetOverrides(data.Cluster().Spec.ComponentsOverride), dep.Annotations)
-			if err != nil {
-				return nil, fmt.Errorf("failed to set resource requirements: %v", err)
-			}
+			overrides := resources.GetOverrides(data.Cluster().Spec.ComponentsOverride)
 
-			if data.Cluster().Spec.AuditLogging != nil && data.Cluster().Spec.AuditLogging.Enabled {
+			if auditLogEnabled {
+				defResourceRequirements[auditLogsSidecarName] = &corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("10Mi"),
+						corev1.ResourceCPU:    resource.MustParse("5m"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("60Mi"),
+						corev1.ResourceCPU:    resource.MustParse("50m"),
+					},
+				}
+
+				if data.Cluster().Spec.AuditLogging.SidecarSettings != nil && data.Cluster().Spec.AuditLogging.SidecarSettings.Resources != nil {
+					overrides[auditLogsSidecarName] = data.Cluster().Spec.AuditLogging.SidecarSettings.Resources
+				}
+
 				dep.Spec.Template.Spec.Containers = append(dep.Spec.Template.Spec.Containers,
 					corev1.Container{
-						Name:    "audit-logs",
-						Image:   "docker.io/fluent/fluent-bit:1.2.2",
+						Name:    auditLogsSidecarName,
+						Image:   registry.Must(data.RewriteImage(resources.RegistryDocker + "/fluent/fluent-bit:4.0.0")),
 						Command: []string{"/fluent-bit/bin/fluent-bit"},
-						Args:    []string{"-i", "tail", "-p", "path=/var/log/kubernetes/audit/audit.log", "-p", "db=/var/log/kubernetes/audit/fluentbit.db", "-o", "stdout"},
+						Args:    []string{"-c", "/etc/fluent-bit/fluent-bit.conf"},
 						VolumeMounts: []corev1.VolumeMount{
 							{
 								Name:      resources.AuditLogVolumeName,
 								MountPath: "/var/log/kubernetes/audit",
 								ReadOnly:  false,
 							},
-						},
-						Resources: corev1.ResourceRequirements{
-							Requests: corev1.ResourceList{
-								corev1.ResourceMemory: resource.MustParse("10Mi"),
-								corev1.ResourceCPU:    resource.MustParse("5m"),
-							},
-							Limits: corev1.ResourceList{
-								corev1.ResourceMemory: resource.MustParse("60Mi"),
-								corev1.ResourceCPU:    resource.MustParse("50m"),
+							{
+								Name:      resources.FluentBitSecretName,
+								MountPath: "/etc/fluent-bit/",
+								ReadOnly:  true,
 							},
 						},
+						Env: data.GetAuditLoggingSidecarEnvs(),
 					},
 				)
 			}
 
-			dep.Spec.Template.Spec.Affinity = resources.HostnameAntiAffinity(name, data.Cluster().Name)
+			err = resources.SetResourceRequirements(dep.Spec.Template.Spec.Containers, defResourceRequirements, overrides, dep.Annotations)
+			if err != nil {
+				return nil, fmt.Errorf("failed to set resource requirements: %w", err)
+			}
+
+			if dep.Spec.Replicas != nil && *dep.Spec.Replicas > 1 {
+				dep.Spec.Template.Spec.Affinity = resources.HostnameAntiAffinity(name, override.HostAntiAffinity)
+				if data.SupportsFailureDomainZoneAntiAffinity() {
+					failureDomainZoneAntiAffinity := resources.FailureDomainZoneAntiAffinity(name, override.ZoneAntiAffinity)
+					dep.Spec.Template.Spec.Affinity = resources.MergeAffinities(dep.Spec.Template.Spec.Affinity, failureDomainZoneAntiAffinity)
+				}
+			}
 
 			return dep, nil
 		}
 	}
 }
 
-func getApiserverFlags(data *resources.TemplateData, etcdEndpoints []string, enableOIDCAuthentication, auditLogEnabled bool) ([]string, error) {
+func getApiserverFlags(
+	data *resources.TemplateData,
+	etcdEndpoints []string,
+	auditLogEnabled, enableEncryption, auditWebhookEnabled bool,
+) ([]string, error) {
 	overrideFlags, err := getApiserverOverrideFlags(data)
 	if err != nil {
-		return nil, fmt.Errorf("could not get components override flags: %v", err)
+		return nil, fmt.Errorf("could not get components override flags: %w", err)
 	}
 
 	cluster := data.Cluster()
 
-	admissionPlugins := sets.NewString(
+	admissionPlugins := sets.New(
 		"NamespaceLifecycle",
+		"NodeRestriction",
 		"LimitRanger",
 		"ServiceAccount",
 		"DefaultStorageClass",
@@ -284,7 +324,13 @@ func getApiserverFlags(data *resources.TemplateData, etcdEndpoints []string, ena
 		admissionPlugins.Insert(resources.PodNodeSelectorAdmissionPlugin)
 	}
 
+	if useEventRateLimitAdmissionPlugin(data) {
+		admissionPlugins.Insert(resources.EventRateLimitAdmissionPlugin)
+	}
+
 	admissionPlugins.Insert(cluster.Spec.AdmissionPlugins...)
+
+	address := data.Cluster().Status.Address
 
 	serviceAccountKeyFile := filepath.Join("/etc/kubernetes/service-account-key", resources.ServiceAccountKeySecretKey)
 	flags := []string{
@@ -293,15 +339,13 @@ func getApiserverFlags(data *resources.TemplateData, etcdEndpoints []string, ena
 		"--etcd-certfile", filepath.Join("/etc/etcd/pki/client", resources.ApiserverEtcdClientCertificateCertSecretKey),
 		"--etcd-keyfile", filepath.Join("/etc/etcd/pki/client", resources.ApiserverEtcdClientCertificateKeySecretKey),
 		"--storage-backend", "etcd3",
-		"--enable-admission-plugins", strings.Join(admissionPlugins.List(), ","),
+		"--enable-admission-plugins", strings.Join(sets.List(admissionPlugins), ","),
 		"--admission-control-config-file", "/etc/kubernetes/adm-control/admission-control.yaml",
-		"--authorization-mode", "Node,RBAC",
-		"--external-hostname", cluster.Address.ExternalName,
+		"--external-hostname", address.ExternalName,
 		"--token-auth-file", "/etc/kubernetes/tokens/tokens.csv",
 		"--enable-bootstrap-token-auth",
 		"--service-account-key-file", serviceAccountKeyFile,
-		// There are efforts upstream adding support for multiple cidr's. Until that has landed, we'll take the first entry
-		"--service-cluster-ip-range", cluster.Spec.ClusterNetwork.Services.CIDRBlocks[0],
+		"--service-cluster-ip-range", strings.Join(cluster.Spec.ClusterNetwork.Services.CIDRBlocks, ","),
 		"--service-node-port-range", overrideFlags.NodePortRange,
 		"--allow-privileged",
 		"--audit-log-maxage", "30",
@@ -309,135 +353,123 @@ func getApiserverFlags(data *resources.TemplateData, etcdEndpoints []string, ena
 		"--audit-log-maxsize", "100",
 		"--audit-log-path", "/var/log/kubernetes/audit/audit.log",
 		"--tls-cert-file", "/etc/kubernetes/tls/apiserver-tls.crt",
+		"--tls-cipher-suites", strings.Join(resources.GetAllowedTLSCipherSuites(), ","),
 		"--tls-private-key-file", "/etc/kubernetes/tls/apiserver-tls.key",
 		"--proxy-client-cert-file", "/etc/kubernetes/pki/front-proxy/client/" + resources.ApiserverProxyClientCertificateCertSecretKey,
 		"--proxy-client-key-file", "/etc/kubernetes/pki/front-proxy/client/" + resources.ApiserverProxyClientCertificateKeySecretKey,
 		"--client-ca-file", "/etc/kubernetes/pki/ca/ca.crt",
 		"--kubelet-client-certificate", "/etc/kubernetes/kubelet/kubelet-client.crt",
 		"--kubelet-client-key", "/etc/kubernetes/kubelet/kubelet-client.key",
+	}
+
+	if !cluster.Spec.IsAuthorizationConfigurationFileEnabled() {
+		flags = append(flags, "--authorization-mode", getAuthorizationModesString(data.Cluster().Spec.AuthorizationConfig))
+	}
+
+	// the "bring-your-own" provider does not support automatic TLS rotation in kubelets yet,
+	// and because of that certs might expire and kube-apiserver cannot validate the connection anymore.
+	if cluster.Spec.Cloud.BringYourOwn == nil && cluster.Spec.Cloud.Edge == nil {
+		flags = append(flags, "--kubelet-certificate-authority", "/etc/kubernetes/pki/ca/ca.crt")
+	}
+
+	flags = append(flags,
 		"--requestheader-client-ca-file", "/etc/kubernetes/pki/front-proxy/ca/ca.crt",
 		"--requestheader-allowed-names", "apiserver-aggregator",
 		"--requestheader-extra-headers-prefix", "X-Remote-Extra-",
 		"--requestheader-group-headers", "X-Remote-Group",
 		"--requestheader-username-headers", "X-Remote-User",
-	}
+		"--endpoint-reconciler-type", "none",
+		// this can't be passed as two strings as the other parameters
+		"--profiling=false",
+	)
 
-	if cluster.Spec.ExposeStrategy == kubermaticv1.ExposeStrategyTunneling {
-		flags = append(flags,
-			// The advertise address is used as endpoint address for the kubernetes
-			// service in the default namespace of the user cluster.
-			"--advertise-address", cluster.Address.IP,
-			// The secure port is used as target port for the kubernetes service in
-			// the default namespace of the user cluster, we use the NodePort value
-			// for being able to access the apiserver from the usercluster side.
-			"--secure-port", fmt.Sprint(cluster.Address.Port))
-	} else {
-		// pre-pend to have advertise-address as first argument and avoid
-		// triggering unneeded redeployments.
-		flags = append([]string{
-			// The advertise address is used as endpoint address for the kubernetes
-			// service in the default namespace of the user cluster.
-			"--advertise-address", cluster.Address.IP,
-			// The secure port is used as target port for the kubernetes service in
-			// the default namespace of the user cluster, we use the NodePort value
-			// for being able to access the apiserver from the usercluster side.
-			"--secure-port", fmt.Sprint(cluster.Address.Port),
-			"--kubernetes-service-node-port", fmt.Sprint(cluster.Address.Port),
-		}, flags...)
-	}
+	// prepend to have advertise-address as first argument and avoid
+	// triggering unneeded redeployments.
+	flags = append([]string{
+		// advertise-address is the external IP under which the apiserver is available.
+		// The same address is used for all apiserver replicas.
+		"--advertise-address", address.IP,
+		// The port on which apiserver is serving.
+		// For Nodeport / LoadBalancer expose strategies we use the apiserver-external service NodePort value.
+		// For Tunneling expose strategy we use a fixed port.
+		"--secure-port", fmt.Sprint(address.Port),
+	}, flags...)
 
-	if auditLogEnabled {
+	if auditLogEnabled || auditWebhookEnabled {
 		flags = append(flags, "--audit-policy-file", "/etc/kubernetes/audit/policy.yaml")
 	}
 
-	if *overrideFlags.EndpointReconcilingDisabled {
-		flags = append(flags, "--endpoint-reconciler-type=none")
+	if auditWebhookEnabled {
+		flags = append(flags, "--audit-webhook-config-file", "/etc/kubernetes/audit/webhook/webhook.yaml")
 	}
-
 	// enable service account signing key and issuer in Kubernetes 1.20 or when
 	// explicitly enabled in the cluster object
-	saConfig := cluster.Spec.ServiceAccount
-	if cluster.Spec.Version.Minor() >= 20 || (saConfig != nil && saConfig.TokenVolumeProjectionEnabled) {
-		var audiences []string
+	var audiences []string
 
-		issuer := cluster.Address.URL
-		if saConfig != nil {
-			if saConfig.Issuer != "" {
-				issuer = saConfig.Issuer
-			}
-
-			if len(saConfig.APIAudiences) > 0 {
-				audiences = saConfig.APIAudiences
-			}
+	issuer := address.URL
+	if saConfig := cluster.Spec.ServiceAccount; saConfig != nil {
+		if saConfig.Issuer != "" {
+			issuer = saConfig.Issuer
 		}
 
-		if len(audiences) == 0 {
-			audiences = []string{issuer}
-		}
-
-		if data.IsKonnectivityEnabled() {
-			audiences = append(audiences, "system:konnectivity-server")
-		}
-
-		flags = append(flags,
-			"--service-account-issuer", issuer,
-			"--service-account-signing-key-file", serviceAccountKeyFile,
-			"--api-audiences", strings.Join(audiences, ","),
-		)
-	}
-
-	if cluster.Spec.Cloud.GCP != nil {
-		flags = append(flags, "--kubelet-preferred-address-types", "InternalIP")
-	} else {
-		// KAS tries to connect to kubelet via konnectivity-agent in the user-cluster.
-		// This request fails because of security policies disallow external traffic to the node.
-		// So we prefer InternalIP for contacting kubelet when konnectivity is enabled.
-		// Refer: https://github.com/kubermatic/kubermatic/pull/7504#discussion_r700992387
-		// and https://kubermatic.slack.com/archives/C01EWQZEW69/p1628769575001400
-		if data.IsKonnectivityEnabled() {
-			flags = append(flags, "--kubelet-preferred-address-types", "InternalIP,ExternalIP")
-		} else {
-			flags = append(flags, "--kubelet-preferred-address-types", "ExternalIP,InternalIP")
+		if len(saConfig.APIAudiences) > 0 {
+			audiences = saConfig.APIAudiences
 		}
 	}
+
+	if len(audiences) == 0 {
+		audiences = []string{issuer}
+	}
+
+	if data.IsKonnectivityEnabled() {
+		audiences = append(audiences, "system:konnectivity-server")
+	}
+
+	flags = append(flags,
+		"--service-account-issuer", issuer,
+		"--service-account-signing-key-file", serviceAccountKeyFile,
+		"--api-audiences", strings.Join(audiences, ","),
+	)
+
+	flags = append(flags, "--kubelet-preferred-address-types", resources.GetKubeletPreferredAddressTypes(cluster, data.IsKonnectivityEnabled()))
 
 	cloudProviderName := resources.GetKubernetesCloudProviderName(data.Cluster(), resources.ExternalCloudProviderEnabled(data.Cluster()))
-	if cloudProviderName != "" && cloudProviderName != "external" {
+	if cloudProviderName != "" && cloudProviderName != resources.CloudProviderExternalFlag {
 		flags = append(flags, "--cloud-provider", cloudProviderName)
 		flags = append(flags, "--cloud-config", "/etc/kubernetes/cloud/config")
 	}
 
-	oidcSettings := cluster.Spec.OIDC
-	if oidcSettings.IssuerURL != "" && oidcSettings.ClientID != "" {
-		flags = append(flags,
-			"--oidc-ca-file", fmt.Sprintf("/etc/kubernetes/pki/ca-bundle/%s", resources.CABundleConfigMapKey),
-			"--oidc-issuer-url", oidcSettings.IssuerURL,
-			"--oidc-client-id", oidcSettings.ClientID,
-		)
+	featureGates := data.GetCSIMigrationFeatureGates(cluster.Status.Versions.Apiserver.Semver())
 
-		if oidcSettings.UsernameClaim != "" {
-			flags = append(flags, "--oidc-username-claim", oidcSettings.UsernameClaim)
+	if data.IsAuthenticationConfigurationEnabled() {
+		// Note: This feature gate is GA since Kubernetes 1.34 and was removed in 1.37,
+		// where setting it prevents the kube-apiserver from starting.
+		if lt137.Check(cluster.Status.Versions.Apiserver.Semver()) {
+			featureGates = append(featureGates, "StructuredAuthenticationConfiguration=true")
 		}
-		if oidcSettings.GroupsClaim != "" {
-			flags = append(flags, "--oidc-groups-claim", oidcSettings.GroupsClaim)
-		}
-		if oidcSettings.RequiredClaim != "" {
-			flags = append(flags, "--oidc-required-claim", oidcSettings.RequiredClaim)
-		}
-	} else if enableOIDCAuthentication {
-		flags = append(flags,
-			"--oidc-ca-file", fmt.Sprintf("/etc/kubernetes/pki/ca-bundle/%s", resources.CABundleConfigMapKey),
-			"--oidc-issuer-url", data.OIDCIssuerURL(),
-			"--oidc-client-id", data.OIDCIssuerClientID(),
-			"--oidc-username-claim", "email",
-			"--oidc-groups-prefix", "oidc:",
-			"--oidc-groups-claim", "groups",
+
+		flags = append(flags, "--authentication-config", filepath.Join("/etc/kubernetes/authentication-config", resources.AuthenticationConfigurationKey))
+	}
+
+	if data.DRAEnabled() {
+		featureGates = append(featureGates, "DynamicResourceAllocation=true")
+		flags = append(flags, "--runtime-config=resource.k8s.io/v1beta1=true")
+	}
+
+	version := cluster.Status.Versions.Apiserver.Semver()
+	if gte131.Check(version) && lt135.Check(version) {
+		// enable recommended CEL cost feature gates (Kube 1.31-1.34), as per
+		// https://github.com/kubernetes/kubernetes/pull/124675
+		// Note: These feature gates were graduated to GA and removed in Kubernetes 1.35
+		featureGates = append(featureGates,
+			"StrictCostEnforcementForVAP=true",
+			"StrictCostEnforcementForWebhooks=true",
 		)
 	}
 
-	if fg := data.GetCSIMigrationFeatureGates(); len(fg) > 0 {
+	if len(featureGates) > 0 {
 		flags = append(flags, "--feature-gates")
-		flags = append(flags, strings.Join(fg, ","))
+		flags = append(flags, strings.Join(featureGates, ","))
 	}
 
 	if data.IsKonnectivityEnabled() {
@@ -445,11 +477,41 @@ func getApiserverFlags(data *resources.TemplateData, etcdEndpoints []string, ena
 			"/etc/kubernetes/konnectivity/egress-selector-configuration.yaml")
 	}
 
+	if enableEncryption {
+		flags = append(flags, "--encryption-provider-config",
+			"/etc/kubernetes/encryption-configuration/encryption-configuration.yaml")
+	}
+
+	flags = append(flags, generateAuthorizationFlags(cluster)...)
+
 	return flags, nil
 }
 
+func generateAuthorizationFlags(cluster *kubermaticv1.Cluster) []string {
+	flags := []string{}
+	if cluster.Spec.IsWebhookAuthorizationEnabled() {
+		flags = append(flags, "--authorization-webhook-config-file", "/etc/kubernetes/authorization-webhook.yaml")
+		flags = append(flags, "--authorization-webhook-version", cluster.Spec.GetAuthorizationWebhookVersion())
+
+		// Add cache TTL flags if specified by user (override Kubernetes defaults)
+		webhookConfig := cluster.Spec.AuthorizationConfig.AuthorizationWebhookConfiguration
+		if webhookConfig.CacheAuthorizedTTL != nil {
+			flags = append(flags, "--authorization-webhook-cache-authorized-ttl", webhookConfig.CacheAuthorizedTTL.Duration.String())
+		}
+		if webhookConfig.CacheUnauthorizedTTL != nil {
+			flags = append(flags, "--authorization-webhook-cache-unauthorized-ttl", webhookConfig.CacheUnauthorizedTTL.Duration.String())
+		}
+	}
+
+	if cluster.Spec.IsAuthorizationConfigurationFileEnabled() {
+		flags = append(flags, "--authorization-config", filepath.Join(getAuthorizationConfigurationMountPath(cluster.Spec.AuthorizationConfig), cluster.Spec.AuthorizationConfig.AuthorizationConfigurationFile.SecretKey))
+	}
+
+	return flags
+}
+
 // getApiserverOverrideFlags creates all settings that may be overridden by cluster specific componentsOverrideSettings
-// otherwise global overrides or defaults will be set
+// otherwise global overrides or defaults will be set.
 func getApiserverOverrideFlags(data *resources.TemplateData) (kubermaticv1.APIServerSettings, error) {
 	settings := kubermaticv1.APIServerSettings{
 		NodePortRange: data.ComputedNodePortRange(),
@@ -464,7 +526,7 @@ func getApiserverOverrideFlags(data *resources.TemplateData) (kubermaticv1.APISe
 	return settings, nil
 }
 
-func getVolumeMounts(isKonnectivityEnabled bool) []corev1.VolumeMount {
+func getVolumeMounts(data *resources.TemplateData, isEncryptionEnabled, isAuditWebhookEnabled bool) []corev1.VolumeMount {
 	vms := []corev1.VolumeMount{
 		{
 			MountPath: "/etc/kubernetes/tls",
@@ -497,7 +559,7 @@ func getVolumeMounts(isKonnectivityEnabled bool) []corev1.VolumeMount {
 			ReadOnly:  true,
 		},
 		{
-			Name:      resources.CloudConfigConfigMapName,
+			Name:      resources.CloudConfigSeedSecretName,
 			MountPath: "/etc/kubernetes/cloud",
 			ReadOnly:  true,
 		},
@@ -533,7 +595,7 @@ func getVolumeMounts(isKonnectivityEnabled bool) []corev1.VolumeMount {
 		},
 	}
 
-	if isKonnectivityEnabled {
+	if data.IsKonnectivityEnabled() {
 		vms = append(vms, []corev1.VolumeMount{
 			{
 				Name:      resources.KonnectivityUDS,
@@ -547,10 +609,51 @@ func getVolumeMounts(isKonnectivityEnabled bool) []corev1.VolumeMount {
 		}...)
 	}
 
+	if isEncryptionEnabled {
+		vms = append(vms, corev1.VolumeMount{
+			Name:      resources.EncryptionConfigurationSecretName,
+			MountPath: "/etc/kubernetes/encryption-configuration",
+			ReadOnly:  true,
+		})
+	}
+
+	if isAuditWebhookEnabled {
+		vms = append(vms, corev1.VolumeMount{
+			Name:      resources.AuditWebhookVolumeName,
+			MountPath: "/etc/kubernetes/audit/webhook",
+			ReadOnly:  true,
+		})
+	}
+
+	if data.Cluster().Spec.IsWebhookAuthorizationEnabled() {
+		vms = append(vms, corev1.VolumeMount{
+			Name:      resources.AuthorizationWebhookVolumeName,
+			MountPath: "/etc/kubernetes/authorization-webhook.yaml",
+			SubPath:   data.Cluster().Spec.AuthorizationConfig.AuthorizationWebhookConfiguration.SecretKey,
+			ReadOnly:  true,
+		})
+	}
+
+	if data.Cluster().Spec.IsAuthorizationConfigurationFileEnabled() {
+		vms = append(vms, corev1.VolumeMount{
+			Name:      resources.AuthorizationConfigurationVolumeName,
+			MountPath: getAuthorizationConfigurationMountPath(data.Cluster().Spec.AuthorizationConfig),
+			ReadOnly:  true,
+		})
+	}
+
+	if data.IsAuthenticationConfigurationEnabled() {
+		vms = append(vms, corev1.VolumeMount{
+			Name:      resources.AuthenticationConfigurationVolumeName,
+			MountPath: "/etc/kubernetes/authentication-config",
+			ReadOnly:  true,
+		})
+	}
+
 	return vms
 }
 
-func getVolumes(isKonnectivityEnabled bool) []corev1.Volume {
+func getVolumes(data *resources.TemplateData, isEncryptionEnabled, isAuditEnabled, isAuditWebhookEnabled bool) []corev1.Volume {
 	vs := []corev1.Volume{
 		{
 			Name: resources.ApiserverTLSSecretName,
@@ -565,14 +668,6 @@ func getVolumes(isKonnectivityEnabled bool) []corev1.Volume {
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
 					SecretName: resources.TokensSecretName,
-				},
-			},
-		},
-		{
-			Name: resources.OpenVPNClientCertificatesSecretName,
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: resources.OpenVPNClientCertificatesSecretName,
 				},
 			},
 		},
@@ -617,12 +712,10 @@ func getVolumes(isKonnectivityEnabled bool) []corev1.Volume {
 			},
 		},
 		{
-			Name: resources.CloudConfigConfigMapName,
+			Name: resources.CloudConfigSeedSecretName,
 			VolumeSource: corev1.VolumeSource{
-				ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: resources.CloudConfigConfigMapName,
-					},
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: resources.CloudConfigSeedSecretName,
 				},
 			},
 		},
@@ -647,14 +740,6 @@ func getVolumes(isKonnectivityEnabled bool) []corev1.Volume {
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
 					SecretName: resources.FrontProxyCASecretName,
-				},
-			},
-		},
-		{
-			Name: resources.KubeletDnatControllerKubeconfigSecretName,
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: resources.KubeletDnatControllerKubeconfigSecretName,
 				},
 			},
 		},
@@ -687,7 +772,7 @@ func getVolumes(isKonnectivityEnabled bool) []corev1.Volume {
 		},
 	}
 
-	if isKonnectivityEnabled {
+	if data.IsKonnectivityEnabled() {
 		vs = append(vs, []corev1.Volume{
 			{
 				Name: resources.KonnectivityKubeconfigSecretName,
@@ -725,22 +810,113 @@ func getVolumes(isKonnectivityEnabled bool) []corev1.Volume {
 				},
 			},
 		}...)
+	} else {
+		vs = append(vs, []corev1.Volume{
+			{
+				Name: resources.OpenVPNClientCertificatesSecretName,
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName: resources.OpenVPNClientCertificatesSecretName,
+					},
+				},
+			},
+			{
+				Name: resources.KubeletDnatControllerKubeconfigSecretName,
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName: resources.KubeletDnatControllerKubeconfigSecretName,
+					},
+				},
+			},
+		}...)
+	}
+
+	if isEncryptionEnabled {
+		vs = append(vs, corev1.Volume{
+			Name: resources.EncryptionConfigurationSecretName,
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: resources.EncryptionConfigurationSecretName,
+				},
+			},
+		})
+	}
+
+	if isAuditEnabled {
+		vs = append(vs, corev1.Volume{
+			Name: resources.FluentBitSecretName,
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: resources.FluentBitSecretName,
+				},
+			},
+		})
+	}
+
+	if isAuditWebhookEnabled {
+		vs = append(vs, corev1.Volume{
+			Name: resources.AuditWebhookVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: data.Cluster().Spec.AuditLogging.WebhookBackend.AuditWebhookConfig.Name,
+				},
+			},
+		})
+	}
+
+	if data.Cluster().Spec.IsWebhookAuthorizationEnabled() {
+		vs = append(vs, corev1.Volume{
+			Name: resources.AuthorizationWebhookVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: data.Cluster().Spec.AuthorizationConfig.AuthorizationWebhookConfiguration.SecretName,
+				},
+			},
+		})
+	}
+
+	if data.Cluster().Spec.IsAuthorizationConfigurationFileEnabled() {
+		vs = append(vs, corev1.Volume{
+			Name: resources.AuthorizationConfigurationVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: data.Cluster().Spec.AuthorizationConfig.AuthorizationConfigurationFile.SecretName,
+				},
+			},
+		})
+	}
+
+	if data.IsAuthenticationConfigurationEnabled() {
+		authenticationConfigSecretName := resources.ApiserverAuthenticationConfigurationSecretName
+		authenticationConfigSecretKey := resources.AuthenticationConfigurationKey
+		if data.Cluster().Spec.IsAuthenticationConfigurationEnabled() {
+			authenticationConfigSecretName = data.Cluster().Spec.AuthenticationConfiguration.SecretName
+			authenticationConfigSecretKey = data.Cluster().Spec.AuthenticationConfiguration.SecretKey
+		}
+
+		vs = append(vs, corev1.Volume{
+			Name: resources.AuthenticationConfigurationVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: authenticationConfigSecretName,
+					Items: []corev1.KeyToPath{{
+						Key:  authenticationConfigSecretKey,
+						Path: resources.AuthenticationConfigurationKey,
+					}},
+				},
+			},
+		})
 	}
 
 	return vs
-
 }
 
 type kubeAPIServerEnvData interface {
-	resources.CredentialsData
+	Cluster() *kubermaticv1.Cluster
 	Seed() *kubermaticv1.Seed
 }
 
 func GetEnvVars(data kubeAPIServerEnvData) ([]corev1.EnvVar, error) {
-	credentials, err := resources.GetCredentials(data)
-	if err != nil {
-		return nil, err
-	}
 	cluster := data.Cluster()
 
 	vars := []corev1.EnvVar{
@@ -750,13 +926,42 @@ func GetEnvVars(data kubeAPIServerEnvData) ([]corev1.EnvVar, error) {
 		},
 	}
 
-	if cluster.Spec.Cloud.AWS != nil {
-		vars = append(vars, corev1.EnvVar{Name: "AWS_ACCESS_KEY_ID", Value: credentials.AWS.AccessKeyID})
-		vars = append(vars, corev1.EnvVar{Name: "AWS_SECRET_ACCESS_KEY", Value: credentials.AWS.SecretAccessKey})
-		vars = append(vars, corev1.EnvVar{Name: "AWS_VPC_ID", Value: cluster.Spec.Cloud.AWS.VPCID})
+	refTo := func(key string) *corev1.EnvVarSource {
+		return &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{
+					Name: resources.ClusterCloudCredentialsSecretName,
+				},
+				Key: key,
+			},
+		}
 	}
 
-	return append(vars, resources.GetHTTPProxyEnvVarsFromSeed(data.Seed(), data.Cluster().Address.InternalName)...), nil
+	if cluster.Spec.Cloud.AWS != nil {
+		vars = append(vars, corev1.EnvVar{Name: "AWS_ACCESS_KEY_ID", ValueFrom: refTo(resources.AWSAccessKeyID)})
+		vars = append(vars, corev1.EnvVar{Name: "AWS_SECRET_ACCESS_KEY", ValueFrom: refTo(resources.AWSSecretAccessKey)})
+		vars = append(vars, corev1.EnvVar{Name: "AWS_VPC_ID", Value: cluster.Spec.Cloud.AWS.VPCID})
+		vars = append(vars, corev1.EnvVar{Name: "AWS_ASSUME_ROLE_ARN", Value: cluster.Spec.Cloud.AWS.AssumeRoleARN})
+		vars = append(vars, corev1.EnvVar{Name: "AWS_ASSUME_ROLE_EXTERNAL_ID", Value: cluster.Spec.Cloud.AWS.AssumeRoleExternalID})
+	}
+
+	return append(vars, resources.GetHTTPProxyEnvVarsFromSeed(data.Seed(), data.Cluster().Status.Address.InternalName)...), nil
+}
+
+func getAuthorizationModesString(authorizationConfig *kubermaticv1.AuthorizationConfig) string {
+	if authorizationConfig != nil && authorizationConfig.EnabledModes != nil {
+		return strings.Join(authorizationConfig.EnabledModes, ",")
+	}
+
+	return "Node,RBAC"
+}
+
+func getAuthorizationConfigurationMountPath(authorizationConfig *kubermaticv1.AuthorizationConfig) string {
+	if authorizationConfig != nil && authorizationConfig.AuthorizationConfigurationFile != nil && len(authorizationConfig.AuthorizationConfigurationFile.SecretMountPath) > 0 {
+		return authorizationConfig.AuthorizationConfigurationFile.SecretMountPath
+	}
+
+	return "/etc/kubernetes/authorization-configs"
 }
 
 func intPtr(n int32) *int32 {

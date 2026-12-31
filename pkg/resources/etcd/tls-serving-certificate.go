@@ -21,27 +21,29 @@ import (
 	"fmt"
 	"net"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/kubermatic/v2/pkg/resources/certificates"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates/triple"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	certutil "k8s.io/client-go/util/cert"
+	"k8s.io/client-go/util/keyutil"
 )
 
-type tlsCertificateCreatorData interface {
+type tlsCertificateReconcilerData interface {
 	Cluster() *kubermaticv1.Cluster
 	GetRootCA() (*triple.KeyPair, error)
 }
 
-// TLSCertificateCreator returns a function to create/update the secret with the etcd tls certificate
-func TLSCertificateCreator(data tlsCertificateCreatorData) reconciling.NamedSecretCreatorGetter {
-	return func() (string, reconciling.SecretCreator) {
+// TLSCertificateReconciler returns a function to create/update the secret with the etcd tls certificate.
+func TLSCertificateReconciler(data tlsCertificateReconcilerData) reconciling.NamedSecretReconcilerFactory {
+	return func() (string, reconciling.SecretReconciler) {
 		return resources.EtcdTLSCertificateSecretName, func(se *corev1.Secret) (*corev1.Secret, error) {
 			ca, err := data.GetRootCA()
 			if err != nil {
-				return nil, fmt.Errorf("failed to get cluster ca: %v", err)
+				return nil, fmt.Errorf("failed to get cluster ca: %w", err)
 			}
 
 			altNames := certutil.AltNames{
@@ -56,8 +58,7 @@ func TLSCertificateCreator(data tlsCertificateCreatorData) reconciling.NamedSecr
 			if data.Cluster().Spec.Features[kubermaticv1.ClusterFeatureEtcdLauncher] {
 				etcdClusterSize = kubermaticv1.MaxEtcdClusterSize
 			}
-			// TODO: make this dynamic based on existing pod count
-			for i := 0; i < etcdClusterSize; i++ {
+			for i := range etcdClusterSize {
 				// Member name
 				podName := fmt.Sprintf("etcd-%d", i)
 				altNames.DNSNames = append(altNames.DNSNames, podName)
@@ -70,7 +71,7 @@ func TLSCertificateCreator(data tlsCertificateCreatorData) reconciling.NamedSecr
 			if b, exists := se.Data[resources.EtcdTLSCertSecretKey]; exists {
 				certs, err := certutil.ParseCertsPEM(b)
 				if err != nil {
-					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret %s: %v", resources.EtcdTLSCertSecretKey, resources.EtcdTLSCertificateSecretName, err)
+					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret %s: %w", resources.EtcdTLSCertSecretKey, resources.EtcdTLSCertificateSecretName, err)
 				}
 
 				if resources.IsServerCertificateValidForAllOf(certs[0], "etcd", altNames, ca.Cert) {
@@ -78,9 +79,14 @@ func TLSCertificateCreator(data tlsCertificateCreatorData) reconciling.NamedSecr
 				}
 			}
 
-			key, err := triple.NewPrivateKey()
+			keyConfig, err := certificates.CertificateKeyConfig(data.Cluster())
 			if err != nil {
-				return nil, fmt.Errorf("failed to create private key for etcd server tls certificate: %v", err)
+				return nil, err
+			}
+
+			key, err := keyConfig.GenerateKey()
+			if err != nil {
+				return nil, fmt.Errorf("failed to create private key for etcd server tls certificate: %w", err)
 			}
 
 			config := certutil.Config{
@@ -97,13 +103,18 @@ func TLSCertificateCreator(data tlsCertificateCreatorData) reconciling.NamedSecr
 
 			cert, err := triple.NewSignedCert(config, key, ca.Cert, ca.Key)
 			if err != nil {
-				return nil, fmt.Errorf("unable to sign the server certificate: %v", err)
+				return nil, fmt.Errorf("unable to sign the server certificate: %w", err)
 			}
 
 			if se.Data == nil {
 				se.Data = map[string][]byte{}
 			}
-			se.Data[resources.EtcdTLSKeySecretKey] = triple.EncodePrivateKeyPEM(key)
+			keyPEM, err := keyutil.MarshalPrivateKeyToPEM(key)
+			if err != nil {
+				return nil, fmt.Errorf("failed to encode the etcd server private key: %w", err)
+			}
+
+			se.Data[resources.EtcdTLSKeySecretKey] = keyPEM
 			se.Data[resources.EtcdTLSCertSecretKey] = triple.EncodeCertPEM(cert)
 
 			return se, nil

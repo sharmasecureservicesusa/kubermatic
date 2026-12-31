@@ -17,26 +17,26 @@ limitations under the License.
 package nodeportproxy
 
 import (
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
 	"k8c.io/kubermatic/v2/pkg/controller/operator/common"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // NB: Changing anything in this service can lead to new LoadBalancers being
-// created and IPs changing. This must not happen when customers upgrade Kubermatic,
+// created and IPs changing. This must not happen when admins upgrade Kubermatic,
 // as all existing kubeconfigs for user clusters would be broken.
 
 const (
-	// ServiceName is the name for the created service object
+	// ServiceName is the name for the created service object.
 	ServiceName = "nodeport-proxy"
 )
 
-// ServiceCreator bootstraps the nodeport-proxy service object for a seed cluster resource
-func ServiceCreator(seed *kubermaticv1.Seed) reconciling.NamedServiceCreatorGetter {
-	return func() (string, reconciling.ServiceCreator) {
+// ServiceReconciler bootstraps the nodeport-proxy service object for a seed cluster resource.
+func ServiceReconciler(seed *kubermaticv1.Seed) reconciling.NamedServiceReconcilerFactory {
+	return func() (string, reconciling.ServiceReconciler) {
 		return ServiceName, func(s *corev1.Service) (*corev1.Service, error) {
 			// We don't actually manage this service, that is done by the nodeport proxy, we just
 			// must make sure that it exists
@@ -46,9 +46,36 @@ func ServiceCreator(seed *kubermaticv1.Seed) reconciling.NamedServiceCreatorGett
 				common.NameLabel: EnvoyDeploymentName,
 			}
 
-			// Copy custom annotations if supplied by seed spec.
+			if s.Annotations == nil {
+				s.Annotations = make(map[string]string)
+			}
+
+			// seed.Spec.NodeportProxy.Annotations is deprecated and should be removed in the future
+			// To avoid breaking changes we still copy these values over to the service annotations
 			if seed.Spec.NodeportProxy.Annotations != nil {
 				s.Annotations = seed.Spec.NodeportProxy.Annotations
+			}
+
+			// Copy custom annotations specified for the loadBalancer Service. They have a higher precedence then
+			// the common annotations specified in seed.Spec.NodeportProxy.Annotations, which is deprecated.
+			if seed.Spec.NodeportProxy.Envoy.LoadBalancerService.Annotations != nil {
+				for k, v := range seed.Spec.NodeportProxy.Envoy.LoadBalancerService.Annotations {
+					s.Annotations[k] = v
+				}
+			}
+
+			if seed.Spec.NodeportProxy.Envoy.LoadBalancerService.SourceRanges != nil {
+				for _, cidr := range seed.Spec.NodeportProxy.Envoy.LoadBalancerService.SourceRanges {
+					s.Spec.LoadBalancerSourceRanges = append(s.Spec.LoadBalancerSourceRanges, string(cidr))
+				}
+			}
+
+			if seed.Spec.NodeportProxy.IPFamilies != nil {
+				s.Spec.IPFamilies = seed.Spec.NodeportProxy.IPFamilies
+			}
+
+			if seed.Spec.NodeportProxy.IPFamilyPolicy != nil {
+				s.Spec.IPFamilyPolicy = seed.Spec.NodeportProxy.IPFamilyPolicy
 			}
 
 			// Services need at least one port to be valid, so create it initially.

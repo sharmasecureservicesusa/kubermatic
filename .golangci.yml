@@ -12,54 +12,252 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+version: "2"
 run:
   # concurrency=1 lowers memory usage a bit
   concurrency: 1
   modules-download-mode: readonly
-  deadline: 20m
   build-tags:
+    - ce
     - cloud
     - create
+    - dualstack
     - e2e
+    - ee
     - integration
+    - ipam
+    - kubevirt
+    - logout
 
 linters:
+  default: none
   enable:
-    - golint
-    - govet
-    - gofmt
-    - structcheck
-    - varcheck
-    - interfacer
-    - unconvert
-    - ineffassign
-    - goconst
-    - gocyclo
-    - misspell
-    - gosimple
-    - unused
-    - errcheck
-    - deadcode
+    - asciicheck
+    - bidichk
     - bodyclose
+    - copyloopvar
+    - depguard
+    - durationcheck
+    - errcheck
+    - errname
+    - errorlint
+    - fatcontext
     - gocritic
+    - gocyclo
+    - godot
+    - govet
+    - importas
+    - ineffassign
+    - intrange
+    - misspell
+    - noctx
+    - nolintlint
+    - nosprintfhostport
+    - predeclared
+    - promlinter
     - staticcheck
-  disable-all: true
+    - unconvert
+    - unused
+    - usestdlibvars
+    - wastedassign
+    - whitespace
+  settings:
+    depguard:
+      rules:
+        main:
+          deny:
+            - pkg: io/ioutil
+              desc: https://go.dev/doc/go1.16#ioutil
+            - pkg: github.com/ghodss/yaml
+              desc: use sigs.k8s.io/yaml instead
+    govet:
+      enable:
+        - nilness # find tautologies / impossible conditions
+    importas:
+      alias:
+        # KKP
+        - pkg: k8c.io/kubermatic/sdk/v2/api/v1
+          alias: apiv1
+        - pkg: k8c.io/kubermatic/sdk/v2/api/v2
+          alias: apiv2
+        - pkg: k8c.io/kubermatic/sdk/v2/apis/apps.kubermatic/v1
+          alias: appskubermaticv1
+        - pkg: k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1
+          alias: kubermaticv1
+        - pkg: k8c.io/kubermatic/v2/pkg/util/errors
+          alias: utilerrors
+        # Kubernetes
+        - pkg: k8s.io/api/(\w+)/(v[\w\d]+)
+          alias: $1$2
+        - pkg: k8s.io/apimachinery/pkg/apis/meta/v1
+          alias: metav1
+        - pkg: k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1
+          alias: apiextensionsv1
+        - pkg: k8s.io/apimachinery/pkg/api/errors
+          alias: apierrors
+        - pkg: k8s.io/apimachinery/pkg/util/errors
+          alias: kerrors
+        # Controller Runtime
+        - pkg: sigs.k8s.io/controller-runtime/pkg/client
+          alias: ctrlruntimeclient
+        - pkg: sigs.k8s.io/controller-runtime/pkg/client/fake
+          alias: ctrlruntimefakeclient
+        # Misc
+        - pkg: k8c.io/machine-controller/pkg/apis/cluster/v1alpha1
+          alias: clusterv1alpha1
+        - pkg: github.com/Masterminds/semver/v3
+          alias: semverlib
+        - pkg: github.com/vmware-tanzu/velero/pkg/apis/velero/v1
+          alias: velerov1
+      no-unaliased: true
+    staticcheck:
+      checks:
+        - all
+        # disable "error strings should not be capitalized":
+        # but often errors start with k8s kinds and it's annoying to rephrase every error
+        - "-ST1005"
+  exclusions:
+    presets:
+      - comments
+      - std-error-handling
+      - common-false-positives
+      - legacy
+    # NOTE: Do not use commas in the exclude patterns, or else the regex will be
+    # split and you will be sad: https://github.com/golangci/golangci-lint/issues/665
+    rules:
+      - path: (.+)\.go$
+        text: cyclomatic complexity [0-9]+ of func `main` is high
+      - path: (.+)\.go$
+        text: cyclomatic complexity [0-9]+ of func `DefaultConfiguration` is high
+      - path: (.+)\.go$
+        text: cyclomatic complexity [0-9]+ of func `\(\*Azure\)\.CleanUpCloudProvider` is high
+      - path: (.+)\.go$
+        text: cyclomatic complexity [0-9]+ of func `\(\*[rR]econciler\)\.reconcile` is high
+      - path: (.+)\.go$
+        text: cyclomatic complexity [0-9]+ of func `initTestEndpoint` is high
+      - path: (.+)\.go$
+        text: cyclomatic complexity [0-9]+ of func `\(\*Provider\)\.InitializeCloudProvider` is high
+      - path: (.+)\.go$
+        text: cyclomatic complexity [0-9]+ of func `\(\*Reconciler\)\.ensureResourcesAreDeployed` is high
+      - path: (.+)\.go$
+        text: cyclomatic complexity [0-9]+ of func `TestKonnectivity` is high
+      - path: (.+)\.go$
+        text: cyclomatic complexity [0-9]+ of func `validateOpenStackCloudSpec` is high
+      - path: (.+)\.go$
+        text: cyclomatic complexity [0-9]+ of func `\(\*ModifiersBuilder\)\.Build` is high
+      # gocritic
+      - path: (.+)\.go$
+        text: singleCaseSwitch # in most cases this is the beginning of a lookup table and should be kept an obvious table
+      # Endpoints API deprecated in K8s 1.33 (KEP-4974), but still required for conformance tests.
+      # Remove once Kubernetes reaches Stage 3 of the deprecation plan.
+      # https://github.com/kubermatic/kubermatic/issues/14876
+      - linters:
+          - staticcheck
+        text: "SA1019: .*v1\\.Endpoints is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*v1\\.EndpointSubset is deprecated"
+      # KKP's own deprecated fields still referenced for backward compatibility.
+      # These will be removed together with the deprecated fields themselves.
+      - linters:
+          - staticcheck
+        text: "SA1019: .*CoreDNSReplicas is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*\\.Values is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*OVDCNetwork is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*NodeportProxy.*\\.Annotations is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*DefaultValues is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*VMNetName is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*IngressConfiguration.*\\.ClassName is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: registry.GetOverwriteFunc is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*Datacenter is deprecated"
+      # Deprecated fields retained for backwards compatibility, resurfaced by
+      # the fully qualified SA1019 messages in golangci-lint 2.14.
+      - linters:
+          - staticcheck
+        text: "SA1019: .*NetworkPolicyEnabled is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*\\.OIDC is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*KonnectivityEnabled is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*MigrateToGatewayAPI is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*EnableNginxIngressMigration is deprecated"
+      # controller-runtime deprecations that need larger refactors
+      # (Requeue -> RequeueAfter, EventBroadcaster removal).
+      - linters:
+          - staticcheck
+        text: "SA1019: .*\\.Requeue is deprecated"
+      - linters:
+          - staticcheck
+        text: "SA1019: .*\\.EventBroadcaster is deprecated"
+      # deprecated SDK and controller-runtime fields ride their deprecation
+      # windows; golangci-lint 2.14 prints fully qualified receivers.
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*\.Requeue is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*\.KonnectivityEnabled is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*\.NetworkPolicyEnabled is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*\.OIDC is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*\.MigrateToGatewayAPI is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*\.EnableNginxIngressMigration is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*SSHKeySpec\)\.Owner is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*KubermaticIngressConfiguration\)\.ClassName is deprecated'
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*NodeportProxyConfig\)\.Annotations is deprecated'
 
-# NOTE: Do not use commas in the exclude patterns, or else the regex will be
-# split and you will be sad: https://github.com/golangci/golangci-lint/issues/665
+    paths:
+      - zz_generated.*.go
+      # This package was forked from upstream (in #9826)
+      # and we want to keep it as close to upstream as possible.
+      - pkg/provider/cloud/eks/authenticator
+
 issues:
-  exclude:
-  # gocyclo
-  - cyclomatic complexity [0-9]+ of func `main` is high
-  - cyclomatic complexity [0-9]+ of func `TestDatacenterMetasToSeedDatacenterSpecs` is high
-  - cyclomatic complexity [0-9]+ of func `DefaultConfiguration` is high
-  - cyclomatic complexity [0-9]+ of func `\(\*Azure\)\.CleanUpCloudProvider` is high
-  - cyclomatic complexity [0-9]+ of func `\(\*Reconciler\)\.reconcile` is high
-  # goconst
-  - string `(get|openshift-kube-scheduler|us-central1|quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:86255c4efe6bbc141a0f41444f863bbd5cd832ffca21d2b737a4f9c225ed00ad)` has [0-9]+ occurrences. make it a constant
-  # gocritic
-  - singleCaseSwitch # in most cases this is the beginning of a lookup table and should be kept an obvious table
-  # govet
-  - struct field Spec repeats json tag "spec"
-  # Generated code
-  - func clusterDnsOperatorImage should be clusterDNSOperatorImage
+  # defaults to 3, which often needlessly hides issues and forces
+  # to re-run the linter across the entire repo many times
+  max-same-issues: 0
+
+formatters:
+  enable:
+    - gofmt
+  exclusions:
+    paths:
+      - zz_generated.*.go
+      # This package was forked from upstream (in #9826)
+      # and we want to keep it as close to upstream as possible.
+      - pkg/provider/cloud/eks/authenticator

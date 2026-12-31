@@ -12,47 +12,61 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-certManager:
+cert-manager:
   # Optional proxy server configuration
   # http_proxy: ""
   # https_proxy: ""
   # no_proxy: ""
 
-  controller:
-    replicas: 1
-    image:
-      repository: quay.io/jetstack/cert-manager-controller
-      tag: v1.5.2
-      pullPolicy: IfNotPresent
+  fullnameOverride: cert-manager
+  nameOverride: cert-manager
+
+  # Enable Gateway API integration so cert-manager can provision Certificates
+  # for HTTPRoutes. Combined with the KKP HTTPRouteGatewaySync feature gate
+  # (enabled by default in the KubermaticConfiguration), this lets cert-manager
+  # solve HTTP01 challenges through Gateway listeners instead of Ingress objects.
+  # cert-manager >= 1.15 accepts this via a Controller Configuration resource;
+  # the Helm subchart plumbs it through as controller args + config file.
+  config:
+    apiVersion: controller.config.cert-manager.io/v1alpha1
+    kind: ControllerConfiguration
+    enableGatewayAPI: true
+
+  startupapicheck:
+    enabled: false
+
+  global:
     pullSecrets: []
+  replicaCount: 1
+  image:
+    pullPolicy: IfNotPresent
 
-    resources:
-      requests:
-        cpu: 100m
-        memory: 64Mi
-      limits:
-        memory: 256Mi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
 
-    affinity: {}
-    nodeSelector: {}
-    tolerations: []
+  affinity: {}
+  nodeSelector: {}
+  tolerations: []
 
-    # Optional additional arguments. Use at your own risk.
-    extraArgs: []
-    # Must be a list of `--`-denoted args, e.G.:
-    # - --foo-args=foo-value
+  # Optional additional arguments. Use at your own risk.
+  extraArgs: []
+  # Must be a list of `--`-denoted args, e.G.:
+  # - --foo-args=foo-value
 
-    # Optional adddional env vars. Use at your own risk.
-    extraEnv: []
-    # Must be a list of valid env var definitions, e.G.:
-    # - name: SOME_VAR
-    #   value: 'some value'
+  # Optional adddional env vars. Use at your own risk.
+  extraEnv: []
+  # Must be a list of valid env var definitions, e.G.:
+  # - name: SOME_VAR
+  #   value: 'some value'
 
   webhook:
-    replicas: 1
+    # Corrected key use `replicaCount` instead of `replicas` to fix Helm schema validation error: `webhook: Additional property replicas is not allowed`
+    replicaCount: 1
     image:
-      repository: quay.io/jetstack/cert-manager-webhook
-      tag: v1.5.2
       pullPolicy: IfNotPresent
 
     resources:
@@ -66,9 +80,14 @@ certManager:
     nodeSelector: {}
     tolerations: []
 
+    # Commenting this to fix helm schema validation error ` webhook: Additional property injectAPIServerCA is not allowed` - To be reviewed.
+    # Note: This field has be removed as part of the cert-manager 0.15.0 release. Check https://github.com/cert-manager/cert-manager/pull/2743/files#diff-719152aa560e98613908347a8a4426abb52974938a36e334d066bf084daf1716L198-L204
     # If true, the apiserver's CA bundle will be automatically injected into the
     # webhook's ValidatingWebhookConfiguration resource by the CA injector.
-    injectAPIServerCA: true
+    # in future this will default to false, as the apiserver can use the loopback
+    # configuration caBundle to talk to itself in kubernetes 1.11+
+    # see https://github.com/kubernetes/kubernetes/pull/62649
+    # injectAPIServerCA: true
 
     # The port that the webhook should listen on for requests.
     # In GKE private clusters, by default kubernetes apiservers are allowed to
@@ -78,10 +97,9 @@ certManager:
     securePort: 10250
 
   cainjector:
-    replicas: 1
+    # Corrected key use `replicaCount` instead of `replicas` to fix Helm schema validation error: `webhook: Additional property replicas is not allowed`
+    replicaCount: 1
     image:
-      repository: quay.io/jetstack/cert-manager-cainjector
-      tag: v1.5.2
       pullPolicy: IfNotPresent
 
     resources:
@@ -96,41 +114,7 @@ certManager:
     affinity: {}
     tolerations: []
 
-  securityContext:
-    enabled: false
-    fsGroup: 1001
-    runAsUser: 1001
-
   ingressShim: {}
     # defaultIssuerName: ""
     # defaultIssuerKind: ""
     # defaultIssuerGroup: ""
-
-  clusterIssuers:
-    letsencrypt-prod:
-      server: https://acme-v02.api.letsencrypt.org/directory
-      # email: your@email.com <--- you HAVE TO set this
-      solver:
-        selector: {}
-        # if DNS validation is disabled, HTTP01 validation using
-        # ingresses with class=nginx will be used
-        dnsValidation:
-          enabled: false
-          route53:
-            region: ''
-            accessKeyID: ''
-            secretAccessKey: ''
-
-    letsencrypt-staging:
-      server: https://acme-staging-v02.api.letsencrypt.org/directory
-      # email: your@email.com <--- you HAVE TO set this
-      solver:
-        selector: {}
-        # if DNS validation is disabled, HTTP01 validation using
-        # ingresses with class=nginx will be used
-        dnsValidation:
-          enabled: false
-          route53:
-            region: ''
-            accessKeyID: ''
-            secretAccessKey: ''

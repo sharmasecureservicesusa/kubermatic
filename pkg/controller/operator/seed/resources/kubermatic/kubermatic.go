@@ -18,47 +18,35 @@ package kubermatic
 
 import (
 	"fmt"
-	"strings"
 
-	"go.uber.org/zap"
-
-	"k8c.io/kubermatic/v2/pkg/controller/operator/common"
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
-	operatorv1alpha1 "k8c.io/kubermatic/v2/pkg/crd/operator/v1alpha1"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/resources"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 )
 
 const (
-	serviceAccountName             = "kubermatic-seed"
-	backupContainersConfigMapName  = "backup-containers"
-	restoreS3SettingsConfigMapName = "s3-settings"
-	storeContainerKey              = "store-container.yaml"
-	cleanupContainerKey            = "cleanup-container.yaml"
-	deleteContainerKey             = "delete-container.yaml"
-	s3EndpointKey                  = "ENDPOINT"
-	s3BucketNameKey                = "BUCKET_NAME"
-	caBundleConfigMapName          = "ca-bundle"
+	serviceAccountName = "kubermatic-seed"
 )
 
-func ClusterRoleBindingName(cfg *operatorv1alpha1.KubermaticConfiguration) string {
+func ClusterRoleBindingName(cfg *kubermaticv1.KubermaticConfiguration) string {
 	return fmt.Sprintf("%s:%s-seed:cluster-admin", cfg.Namespace, cfg.Name)
 }
 
-func ServiceAccountCreator(cfg *operatorv1alpha1.KubermaticConfiguration, seed *kubermaticv1.Seed) reconciling.NamedServiceAccountCreatorGetter {
-	return func() (string, reconciling.ServiceAccountCreator) {
+func ServiceAccountReconciler(cfg *kubermaticv1.KubermaticConfiguration, seed *kubermaticv1.Seed) reconciling.NamedServiceAccountReconcilerFactory {
+	return func() (string, reconciling.ServiceAccountReconciler) {
 		return serviceAccountName, func(sa *corev1.ServiceAccount) (*corev1.ServiceAccount, error) {
 			return sa, nil
 		}
 	}
 }
 
-func ClusterRoleBindingCreator(cfg *operatorv1alpha1.KubermaticConfiguration, seed *kubermaticv1.Seed) reconciling.NamedClusterRoleBindingCreatorGetter {
+func ClusterRoleBindingReconciler(cfg *kubermaticv1.KubermaticConfiguration, seed *kubermaticv1.Seed) reconciling.NamedClusterRoleBindingReconcilerFactory {
 	name := ClusterRoleBindingName(cfg)
 
-	return func() (string, reconciling.ClusterRoleBindingCreator) {
+	return func() (string, reconciling.ClusterRoleBindingReconciler) {
 		return name, func(crb *rbacv1.ClusterRoleBinding) (*rbacv1.ClusterRoleBinding, error) {
 			crb.RoleRef = rbacv1.RoleRef{
 				APIGroup: rbacv1.GroupName,
@@ -79,58 +67,9 @@ func ClusterRoleBindingCreator(cfg *operatorv1alpha1.KubermaticConfiguration, se
 	}
 }
 
-func BackupContainersConfigMapCreator(cfg *operatorv1alpha1.KubermaticConfiguration, seed *kubermaticv1.Seed, log *zap.SugaredLogger) reconciling.NamedConfigMapCreatorGetter {
-	return func() (string, reconciling.ConfigMapCreator) {
-		return backupContainersConfigMapName, func(c *corev1.ConfigMap) (*corev1.ConfigMap, error) {
-			if c.Data == nil {
-				c.Data = make(map[string]string)
-			}
-
-			c.Data[storeContainerKey] = cfg.Spec.SeedController.BackupStoreContainer
-			c.Data[cleanupContainerKey] = cfg.Spec.SeedController.BackupCleanupContainer
-
-			if cfg.Spec.SeedController.BackupStoreContainer == strings.TrimSpace(common.DefaultBackupStoreContainer) &&
-				seed.Spec.BackupRestore != nil {
-				c.Data[storeContainerKey] = strings.TrimSpace(common.DefaultNewBackupStoreContainer)
-				log.Debugw("Defaulting field", "field", "seedController.backupRestoreContainer")
-			}
-
-			if seed.Spec.BackupRestore != nil {
-				if cfg.Spec.SeedController.BackupDeleteContainer == "" {
-					cfg.Spec.SeedController.BackupDeleteContainer = strings.TrimSpace(common.DefaultNewBackupDeleteContainer)
-					log.Debugw("Defaulting field", "field", "seedController.backupDeleteContainer")
-				}
-
-				c.Data[deleteContainerKey] = cfg.Spec.SeedController.BackupDeleteContainer
-			}
-
-			return c, nil
-		}
-	}
-}
-
-func RestoreS3SettingsConfigMapCreator(backupRestore *kubermaticv1.SeedBackupRestoreConfiguration) reconciling.NamedConfigMapCreatorGetter {
-	if backupRestore == nil {
-		return nil
-	}
-
-	return func() (string, reconciling.ConfigMapCreator) {
-		return restoreS3SettingsConfigMapName, func(c *corev1.ConfigMap) (*corev1.ConfigMap, error) {
-			if c.Data == nil {
-				c.Data = make(map[string]string)
-			}
-
-			c.Data[s3EndpointKey] = backupRestore.S3Endpoint
-			c.Data[s3BucketNameKey] = backupRestore.S3BucketName
-
-			return c, nil
-		}
-	}
-}
-
-func CABundleConfigMapCreator(caBundle *corev1.ConfigMap) reconciling.NamedConfigMapCreatorGetter {
-	return func() (string, reconciling.ConfigMapCreator) {
-		return caBundleConfigMapName, func(c *corev1.ConfigMap) (*corev1.ConfigMap, error) {
+func CABundleConfigMapReconciler(caBundle *corev1.ConfigMap) reconciling.NamedConfigMapReconcilerFactory {
+	return func() (string, reconciling.ConfigMapReconciler) {
+		return resources.CABundleConfigMapName, func(c *corev1.ConfigMap) (*corev1.ConfigMap, error) {
 			c.Data = caBundle.Data
 
 			return c, nil

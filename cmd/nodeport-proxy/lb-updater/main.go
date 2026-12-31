@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/go-logr/zapr"
 	"github.com/go-test/deep"
 	"go.uber.org/zap"
 
@@ -36,13 +37,15 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlruntimeconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	ctrlruntimelog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const (
@@ -74,45 +77,52 @@ func main() {
 	// init logging
 	rawLog := kubermaticlog.New(logOpts.Debug, logOpts.Format)
 	log := rawLog.Sugar()
-	defer func() {
-		if err := log.Sync(); err != nil {
-			fmt.Println(err)
-		}
-	}()
 
-	cli.Hello(log, "LoadBalancer Updater", logOpts.Debug, nil)
+	// set the logger used by sigs.k8s.io/controller-runtime
+	ctrlruntimelog.SetLogger(zapr.NewLogger(rawLog.WithOptions(zap.AddCallerSkip(1))))
+
+	cli.Hello(log, "LoadBalancer Updater", nil)
 
 	config, err := ctrlruntimeconfig.GetConfig()
 	if err != nil {
 		log.Fatalw("Failed to get config", zap.Error(err))
 	}
 
-	var namespace string
+	cacheOpts := cache.Options{
+		DefaultNamespaces: map[string]cache.Config{},
+	}
+
+	namespace := ""
 	if namespaced {
 		namespace = lbNamespace
+		cacheOpts.DefaultNamespaces[lbNamespace] = cache.Config{}
 	}
-	mgr, err := manager.New(config, manager.Options{Namespace: namespace})
+
+	mgr, err := manager.New(config, manager.Options{
+		Cache: cacheOpts,
+	})
 	if err != nil {
 		log.Fatalw("Failed to construct mgr", zap.Error(err))
 	}
 
-	r := &LBUpdater{
-		client:      mgr.GetClient(),
-		lbNamespace: lbNamespace,
-		lbName:      lbName,
-		namespace:   namespace,
-		log:         log,
-		opts:        opts,
-	}
-
-	ctrl, err := controller.New("lb-updater", mgr,
-		controller.Options{Reconciler: r, MaxConcurrentReconciles: 1})
+	_, err = builder.ControllerManagedBy(mgr).
+		Named("lb-updater").
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: 1,
+		}).
+		Watches(&corev1.Service{}, controllerutil.EnqueueConst("")).
+		Build(&LBUpdater{
+			client:      mgr.GetClient(),
+			lbNamespace: lbNamespace,
+			lbName:      lbName,
+			namespace:   namespace,
+			log:         log,
+			opts:        opts,
+		})
 	if err != nil {
 		log.Fatalw("Failed to construct controller", zap.Error(err))
 	}
-	if err := ctrl.Watch(&source.Kind{Type: &corev1.Service{}}, controllerutil.EnqueueConst("")); err != nil {
-		log.Fatalw("Failed to add watch for Service", zap.Error(err))
-	}
+
 	if err := mgr.Start(ctx); err != nil {
 		log.Fatalw("Manager ended", zap.Error(err))
 	}
@@ -130,7 +140,7 @@ type LBUpdater struct {
 }
 
 func (u *LBUpdater) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
-	err := u.syncLB(ctx, request.NamespacedName.String())
+	err := u.syncLB(ctx, request.String())
 	if err != nil {
 		u.log.Errorw("Error syncing LoadBalancer", zap.Error(err))
 	}
@@ -143,7 +153,7 @@ func (u *LBUpdater) syncLB(ctx context.Context, s string) error {
 	services := &corev1.ServiceList{}
 	opts := &ctrlruntimeclient.ListOptions{Namespace: u.namespace}
 	if err := u.client.List(ctx, services, opts); err != nil {
-		return fmt.Errorf("failed to list services: %v", err)
+		return fmt.Errorf("failed to list services: %w", err)
 	}
 
 	var wantLBPorts []corev1.ServicePort
@@ -203,7 +213,7 @@ func (u *LBUpdater) syncLB(ctx context.Context, s string) error {
 
 	lb := &corev1.Service{}
 	if err := u.client.Get(ctx, types.NamespacedName{Namespace: u.lbNamespace, Name: u.lbName}, lb); err != nil {
-		return fmt.Errorf("failed to get service %s/%s from lister: %v", u.lbNamespace, u.lbName, err)
+		return fmt.Errorf("failed to get service %s/%s from lister: %w", u.lbNamespace, u.lbName, err)
 	}
 
 	// We need to sort both port list to be able to compare them for equality
@@ -226,17 +236,16 @@ func (u *LBUpdater) syncLB(ctx context.Context, s string) error {
 	u.log.Debugw("Updating LB ports", "diff", diff)
 	lb.Spec.Ports = wantLBPorts
 	if err := u.client.Update(ctx, lb); err != nil {
-		return fmt.Errorf("failed to update LB service %s/%s: %v", u.lbNamespace, u.lbName, err)
+		return fmt.Errorf("failed to update LB service %s/%s: %w", u.lbNamespace, u.lbName, err)
 	}
 
 	buf := &bytes.Buffer{}
 	buf.WriteString("======================\n")
 	buf.WriteString("Updated LB Ports:\n")
 	for _, p := range lb.Spec.Ports {
-		buf.WriteString(fmt.Sprintf("Name: %s\n", p.Name))
-		buf.WriteString(fmt.Sprintf("Port: %d\n", p.Port))
-		buf.WriteString(fmt.Sprintf("NodePort: %d\n", p.NodePort))
-		buf.WriteString("\n")
+		fmt.Fprintf(buf, "Name: %s\n", p.Name)
+		fmt.Fprintf(buf, "Port: %d\n", p.Port)
+		fmt.Fprintf(buf, "NodePort: %d\n\n", p.NodePort)
 	}
 	buf.WriteString("======================\n")
 	u.log.Debug(buf.String())

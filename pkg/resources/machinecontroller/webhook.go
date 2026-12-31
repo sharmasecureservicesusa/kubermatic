@@ -20,11 +20,14 @@ import (
 	"fmt"
 	"strings"
 
-	kubermaticv1 "k8c.io/kubermatic/v2/pkg/crd/kubermatic/v1"
+	kubermaticv1 "k8c.io/kubermatic/sdk/v2/apis/kubermatic/v1"
+	"k8c.io/kubermatic/v2/pkg/kubernetes"
 	"k8c.io/kubermatic/v2/pkg/resources"
 	"k8c.io/kubermatic/v2/pkg/resources/apiserver"
+	"k8c.io/kubermatic/v2/pkg/resources/certificates"
 	"k8c.io/kubermatic/v2/pkg/resources/certificates/triple"
-	"k8c.io/kubermatic/v2/pkg/resources/reconciling"
+	"k8c.io/kubermatic/v2/pkg/resources/registry"
+	"k8c.io/reconciler/pkg/reconciling"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -33,11 +36,12 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	certutil "k8s.io/client-go/util/cert"
+	"k8s.io/client-go/util/keyutil"
 )
 
 var (
 	webhookResourceRequirements = map[string]*corev1.ResourceRequirements{
-		Name: {
+		resources.MachineControllerContainerName: {
 			Requests: corev1.ResourceList{
 				corev1.ResourceMemory: resource.MustParse("32Mi"),
 				corev1.ResourceCPU:    resource.MustParse("10m"),
@@ -50,16 +54,17 @@ var (
 	}
 )
 
-// WebhookDeploymentCreator returns the function to create and update the machine controller webhook deployment
-func WebhookDeploymentCreator(data machinecontrollerData) reconciling.NamedDeploymentCreatorGetter {
-	return func() (string, reconciling.DeploymentCreator) {
+// WebhookDeploymentReconciler returns the function to create and update the machine controller webhook deployment.
+func WebhookDeploymentReconciler(data machinecontrollerData) reconciling.NamedDeploymentReconcilerFactory {
+	return func() (string, reconciling.DeploymentReconciler) {
 		return resources.MachineControllerWebhookDeploymentName, func(dep *appsv1.Deployment) (*appsv1.Deployment, error) {
 			args := []string{
-				"-kubeconfig", "/etc/kubernetes/kubeconfig/kubeconfig",
-				"-logtostderr",
-				"-v", "4",
+				"-worker-cluster-kubeconfig", "/etc/kubernetes/worker-kubeconfig/kubeconfig",
 				"-listen-address", "0.0.0.0:9876",
+				"-namespace", data.Cluster().Status.NamespaceName,
 				"-ca-bundle", "/etc/kubernetes/pki/ca-bundle/ca-bundle.pem",
+				"-tls-cert-path", "/etc/kubernetes/pki/serving-cert/cert.pem",
+				"-tls-key-path", "/etc/kubernetes/pki/serving-cert/key.pem",
 			}
 
 			externalCloudProvider := data.Cluster().Spec.Features[kubermaticv1.ClusterFeatureExternalCloudProvider]
@@ -67,36 +72,32 @@ func WebhookDeploymentCreator(data machinecontrollerData) reconciling.NamedDeplo
 				args = append(args, "-node-external-cloud-provider")
 			}
 
-			featureGates := data.GetCSIMigrationFeatureGates()
+			featureGates := data.GetCSIMigrationFeatureGates(nil)
 			if len(featureGates) > 0 {
 				args = append(args, "-node-kubelet-feature-gates", strings.Join(featureGates, ","))
 			}
 
-			dep.Name = resources.MachineControllerWebhookDeploymentName
-			dep.Labels = resources.BaseAppLabels(resources.MachineControllerWebhookDeploymentName, nil)
+			baseLabels := resources.BaseAppLabels(resources.MachineControllerWebhookDeploymentName, nil)
+			kubernetes.EnsureLabels(dep, baseLabels)
+
 			dep.Spec.Replicas = resources.Int32(1)
 			dep.Spec.Selector = &metav1.LabelSelector{
-				MatchLabels: resources.BaseAppLabels(resources.MachineControllerWebhookDeploymentName, nil),
+				MatchLabels: baseLabels,
 			}
 			dep.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: resources.ImagePullSecretName}}
 
-			envVars, err := getEnvVars(data)
+			envVars, err := data.GetEnvVars()
 			if err != nil {
 				return nil, err
 			}
 
-			volumes := []corev1.Volume{getKubeconfigVolume(), getServingCertVolume(), getCABundleVolume()}
-			dep.Spec.Template.Spec.Volumes = volumes
-
-			podLabels, err := data.GetPodTemplateLabels(resources.MachineControllerWebhookDeploymentName, volumes, nil)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create pod labels: %v", err)
-			}
-			dep.Spec.Template.ObjectMeta = metav1.ObjectMeta{Labels: podLabels}
+			kubernetes.EnsureAnnotations(&dep.Spec.Template, map[string]string{
+				resources.ClusterLastRestartAnnotation: data.Cluster().Annotations[resources.ClusterLastRestartAnnotation],
+			})
 
 			dep.Spec.Template.Spec.InitContainers = []corev1.Container{}
 
-			repository := data.ImageRegistry(resources.RegistryDocker) + "/kubermatic/machine-controller"
+			repository := registry.Must(data.RewriteImage(resources.RegistryQuay + "/kubermatic/machine-controller"))
 			if r := data.MachineControllerImageRepository(); r != "" {
 				repository = r
 			}
@@ -105,18 +106,28 @@ func WebhookDeploymentCreator(data machinecontrollerData) reconciling.NamedDeplo
 				tag = t
 			}
 
+			dep.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
+				RunAsNonRoot: resources.Bool(true),
+				RunAsUser:    resources.Int64(65534),
+				RunAsGroup:   resources.Int64(65534),
+				FSGroup:      resources.Int64(65534),
+				SeccompProfile: &corev1.SeccompProfile{
+					Type: corev1.SeccompProfileTypeRuntimeDefault,
+				},
+			}
+
 			dep.Spec.Template.Spec.Containers = []corev1.Container{
 				{
-					Name:    Name,
+					Name:    resources.MachineControllerContainerName,
 					Image:   repository + ":" + tag,
 					Command: []string{"/usr/local/bin/webhook"},
 					Args:    args,
 					Env: append(envVars, corev1.EnvVar{
-						Name:  "KUBECONFIG",
-						Value: "/etc/kubernetes/kubeconfig/kubeconfig",
+						Name:  "PROBER_KUBECONFIG",
+						Value: "/etc/kubernetes/worker-kubeconfig/kubeconfig",
 					}),
 					ReadinessProbe: &corev1.Probe{
-						Handler: corev1.Handler{
+						ProbeHandler: corev1.ProbeHandler{
 							HTTPGet: &corev1.HTTPGetAction{
 								Path:   "/healthz",
 								Port:   intstr.FromInt(9876),
@@ -130,7 +141,7 @@ func WebhookDeploymentCreator(data machinecontrollerData) reconciling.NamedDeplo
 					},
 					LivenessProbe: &corev1.Probe{
 						FailureThreshold: 8,
-						Handler: corev1.Handler{
+						ProbeHandler: corev1.ProbeHandler{
 							HTTPGet: &corev1.HTTPGetAction{
 								Path:   "/healthz",
 								Port:   intstr.FromInt(9876),
@@ -145,12 +156,12 @@ func WebhookDeploymentCreator(data machinecontrollerData) reconciling.NamedDeplo
 					VolumeMounts: []corev1.VolumeMount{
 						{
 							Name:      resources.MachineControllerKubeconfigSecretName,
-							MountPath: "/etc/kubernetes/kubeconfig",
+							MountPath: "/etc/kubernetes/worker-kubeconfig",
 							ReadOnly:  true,
 						},
 						{
 							Name:      resources.MachineControllerWebhookServingCertSecretName,
-							MountPath: "/tmp/cert",
+							MountPath: "/etc/kubernetes/pki/serving-cert",
 							ReadOnly:  true,
 						},
 						{
@@ -159,35 +170,50 @@ func WebhookDeploymentCreator(data machinecontrollerData) reconciling.NamedDeplo
 							ReadOnly:  true,
 						},
 					},
+					SecurityContext: &corev1.SecurityContext{
+						AllowPrivilegeEscalation: resources.Bool(false),
+						ReadOnlyRootFilesystem:   resources.Bool(true),
+						Capabilities: &corev1.Capabilities{
+							Drop: []corev1.Capability{
+								corev1.Capability("ALL"),
+							},
+						},
+					},
 				},
 			}
-			err = resources.SetResourceRequirements(dep.Spec.Template.Spec.Containers, webhookResourceRequirements, nil, dep.Annotations)
-			if err != nil {
-				return nil, fmt.Errorf("failed to set resource requirements: %v", err)
+
+			dep.Spec.Template.Spec.Volumes = []corev1.Volume{
+				getKubeconfigVolume(),
+				getServingCertVolume(),
+				getCABundleVolume(),
 			}
 
-			wrappedPodSpec, err := apiserver.IsRunningWrapper(data, dep.Spec.Template.Spec, sets.NewString(Name), "Machine,cluster.k8s.io/v1alpha1")
+			err = resources.SetResourceRequirements(dep.Spec.Template.Spec.Containers, webhookResourceRequirements, nil, dep.Annotations)
 			if err != nil {
-				return nil, fmt.Errorf("failed to add apiserver.IsRunningWrapper: %v", err)
+				return nil, fmt.Errorf("failed to set resource requirements: %w", err)
 			}
-			dep.Spec.Template.Spec = *wrappedPodSpec
+
+			dep.Spec.Template.Spec.ServiceAccountName = webhookServiceAccountName
+
+			dep.Spec.Template, err = apiserver.IsRunningWrapper(data, dep.Spec.Template, sets.New(resources.MachineControllerContainerName), "Machine,cluster.k8s.io/v1alpha1")
+			if err != nil {
+				return nil, fmt.Errorf("failed to add apiserver.IsRunningWrapper: %w", err)
+			}
 
 			return dep, nil
 		}
 	}
 }
 
-// ServiceCreator returns the function to reconcile the DNS service
-func ServiceCreator() reconciling.NamedServiceCreatorGetter {
-	return func() (string, reconciling.ServiceCreator) {
+// ServiceReconciler returns the function to reconcile the DNS service.
+func ServiceReconciler() reconciling.NamedServiceReconcilerFactory {
+	return func() (string, reconciling.ServiceReconciler) {
 		return resources.MachineControllerWebhookServiceName, func(se *corev1.Service) (*corev1.Service, error) {
-			se.Name = resources.MachineControllerWebhookServiceName
-			se.Labels = resources.BaseAppLabels(resources.MachineControllerWebhookDeploymentName, nil)
+			baseLabels := resources.BaseAppLabels(resources.MachineControllerWebhookDeploymentName, nil)
+			kubernetes.EnsureLabels(se, baseLabels)
 
 			se.Spec.Type = corev1.ServiceTypeClusterIP
-			se.Spec.Selector = map[string]string{
-				resources.AppLabelKey: resources.MachineControllerWebhookDeploymentName,
-			}
+			se.Spec.Selector = baseLabels
 			se.Spec.Ports = []corev1.ServicePort{
 				{
 					Name:       "",
@@ -202,14 +228,14 @@ func ServiceCreator() reconciling.NamedServiceCreatorGetter {
 	}
 }
 
-type tlsServingCertCreatorData interface {
+type tlsServingCertReconcilerData interface {
 	GetRootCA() (*triple.KeyPair, error)
 	Cluster() *kubermaticv1.Cluster
 }
 
-// TLSServingCertificateCreator returns a function to create/update the secret with the machine-controller-webhook tls certificate
-func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.NamedSecretCreatorGetter {
-	return func() (string, reconciling.SecretCreator) {
+// TLSServingCertificateReconciler returns a function to create/update the secret with the machine-controller-webhook tls certificate.
+func TLSServingCertificateReconciler(data tlsServingCertReconcilerData) reconciling.NamedSecretReconcilerFactory {
+	return func() (string, reconciling.SecretReconciler) {
 		return resources.MachineControllerWebhookServingCertSecretName, func(se *corev1.Secret) (*corev1.Secret, error) {
 			if se.Data == nil {
 				se.Data = map[string][]byte{}
@@ -217,7 +243,7 @@ func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.Na
 
 			ca, err := data.GetRootCA()
 			if err != nil {
-				return nil, fmt.Errorf("failed to get root ca: %v", err)
+				return nil, fmt.Errorf("failed to get root ca: %w", err)
 			}
 			commonName := fmt.Sprintf("%s.%s.svc.cluster.local.", resources.MachineControllerWebhookServiceName, data.Cluster().Status.NamespaceName)
 			altNames := certutil.AltNames{
@@ -232,26 +258,37 @@ func TLSServingCertificateCreator(data tlsServingCertCreatorData) reconciling.Na
 			if b, exists := se.Data[resources.MachineControllerWebhookServingCertCertKeyName]; exists {
 				certs, err := certutil.ParseCertsPEM(b)
 				if err != nil {
-					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %v", resources.MachineControllerWebhookServingCertCertKeyName, err)
+					return nil, fmt.Errorf("failed to parse certificate (key=%s) from existing secret: %w", resources.MachineControllerWebhookServingCertCertKeyName, err)
 				}
 				if resources.IsServerCertificateValidForAllOf(certs[0], commonName, altNames, ca.Cert) {
 					return se, nil
 				}
 			}
 
-			newKP, err := triple.NewServerKeyPair(ca,
+			keyConfig, err := certificates.CertificateKeyConfig(data.Cluster())
+			if err != nil {
+				return nil, err
+			}
+
+			newKP, err := triple.NewServerKeyPairWithConfig(ca,
 				commonName,
 				resources.MachineControllerWebhookServiceName,
 				data.Cluster().Status.NamespaceName,
 				"",
 				nil,
 				// For some reason the name the APIServer validates against must be in the SANs, having it as CN is not enough
-				[]string{commonName})
+				[]string{commonName},
+				keyConfig)
 			if err != nil {
-				return nil, fmt.Errorf("failed to generate serving cert: %v", err)
+				return nil, fmt.Errorf("failed to generate serving cert: %w", err)
+			}
+
+			keyPEM, err := keyutil.MarshalPrivateKeyToPEM(newKP.Key)
+			if err != nil {
+				return nil, fmt.Errorf("failed to encode the serving cert key: %w", err)
 			}
 			se.Data[resources.MachineControllerWebhookServingCertCertKeyName] = triple.EncodeCertPEM(newKP.Cert)
-			se.Data[resources.MachineControllerWebhookServingCertKeyKeyName] = triple.EncodePrivateKeyPEM(newKP.Key)
+			se.Data[resources.MachineControllerWebhookServingCertKeyKeyName] = keyPEM
 			// Include the CA for simplicity
 			se.Data[resources.CACertSecretKey] = triple.EncodeCertPEM(ca.Cert)
 

@@ -31,6 +31,7 @@ spec:
         prometheus.io/port: "9000"
         prometheus.io/metrics_path: /minio/prometheus/metrics
         kubermatic.io/chart: minio
+        cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: minio-backup
         {{- if .Values.minio.backup.enabled }}
         backup.velero.io/backup-volumes: minio-backup
         pre.hook.backup.velero.io/container: backup
@@ -38,6 +39,9 @@ spec:
         pre.hook.backup.velero.io/command: '["mc", "mirror", "--remove", "--quiet", "src", "/backup"]'
         {{- end }}
     spec:
+      {{- if .Values.minio.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml .Values.minio.imagePullSecrets | nindent 8 }}
+      {{- end }}
       containers:
       - name: minio
         image: '{{ .Values.minio.image.repository }}:{{ .Values.minio.image.tag }}'
@@ -50,16 +54,20 @@ spec:
         {{- end }}
         - server
         - /storage
+        {{- if .Values.minio.console.port }}
+        - --console-address
+        - :{{ .Values.minio.console.port}}
+        {{- end }}
         env:
-        - name: MINIO_ACCESS_KEY
+        - name: MINIO_ROOT_USER
           valueFrom:
             secretKeyRef:
-              name: minio
+              name: {{ include "minio.credentialsSecretName" . }}
               key: accessKey
-        - name: MINIO_SECRET_KEY
+        - name: MINIO_ROOT_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: minio
+              name: {{ include "minio.credentialsSecretName" . }}
               key: secretKey
         # disable authentication for /metrics endpoints
         - name: MINIO_PROMETHEUS_AUTH_TYPE
@@ -67,7 +75,7 @@ spec:
         ports:
         - containerPort: 9000
         volumeMounts:
-        {{- if .Values.minio.certificatesSecret }}
+        {{- if .Values.minio.certificateSecret }}
         - name: certificates-volume
           mountPath: /root/.minio/certs
         {{- end }}
@@ -82,21 +90,21 @@ spec:
         args:
         - /bin/sh
         - -c
-        {{- if .Values.minio.certificatesSecret }}
-        - mc --insecure config host add src https://127.0.0.1:9000 "$MINIO_ACCESS_KEY" "$MINIO_SECRET_KEY" && while true; do sleep 1h; done
+        {{- if .Values.minio.certificateSecret }}
+        - mc --insecure alias set src https://127.0.0.1:9000 "$MINIO_ACCESS_KEY" "$MINIO_SECRET_KEY" && while true; do sleep 1h; done
         {{- else }}
-        - mc config host add src http://127.0.0.1:9000 "$MINIO_ACCESS_KEY" "$MINIO_SECRET_KEY" && while true; do sleep 1h; done
+        - mc alias set src http://127.0.0.1:9000 "$MINIO_ACCESS_KEY" "$MINIO_SECRET_KEY" && while true; do sleep 1h; done
         {{- end }}
         env:
         - name: MINIO_ACCESS_KEY
           valueFrom:
             secretKeyRef:
-              name: minio
+              name: {{ include "minio.credentialsSecretName" . }}
               key: accessKey
         - name: MINIO_SECRET_KEY
           valueFrom:
             secretKeyRef:
-              name: minio
+              name: {{ include "minio.credentialsSecretName" . }}
               key: secretKey
         volumeMounts:
         - mountPath: /backup
@@ -116,10 +124,10 @@ spec:
       - name: minio-backup
         emptyDir: {}
       {{- end }}
-      {{- if .Values.minio.certificatesSecret }}
+      {{- if .Values.minio.certificateSecret }}
       - name: certificates-volume
         secret:
-          secretName: {{ .Values.minio.certificatesSecret }}
+          secretName: {{ .Values.minio.certificateSecret }}
           items:
           - key: tls.crt
             path: public.crt
